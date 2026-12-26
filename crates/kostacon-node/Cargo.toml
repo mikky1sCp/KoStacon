@@ -1,0 +1,24 @@
+﻿[package]
+name = "kostacon-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kostacon_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kostacond"
+path = "src/main.rs"
+
+[dependencies]
+kostacon-core = { path = "../kostacon-core" }
+kostacon-crypto = { path = "../kostacon-crypto" }
+kostacon-storage = { path = "../kostacon-storage" }
+kostacon-wallet = { path = "../kostacon-wallet" }
+kostacon-net = { path = "../kostacon-net" }
+kostacon-rpc = { path = "../kostacon-rpc" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
