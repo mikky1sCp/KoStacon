@@ -1,4 +1,4 @@
-﻿//! SQLite-backed storage (bundled SQLite, no external service).
+//! SQLite-backed storage (bundled SQLite, no external service).
 //!
 //! Tables:
 //! * `blocks` — every known block (canonical and side branches), JSON encoded.
@@ -21,7 +21,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
+/// Schema version written by KoStacon v0.1.0. Such databases are rejected with
+/// an explicit migration error rather than silently misread.
+pub const SCHEMA_VERSION_V0_1: &str = "1";
 
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
@@ -34,28 +37,69 @@ fn storage_err(e: impl std::fmt::Display) -> CoreError {
 impl SqliteStorage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let conn = Connection::open(path).map_err(storage_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(storage_err)?;
-        conn.pragma_update(None, "synchronous", "NORMAL").map_err(storage_err)?;
-        let s = Self { conn: Mutex::new(conn) };
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(storage_err)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(storage_err)?;
+        let s = Self {
+            conn: Mutex::new(conn),
+        };
         s.init_schema()?;
         Ok(s)
     }
 
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory().map_err(storage_err)?;
-        let s = Self { conn: Mutex::new(conn) };
+        let s = Self {
+            conn: Mutex::new(conn),
+        };
         s.init_schema()?;
         Ok(s)
     }
 
     fn init_schema(&self) -> Result<(), CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        // Version check before touching any table: an existing v0.1.0 database
+        // stores blocks/commitments/proofs in the old consensus format, so it
+        // must never be reopened as if it were v0.2.0.
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            "#,
+        )
+        .map_err(storage_err)?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        if let Some(version) = existing.as_deref() {
+            if version != SCHEMA_VERSION {
+                return Err(CoreError::Storage(if version == SCHEMA_VERSION_V0_1 {
+                    format!(
+                        "storage schema version 1 belongs to KoStacon v0.1.0 and is incompatible with v0.2.0 \
+                         (commitments, CLSAG signatures, Bulletproofs and header hashes changed); \
+                         export nothing from this DB and resync from the v0.2.0 genesis, restoring wallets from \
+                         their BIP39 seed phrase. Refusing to open {version} as {SCHEMA_VERSION}."
+                    )
+                } else {
+                    format!(
+                        "unsupported storage schema version {version} (this build supports {SCHEMA_VERSION})"
+                    )
+                }));
+            }
+        }
+        conn.execute_batch(
+            r#"
             CREATE TABLE IF NOT EXISTS blocks (
                 hash TEXT PRIMARY KEY,
                 height INTEGER NOT NULL,
@@ -87,20 +131,64 @@ impl SqliteStorage {
                 key_image BLOB PRIMARY KEY,
                 txid TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_blocks_height ON blocks(height);
+            CREATE INDEX IF NOT EXISTS idx_blocks_parent ON blocks(parent_hash);
+            CREATE INDEX IF NOT EXISTS idx_transactions_txid ON transactions(txid);
+            CREATE INDEX IF NOT EXISTS idx_outputs_height ON outputs(height);
+            CREATE INDEX IF NOT EXISTS idx_outputs_commitment ON outputs(commitment);
+            CREATE INDEX IF NOT EXISTS idx_key_images_txid ON key_images(txid);
             "#,
         )
         .map_err(storage_err)?;
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?1)",
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
             params![SCHEMA_VERSION],
         )
         .map_err(storage_err)?;
         Ok(())
     }
 
+    /// Run SQLite's `PRAGMA integrity_check` (diagnostics RPC helper).
+    pub fn check_integrity(&self) -> Result<String, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .map_err(storage_err)
+    }
+
+    /// Prune non-canonical side-branch blocks (and their transactions) below
+    /// `below_height`. Canonical blocks and the `outputs` history used as
+    /// decoys are retained. Runs in one SQLite transaction and returns the
+    /// number of removed blocks.
+    pub fn prune_noncanonical_below(&self, below_height: u64) -> Result<usize, CoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM blocks WHERE height < ?1 AND hash NOT IN (SELECT hash FROM canonical)",
+                params![below_height as i64],
+            )
+            .map_err(storage_err)?;
+        tx.execute(
+            "DELETE FROM transactions WHERE block_hash NOT IN (SELECT hash FROM blocks)",
+            [],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(removed)
+    }
+
     /// Extra diagnostic helper: count outputs in canonical state table.
     pub fn canonical_output_count(&self) -> Result<u64, CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         conn.query_row("SELECT COUNT(*) FROM outputs", [], |r| r.get::<_, i64>(0))
             .map(|v| v as u64)
             .map_err(storage_err)
@@ -108,16 +196,24 @@ impl SqliteStorage {
 
     /// Extra diagnostic helper: count key images in canonical state table.
     pub fn canonical_key_image_count(&self) -> Result<u64, CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
-        conn.query_row("SELECT COUNT(*) FROM key_images", [], |r| r.get::<_, i64>(0))
-            .map(|v| v as u64)
-            .map_err(storage_err)
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        conn.query_row("SELECT COUNT(*) FROM key_images", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|v| v as u64)
+        .map_err(storage_err)
     }
 }
 
 impl Storage for SqliteStorage {
     fn load_all_blocks(&self) -> Result<Vec<Block>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         let mut stmt = conn
             .prepare("SELECT data FROM blocks ORDER BY height ASC, rowid ASC")
             .map_err(storage_err)?;
@@ -134,14 +230,21 @@ impl Storage for SqliteStorage {
     }
 
     fn load_tip_hash(&self) -> Result<Option<Hash32>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         let value: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key='tip_hash'", [], |r| r.get(0))
+            .query_row("SELECT value FROM meta WHERE key='tip_hash'", [], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(storage_err)?;
         match value {
             None => Ok(None),
-            Some(s) => Ok(Some(hex_decode_32(&s).map_err(|e| CoreError::Storage(e.to_string()))?)),
+            Some(s) => Ok(Some(
+                hex_decode_32(&s).map_err(|e| CoreError::Storage(e.to_string()))?,
+            )),
         }
     }
 
@@ -149,7 +252,10 @@ impl Storage for SqliteStorage {
         let hash = hex_encode(&block.hash());
         let parent = hex_encode(&block.header.prev_hash);
         let data = serde_json::to_vec(block).map_err(storage_err)?;
-        let mut conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         let tx = conn.transaction().map_err(storage_err)?;
         tx.execute(
             "INSERT OR IGNORE INTO blocks(hash, height, parent_hash, data) VALUES(?1, ?2, ?3, ?4)",
@@ -170,11 +276,16 @@ impl Storage for SqliteStorage {
     }
 
     fn set_canonical_chain(&self, blocks: &[Block]) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         let tx = conn.transaction().map_err(storage_err)?;
-        tx.execute("DELETE FROM canonical", []).map_err(storage_err)?;
+        tx.execute("DELETE FROM canonical", [])
+            .map_err(storage_err)?;
         tx.execute("DELETE FROM outputs", []).map_err(storage_err)?;
-        tx.execute("DELETE FROM key_images", []).map_err(storage_err)?;
+        tx.execute("DELETE FROM key_images", [])
+            .map_err(storage_err)?;
         for (index, block) in blocks.iter().enumerate() {
             if block.header.height as usize != index {
                 return Err(CoreError::Storage(format!(
@@ -245,14 +356,30 @@ impl Storage for SqliteStorage {
     }
 
     fn get_meta(&self, key: &str) -> Result<Option<String>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
-        conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| r.get(0))
-            .optional()
-            .map_err(storage_err)
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(storage_err)
+    }
+
+    fn integrity_check(&self) -> Result<String, CoreError> {
+        SqliteStorage::check_integrity(self)
+    }
+
+    fn prune_noncanonical_below(&self, below_height: u64) -> Result<usize, CoreError> {
+        SqliteStorage::prune_noncanonical_below(self, below_height)
     }
 
     fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
             params![key, value],

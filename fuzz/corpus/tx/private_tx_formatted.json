@@ -1,0 +1,157 @@
+{
+  "coinbase": false,
+  "coinbase_height": null,
+  "coinbase_proof": null,
+  "fee_commitment": "30e36c34983d3edf3a60251baf2361d48af90d67f6b0e11fd46399f821ff2e65",
+  "fee_range_proof": {
+    "a": "c8cf0722515d9be4c6eb2f10df1c2f7be96cf806ad83d5e2eb36a91125892e59",
+    "ip_a": "27e18474fcbac41522b92926216d7404b6bc1b59f8145b60aad391c3bc331208",
+    "ip_b": "bd24fe46f452ca1bd528765dbaaf18107cc780cab7c3e4b13e66d5aa0831230b",
+    "l": [
+      "82e2ec7bde740a2ee3886b0e2923f4a0880fdaa62bfe7a8f0f5e6d9dfd9c8033",
+      "585db412f16c4e118d81978b37800915466bc9fb15961de90ae3e1ac3cc75f5b",
+      "5066f28a83d426e4c984f506076f5684a1c84b51f75f9b80c3a1f5fac87cc570",
+      "5e70ec392a2dfbfe15326d9294de8ee0821e6037ad74de11e9e8faa51004227a",
+      "447333f769f6c070f498c9ff9e6912232d36ae391c384c6b625447341e591747",
+      "f436bb9f1937d137be122011edd21a192473c2234dbbb2f96c48df7c8dfe8e60"
+    ],
+    "mu": "1994d5acde9bd309b84b7a06d88e3de7849aa249fb5639562b1ba5df6ff6c90f",
+    "r": [
+      "34eef3293c9e7782aaa9d449b2d3878e2524def275195eed6a95865d5ee7b570",
+      "da6342ae3b925d89e06f58a6b73980b9239f55b7ee4b971107b777869f501455",
+      "cc1a8e19d9aedde0296b2d1c1e07d436575d9f9d3cde12ba19831598f3615538",
+      "da693915fa5e7718a03d52531c2660312fc0ef37875edb735b95b5e5fe893d49",
+      "c8ee26992c76960ad726c6bc85ef4df15fdab46f51b9f8fe67d7c6be7055663e",
+      "8c5b972e1e131cf039425db4af78f56d4ed2553f59c0b595285d4ef07fc86e0d"
+    ],
+    "s": "a023bd56fabecec347c941ea5900cde51ab77bca9375ea47706b24bb7699a647",
+    "t1": "9860759bde35846e30816a65227e0881aa79db0e9d12844a413701f94c325528",
+    "t2": "eaf63bdc5323fdc34b87c18a7be0c2a390185d4a15d8423b53edbf94d5341d67",
+    "t_hat": "8b88918521be803db3f75ea437fa45cdd8ef8a9bd96f6d3e8f7446e7393aee00",
+    "taux": "17e0dae868954640589c5a634fcb2da54846d7964fac0ac0ad4c6009ec99150a"
+  },
+  "fee_tier": 0,
+  "inputs": [
+    {
+      "commitment": "acd9a3a7764b148a6abeae1599963109a177bd93d190cbc3507367c14d93437c",
+      "key_image": "9cc542398841d361aedb1b1f654b68603f0b1cc789ef9b5c6cb44d9f05c8795f",
+      "ring": [
+        {
+          "index": 0,
+          "txid": "920e8b3a04c8872e37acb1dcea25e79afd3666148ed34eb3706975494059445e"
+        },
+        {
+          "index": 0,
+          "txid": "2a8967c99fc84af21f55e19ded42a5b46b96c22719976492a1d2a281c2a34a7e"
+        },
+        {
+          "index": 0,
+          "txid": "15047ce31d710bf9bad7fd072e4d3cc56e6b679372ad2eca311639ce10d29fd4"
+        },
+        {
+          "index": 0,
+          "txid": "ce650407984576fb6f29d1a9f006e6cd7258ff289d5184b868feed4536429766"
+        },
+        {
+          "index": 0,
+          "txid": "a10ff4b1fe8331ef48e890bb68bf4efa40b1a8139d189444d40cca75a2117f4a"
+        },
+        {
+          "index": 0,
+          "txid": "979fc8f73ff8cba648c1b17133318054bc0eb8b9457b20f3554d860c3757d43f"
+        },
+        {
+          "index": 0,
+          "txid": "0b38d9e785869151b6bb9091a8c35014708ea3c17e672fc292daad6958ff1dd2"
+        },
+        {
+          "index": 0,
+          "txid": "8daefda07e3f5f3080ee1f52bc74a28d39bf355d25901343ff54b22e086210e7"
+        }
+      ],
+      "signature": {
+        "c1": "b92d1a9ecbba6dc7e1a0fdb07ead89502f7271011fc964a6c637f4f43920b40a",
+        "d": "b47778ff62cbeae13974bcb826b842f333d9dc097d631f3239f6ad57c4eec563",
+        "s": [
+          "babbcad8f4418f62e52706df8f6decf87a464cc90b5e78c3abe568e50dbd9905",
+          "9095f4bb81b13facadfbed3d0e3bcc4b99069bdf31103a3e38335cd649f35b0d",
+          "092e59a972d1ef49934368806eef36545404c0ffb4ceac938817a85b5b806b01",
+          "59f968fb828b4fb344938f67363078b38f46bd65cf657189a62b5eed2b070d06",
+          "e69aadd4fb00138f567ad6e21fb1943b12ba766ba80cde1846f627298b09da05",
+          "5e0f4016fef6e59ac962e590c4cc577e2358f4de2cf88e85472d2c4dbaa73200",
+          "7364f654abfebe3a2c275235a1f1d98fbfac0b1407ff0be3b42b24922d6d1e0b",
+          "a7753637772570faadc1a54e0a2a91215c8f4db42d67e4fc581a08246f076309"
+        ]
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "commitment": "2ed90c388d1ade8a30d33e7319375ce9be2aac04a17c3321df9f4004c7782a36",
+      "enc_amount": "d5d1091862719e6d",
+      "range_proof": {
+        "a": "8aa212eb602b68669964e167ad1c3f581c40b82ca2e05858c668fa7f3d34407b",
+        "ip_a": "25fe37369e7497445507c1c07ed7a167cb0c6eed71e05447e14152f1af60d60b",
+        "ip_b": "1cea43143774c7882a707af2b5933cd4cbfea99382b3d6a64a249702da3af50b",
+        "l": [
+          "32b56a2caadd8164243f0ab1310ed704c06ff67058e68387e6169558052e3d79",
+          "ba81556b76489686fff83ee1fa73e3d771d048a0afe6ea0a12bc78c74061ec3c",
+          "5afac5cc3961fc46da47cdb20b7aa3e38dbd28201bc2793fc8db1165112c535c",
+          "049769e60a377d6820a68f3bfec7d98ca1f10f1ae96c46aa043cd3627c6c9c52",
+          "8a3c60cc27a7b6e7d63948f4194e5263eb9bc884aed69c447b8505b2cebe330d",
+          "b027a71c2a7fcd61f299c0ece9bd42ecfe39c25a47a238c960ff44cda852014f"
+        ],
+        "mu": "281f2f52e184eeb5ff245e56ced32138abbc2bb699cc963e9801d8ff9698560f",
+        "r": [
+          "78ec19f93e5620313527d856be7bcadbe2a01d9b52c2dea9bbea85860bbc282c",
+          "7ac04f849735f4df025536bbec3b537db7d982a90054e02f66e6b71d62de8c0e",
+          "e24452bb5cf1233beab5f232da9ad374994b3dd97f126ae7be94eba01f07f717",
+          "c27c8be7e34dbc3ea862dbbd77f7a8f222febdaf28e899e25b3a142ba6378b28",
+          "3cebe1541c1bc6760ea9eb08384d4900727c1fa9cb304c6d7dad04a9ecac5272",
+          "d44c8d1f74535fd85222a6b4675a10d7f68f92b4943ff3da25df1efe871d2d01"
+        ],
+        "s": "d8a4253699c9431495f020eb7d3fa63fc9f5522dda1df59f868f13ff8fd8e20c",
+        "t1": "0c9b23d3f66fcdec48308cfd9fdd1ee5c82e4634da0a21a69d689205f747a228",
+        "t2": "1a6f2303deb77b94c07605977d5b08b3daaf1d5366c8eeca16ba559e03f2b53e",
+        "t_hat": "6b763c64bfa9895db4d69757fd097215317f83d1936dfa7a636eef29a8586203",
+        "taux": "011818cc416ef224eb9764a73acd690cb42eb6d9875c03db2d421c655c88fc0f"
+      },
+      "stealth_pub": "d2e9422939505d61973371920c8c57bbdf09f2faf04e8c53ef26561387af3553"
+    },
+    {
+      "commitment": "72640ed6493302e89d8b7a59d957655b653d6dda136eeb036babcb084c201e3c",
+      "enc_amount": "7ca0f6a47abbef89",
+      "range_proof": {
+        "a": "ece514c7cc53c28849d1141b8747713fcd5b7bc20d83d6a2b05572d279eb7a45",
+        "ip_a": "91271737e2274be49e4f11ae4e88ccff354662c8fa59c8e82a2a2d840281b60f",
+        "ip_b": "fc42e44d6825d85e484bfc96454f7337c703c9c00e8abddb68f96c11f42d0e07",
+        "l": [
+          "5204bf0c6da14bf94888b3267da7ffef6d8b05983c51f1a58a8aa6dcd761c803",
+          "fcb26bcd53d59a6be3162b889506b6a8a4a7dfc3a9eec51d65af9fe660337773",
+          "324250485ef5702a438751c65419eaccb800ced2d2227710435264142ae9cd73",
+          "6cf0c8afe575014aecf1d03aa8137ec8e8d9ed8d4bd366498995929f61da6e02",
+          "88afdd22c43169da885b9f5b55b3c45232d16e56bac779899c3ccdc00d9dbb5a",
+          "2622e90942c3065ff45f9d55aa9465e9361b08878602e0358c2cd0362400f907"
+        ],
+        "mu": "58313b954746dab2da012bf30496b1821826611722a32982812e9e742f8cda09",
+        "r": [
+          "22a78aa4d8a49994d901e4e00221bde59a5f439c2daa273f18eedcd12f123b3f",
+          "8a16056c226f2982458b7cc99708d186b6295e40bc4fd3e81788889093f91527",
+          "60ab7258dcba3319133cd4244d61acf07d4a959450487547b68c7723e6990078",
+          "e4a028e97c56ce7f381e0c9ff5c24424408fbef42f56b10d36cc553b37f91f25",
+          "02c3fb9982a747b222a4cefd562ffb7d17d8761f813b731785dc84a9040fe528",
+          "e8dc2c56e1c1bcd83e8154b4e7c451b89a64a89d9dba52a3955a23702229022a"
+        ],
+        "s": "a8f00fed8b0d4d93c8ee0cb1b465e9205e0951b4f59cbb57170d694424220f48",
+        "t1": "305ad8b4372a52935180ebd74dff7386a0696bb0566f80837b53d2b8f82b7e40",
+        "t2": "823edfac3fdbcbddd5a24acc68dfeec686b463c48569f7439a06b1d0c45d3123",
+        "t_hat": "783853a181c690ca3aca5ef803ca93ebfdf719e28746dae84399b88afcd15b05",
+        "taux": "82818a8625f2a17f3939f79b5af814ae94ff59ca809ff6f907b304acb337a30a"
+      },
+      "stealth_pub": "52c8f4e16f08a34897289cd153df1e2f2799f4c8bb01c9256aca101f31657c4f"
+    }
+  ],
+  "tx_pub_key": "3a47f10cb4176226176e5998214eedc3d6ae08dbc173a8ed639736479b57fd77",
+  "txid": "f2a1d9f7fde55bbbed90fbfa2fddc136492400b89fc7a0d1ca40edc8517b06ec",
+  "version": 2
+}

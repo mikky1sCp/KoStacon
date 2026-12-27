@@ -1,12 +1,13 @@
-//! Privacy-safe JSON formatting for RPC responses.
+//! Privacy-safe JSON formatting for RPC responses (v0.2.0).
 //!
 //! Only public on-chain data is ever serialized here: hashes, one-time stealth
-//! keys, Pedersen commitments, encrypted amount bytes, range proofs, ring
-//! signatures, key images and ring member outpoints. There are deliberately no
-//! helper functions that expose plaintext amounts, sender/recipient addresses,
-//! wallet seeds, secret keys or blinding factors. Decrypted wallet data is
-//! available only through explicit key-bearing wallet RPCs (`scanoutputs` with
-//! the caller's view key, or the local wallet helpers).
+//! keys, Pedersen commitments, encrypted amount bytes, Bulletproofs range
+//! proofs, CLSAG signatures, key images, ring member outpoints and the public
+//! fee tier. There are deliberately no helper functions that expose plaintext
+//! amounts, sender/recipient addresses, wallet seeds, secret keys or blinding
+//! factors. Decrypted wallet data is available only through explicit key-bearing
+//! wallet RPCs (`scanoutputs` with the caller's view key, or local wallet
+//! helpers).
 
 use kostacon_core::types::{Block, BlockHeader, OutPoint, Transaction, TxInput, TxOutput};
 use kostacon_crypto::coinbase::CoinbaseProof;
@@ -21,31 +22,30 @@ pub fn outpoint_json(op: &OutPoint) -> Value {
     })
 }
 
+/// CLSAG signature: `{c1, d, s[]}` (one response scalar per ring member).
 pub fn ring_signature_json(sig: &RingSignature) -> Value {
     json!({
-        "c0": hex_encode(&sig.c0),
+        "c1": hex_encode(&sig.c1),
+        "d": hex_encode(&sig.d),
         "s": sig.s.iter().map(|b| hex_encode(b)).collect::<Vec<_>>(),
-        "t": sig.t.iter().map(|b| hex_encode(b)).collect::<Vec<_>>(),
     })
 }
 
+/// Bulletproofs range proof as a flat object: `a, s, t1, t2, taux, mu, t_hat,
+/// ip_a, ip_b, l[], r[]`.
 pub fn range_proof_json(proof: &RangeProof) -> Value {
-    let bits: Vec<Value> = proof
-        .bits
-        .iter()
-        .map(|b| {
-            json!({
-                "c0": hex_encode(&b.c0),
-                "s0": hex_encode(&b.s0),
-                "s1": hex_encode(&b.s1),
-                "a0": hex_encode(&b.a0),
-                "a1": hex_encode(&b.a1),
-            })
-        })
-        .collect();
     json!({
-        "bit_commitments": proof.commitments.iter().map(|c| hex_encode(c.as_bytes())).collect::<Vec<_>>(),
-        "bits": bits,
+        "a": hex_encode(&proof.a),
+        "s": hex_encode(&proof.s),
+        "t1": hex_encode(&proof.t1),
+        "t2": hex_encode(&proof.t2),
+        "taux": hex_encode(&proof.taux),
+        "mu": hex_encode(&proof.mu),
+        "t_hat": hex_encode(&proof.t_hat),
+        "ip_a": hex_encode(&proof.ip_a),
+        "ip_b": hex_encode(&proof.ip_b),
+        "l": proof.l.iter().map(|b| hex_encode(b)).collect::<Vec<_>>(),
+        "r": proof.r.iter().map(|b| hex_encode(b)).collect::<Vec<_>>(),
     })
 }
 
@@ -75,13 +75,15 @@ pub fn output_json(out: &TxOutput) -> Value {
 }
 
 /// Full public transaction view. Notice what is absent: there are no amount
-/// fields, no addresses, no view/spend keys and no blinding factors.
+/// fields, no addresses, no view/spend keys and no blinding factors. The only
+/// fee-related data is the public fee tier and the hiding commitment/proof.
 pub fn transaction_json(tx: &Transaction) -> Value {
     let mut obj = Map::new();
     obj.insert("txid".into(), json!(hex_encode(&tx.txid())));
     obj.insert("version".into(), json!(tx.version));
     obj.insert("coinbase".into(), json!(tx.is_coinbase()));
     obj.insert("coinbase_height".into(), json!(tx.coinbase_height));
+    obj.insert("fee_tier".into(), json!(tx.fee_tier));
     obj.insert(
         "inputs".into(),
         json!(tx.inputs.iter().map(input_json).collect::<Vec<_>>()),
@@ -132,22 +134,24 @@ pub fn header_json(header: &BlockHeader) -> Value {
 /// `true` returns full public transaction objects (verbosity 2).
 pub fn block_json(block: &Block, full_transactions: bool) -> Value {
     let block_hash = block.hash();
-    let txids: Vec<String> = block
-        .txids()
-        .iter()
-        .map(|t| hex_encode(t))
-        .collect();
+    let txids: Vec<String> = block.txids().iter().map(|t| hex_encode(t)).collect();
     let mut obj = Map::new();
     obj.insert("hash".into(), json!(hex_encode(&block_hash)));
     obj.insert("version".into(), json!(block.header.version));
     obj.insert("height".into(), json!(block.header.height));
-    obj.insert("prev_hash".into(), json!(hex_encode(&block.header.prev_hash)));
+    obj.insert(
+        "prev_hash".into(),
+        json!(hex_encode(&block.header.prev_hash)),
+    );
     obj.insert(
         "merkle_root".into(),
         json!(hex_encode(&block.header.merkle_root)),
     );
     obj.insert("timestamp".into(), json!(block.header.timestamp));
-    obj.insert("difficulty_bits".into(), json!(block.header.difficulty_bits));
+    obj.insert(
+        "difficulty_bits".into(),
+        json!(block.header.difficulty_bits),
+    );
     obj.insert("nonce".into(), json!(block.header.nonce));
     obj.insert("tx_count".into(), json!(block.transactions.len()));
     if full_transactions {

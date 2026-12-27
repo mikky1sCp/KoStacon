@@ -23,7 +23,7 @@ pub mod types;
 pub mod validation;
 
 pub use error::CoreError;
-pub use mempool::Mempool;
+pub use mempool::{Mempool, MempoolConfig, MempoolEntryInfo};
 pub use storage::Storage;
 pub use types::{
     Block, BlockHeader, ChainState, Hash32, OutPoint, OutputMeta, Transaction, TxInput, TxOutput,

@@ -1,4 +1,4 @@
-//! Storage abstraction implemented by `kostacon-storage` (SQLite in v0.1.0).
+//! Storage abstraction implemented by `kostacon-storage` (SQLite in v0.2.0).
 //!
 //! The chain service treats storage as a durable block archive plus an atomic
 //! "active chain" marker. All tables (blocks, transactions, outputs, key images,
@@ -24,4 +24,17 @@ pub trait Storage: Send + Sync {
 
     fn get_meta(&self, key: &str) -> Result<Option<String>, CoreError>;
     fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError>;
+
+    /// Diagnostics: run a backend integrity check (`"ok"` on success).
+    fn integrity_check(&self) -> Result<String, CoreError> {
+        Ok("not supported by this storage backend".into())
+    }
+
+    /// Diagnostics/pruning: delete non-canonical side-branch blocks below
+    /// `below_height`. Canonical blocks and the output history (decoys) are
+    /// always retained. Returns the number of removed blocks; backends that do
+    /// not support pruning return `Ok(0)`.
+    fn prune_noncanonical_below(&self, _below_height: u64) -> Result<usize, CoreError> {
+        Ok(0)
+    }
 }

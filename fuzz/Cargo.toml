@@ -1,0 +1,36 @@
+[package]
+name = "kostacon-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kostacon-core = { path = "../crates/kostacon-core" }
+kostacon-net = { path = "../crates/kostacon-net" }
+serde_json = "1.0"
+
+[[bin]]
+name = "tx_json"
+path = "fuzz_targets/tx_json.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "block_json"
+path = "fuzz_targets/block_json.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+
+# Keep this crate out of the main KoStacon workspace so `cargo test --offline`
+# never resolves `libfuzzer-sys`.
+[workspace]

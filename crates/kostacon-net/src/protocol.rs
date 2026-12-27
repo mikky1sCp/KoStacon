@@ -1,9 +1,13 @@
-//! P2P wire protocol: 4-byte big-endian length + JSON payload.
+//! P2P wire protocol v2: 4-byte big-endian length + JSON payload.
 //!
-//! Messages are intentionally few and idempotent. Gossip floods are stopped by
-//! block-hash and txid de-duplication in the node. Chain synchronization uses
-//! height-based batch requests plus by-hash parent requests, which also lets a
-//! node fetch a competing branch after a fork.
+//! v0.2.0 additions:
+//! * **headers-first sync**: `GetHeaders` / `Headers` announce and transfer
+//!   chain headers before block bodies, then `GetBlocks`/`Blocks` or
+//!   `GetBlock`/`Block` fetch bodies;
+//! * **Dandelion++**: `StemTx` (single-peer stem, carries hop counter) and
+//!   `FluffTx` (normal diffusion). `NewTx` is accepted as a legacy fluff alias
+//!   for tooling but never emitted by v0.2.0 nodes;
+//! * `GetPeers` / `Peers` address gossip and `Ping` / `Pong` liveness.
 //!
 //! Two decoding styles are provided:
 //! * [`read_frame`] / [`write_frame`] for blocking streams (tests, tools);
@@ -12,7 +16,7 @@
 //!   on platforms where timing out a socket read mid-frame would corrupt the
 //!   stream position (notably Windows `SO_RCVTIMEO`).
 
-use kostacon_core::types::{Block, Hash32, Transaction};
+use kostacon_core::types::{Block, BlockHeader, Hash32, Transaction};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -25,7 +29,7 @@ pub struct VersionMessage {
     pub chain_id: Hash32,
     pub height: u64,
     pub tip: Hash32,
-    /// Address this node listens on, for operator diagnostics / future discovery.
+    /// Address this node listens on, for operator diagnostics and discovery.
     pub listen_addr: Option<String>,
     pub agent: String,
 }
@@ -34,12 +38,53 @@ pub struct VersionMessage {
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum Message {
     Version(VersionMessage),
-    GetBlocks { from_height: u64, limit: u32 },
-    Blocks { blocks: Vec<Block> },
-    GetBlock { hash: Hash32 },
-    Block { block: Block },
-    NewBlock { block: Block },
-    NewTx { tx: Transaction },
+    /// Headers-first sync request: headers from `from_height` up to `limit`.
+    GetHeaders {
+        from_height: u64,
+        limit: u32,
+    },
+    Headers {
+        headers: Vec<BlockHeader>,
+    },
+    GetBlocks {
+        from_height: u64,
+        limit: u32,
+    },
+    Blocks {
+        blocks: Vec<Block>,
+    },
+    GetBlock {
+        hash: Hash32,
+    },
+    Block {
+        block: Block,
+    },
+    NewBlock {
+        block: Block,
+    },
+    /// Dandelion++ stem phase: relay to a single peer. `hops` starts at 0.
+    StemTx {
+        tx: Transaction,
+        hops: u8,
+    },
+    /// Dandelion++ fluff phase: ordinary diffusion.
+    FluffTx {
+        tx: Transaction,
+    },
+    /// Legacy alias for `FluffTx` (accepted, never sent by v0.2.0 nodes).
+    NewTx {
+        tx: Transaction,
+    },
+    GetPeers,
+    Peers {
+        addrs: Vec<String>,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
 }
 
 /// Serialize a message into a complete wire frame (length prefix + payload).
@@ -114,7 +159,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Message> {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("error in payload after {filled}/{len} bytes: {e}"),
-                ))
+                ));
             }
         }
     }
@@ -189,7 +234,7 @@ mod tests {
     use super::*;
 
     fn sample() -> Message {
-        Message::GetBlocks {
+        Message::GetHeaders {
             from_height: 7,
             limit: 64,
         }
@@ -205,7 +250,13 @@ mod tests {
             let decoded = reader.next_frame().unwrap();
             if i + 1 == frame.len() {
                 let msg = decoded.expect("complete frame at last byte");
-                assert!(matches!(msg, Message::GetBlocks { from_height: 7, limit: 64 }));
+                assert!(matches!(
+                    msg,
+                    Message::GetHeaders {
+                        from_height: 7,
+                        limit: 64
+                    }
+                ));
             } else {
                 assert!(decoded.is_none());
             }
@@ -225,13 +276,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_and_oversized_lengths() {
+    fn rejects_zero_and_oversized_lengths_and_unknown_messages() {
         let mut reader = FrameReader::new();
         reader.push(&[0, 0, 0, 0]);
         assert!(reader.next_frame().is_err());
         let mut reader = FrameReader::new();
         reader.push(&[0xff, 0xff, 0xff, 0xff]);
         assert!(reader.next_frame().is_err());
+        // Unknown message type rejected.
+        let payload = b"{\"type\":\"bogus\"}";
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(payload);
+        let mut reader = FrameReader::new();
+        reader.push(&frame);
+        assert!(reader.next_frame().is_err());
+        let _ = DecodeProbe;
+    }
+
+    struct DecodeProbe;
+    impl DecodeProbe {
+        #[allow(dead_code)]
+        fn _unused(&self) -> VersionMessage {
+            VersionMessage {
+                protocol: kostacon_core::params::P2P_PROTOCOL_VERSION,
+                chain_id: [0u8; 32],
+                height: 0,
+                tip: [0u8; 32],
+                listen_addr: None,
+                agent: "test".into(),
+            }
+        }
     }
 
     #[test]
@@ -239,7 +313,7 @@ mod tests {
         let frame = encode_frame(&sample()).unwrap();
         let mut cursor = std::io::Cursor::new(frame);
         match read_frame(&mut cursor).unwrap() {
-            Message::GetBlocks { from_height, limit } => {
+            Message::GetHeaders { from_height, limit } => {
                 assert_eq!(from_height, 7);
                 assert_eq!(limit, 64);
             }

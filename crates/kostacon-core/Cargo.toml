@@ -4,10 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["pow"]
+# SHA-256 PoW consensus engine (v0.2.0 default).
+pow = []
+# Feature-gated Proof-of-Useful-Work placeholder. It compiles the ConsensusEngine
+# wiring but every operation returns an explicit "not implemented in v0.2.0"
+# error; no matmul PoUW is implemented.
+pouw = []
+
 [dependencies]
 kostacon-crypto = { path = "../kostacon-crypto" }
 curve25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-

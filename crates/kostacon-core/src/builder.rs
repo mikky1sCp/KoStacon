@@ -10,7 +10,7 @@ use crate::types::{Transaction, TxOutput};
 use kostacon_crypto::coinbase as coinbase_proof;
 use kostacon_crypto::hash::{compress_point, generator_g, random_scalar};
 use kostacon_crypto::stealth::derive_output;
-use kostacon_crypto::{Address, BitDecompositionRangeProof, RangeProofScheme, Scalar};
+use kostacon_crypto::{Address, BulletproofRangeProof, RangeProofScheme, Scalar};
 
 /// Build a fully confidential coinbase transaction paying `subsidy` to
 /// `recipient` as a stealth output.
@@ -22,7 +22,7 @@ pub fn build_coinbase_with_ephemeral(
 ) -> Result<Transaction, CoreError> {
     recipient.validate()?;
     let derived = derive_output(recipient, ephemeral_r, 0, subsidy)?;
-    let range_proof = BitDecompositionRangeProof::prove(subsidy, &derived.blinding, &derived.commitment)
+    let range_proof = BulletproofRangeProof::prove(subsidy, &derived.blinding, &derived.commitment)
         .map_err(|e| CoreError::Wallet(format!("coinbase range proof: {e}")))?;
     let tx_pub_key = compress_point(&(ephemeral_r * generator_g()));
     let cb_proof = coinbase_proof::prove(
@@ -41,6 +41,7 @@ pub fn build_coinbase_with_ephemeral(
     Ok(Transaction {
         version: TX_VERSION,
         coinbase_height: Some(height),
+        fee_tier: 0,
         inputs: Vec::new(),
         outputs: vec![output],
         fee_commitment: None,

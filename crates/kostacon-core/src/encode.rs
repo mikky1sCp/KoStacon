@@ -2,8 +2,11 @@
 //!
 //! JSON is used only for transport/storage; consensus-critical hashes always
 //! use this length-prefixed little-endian encoding, independent of serde.
+//! v0.2.0 uses `/v2` hash domains so v0.1.0 proofs/blocks can never be replayed.
 
-use crate::types::{BlockHeader, Hash32, OutPoint, RangeProof, RingSignature, Transaction, TxInput, TxOutput};
+use crate::types::{
+    BlockHeader, Hash32, OutPoint, RangeProof, RingSignature, Transaction, TxInput, TxOutput,
+};
 use kostacon_crypto::hash::hash256;
 
 fn u8w(w: &mut Vec<u8>, v: u8) {
@@ -27,30 +30,34 @@ fn outpoint(w: &mut Vec<u8>, o: &OutPoint) {
     u32w(w, o.index);
 }
 
-fn range_proof(w: &mut Vec<u8>, rp: &RangeProof) {
-    u32w(w, rp.commitments.len() as u32);
-    for c in &rp.commitments {
-        fixed(w, c.as_bytes());
+/// Canonical encoding of a logarithmic Bulletproofs range proof (v2).
+pub fn range_proof(w: &mut Vec<u8>, rp: &RangeProof) {
+    fixed(w, &rp.a);
+    fixed(w, &rp.s);
+    fixed(w, &rp.t1);
+    fixed(w, &rp.t2);
+    fixed(w, &rp.taux);
+    fixed(w, &rp.mu);
+    fixed(w, &rp.t_hat);
+    fixed(w, &rp.ip_a);
+    fixed(w, &rp.ip_b);
+    u32w(w, rp.l.len() as u32);
+    for p in &rp.l {
+        fixed(w, p);
     }
-    u32w(w, rp.bits.len() as u32);
-    for b in &rp.bits {
-        fixed(w, &b.c0);
-        fixed(w, &b.s0);
-        fixed(w, &b.s1);
-        fixed(w, &b.a0);
-        fixed(w, &b.a1);
+    u32w(w, rp.r.len() as u32);
+    for p in &rp.r {
+        fixed(w, p);
     }
 }
 
-fn ring_signature(w: &mut Vec<u8>, sig: &RingSignature) {
-    fixed(w, &sig.c0);
+/// Canonical encoding of a CLSAG signature.
+pub fn ring_signature(w: &mut Vec<u8>, sig: &RingSignature) {
+    fixed(w, &sig.c1);
+    fixed(w, &sig.d);
     u32w(w, sig.s.len() as u32);
     for s in &sig.s {
         fixed(w, s);
-    }
-    u32w(w, sig.t.len() as u32);
-    for t in &sig.t {
-        fixed(w, t);
     }
 }
 
@@ -94,6 +101,7 @@ pub fn encode_tx_full(tx: &Transaction) -> Vec<u8> {
         }
         None => u8w(&mut w, 0),
     }
+    u8w(&mut w, tx.fee_tier);
     u32w(&mut w, tx.inputs.len() as u32);
     for input in &tx.inputs {
         tx_input_full(&mut w, input);
@@ -134,6 +142,7 @@ pub fn encode_tx_sighash(tx: &Transaction) -> Vec<u8> {
     let mut w = Vec::new();
     u8w(&mut w, tx.version);
     u8w(&mut w, if tx.coinbase_height.is_some() { 1 } else { 0 });
+    u8w(&mut w, tx.fee_tier);
     u32w(&mut w, tx.inputs.len() as u32);
     for input in &tx.inputs {
         tx_input_sighash(&mut w, input);
@@ -154,11 +163,11 @@ pub fn encode_tx_sighash(tx: &Transaction) -> Vec<u8> {
 }
 
 pub fn txid(tx: &Transaction) -> Hash32 {
-    hash256("KoStacon/txid/v1", &[&encode_tx_full(tx)])
+    hash256("KoStacon/txid/v2", &[&encode_tx_full(tx)])
 }
 
 pub fn sighash(tx: &Transaction) -> Hash32 {
-    hash256("KoStacon/sighash/v1", &[&encode_tx_sighash(tx)])
+    hash256("KoStacon/sighash/v2", &[&encode_tx_sighash(tx)])
 }
 
 pub fn encode_header(h: &BlockHeader) -> Vec<u8> {
@@ -174,5 +183,5 @@ pub fn encode_header(h: &BlockHeader) -> Vec<u8> {
 }
 
 pub fn header_hash(h: &BlockHeader) -> Hash32 {
-    hash256("KoStacon/block-hash/v1", &[&encode_header(h)])
+    hash256("KoStacon/block-hash/v2", &[&encode_header(h)])
 }

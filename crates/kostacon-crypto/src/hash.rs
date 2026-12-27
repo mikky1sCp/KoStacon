@@ -1,4 +1,4 @@
-﻿//! Domain-separated hashing helpers.
+//! Domain-separated hashing helpers.
 //!
 //! Every hash in KoStacon is domain separated and every variable-length input is
 //! length-prefixed. This avoids the classic "hash(a || b)" collision where two
@@ -14,10 +14,10 @@ use crate::error::CryptoError;
 use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::Identity;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256, Sha512};
-use curve25519_dalek::traits::Identity;
 use std::sync::OnceLock;
 
 /// First Pedersen generator: the Ristretto255 basepoint `G`.
@@ -170,8 +170,10 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>, CryptoError> {
         }
     };
     for chunk in bytes.chunks_exact(2) {
-        let hi = nib(chunk[0]).ok_or_else(|| CryptoError::InvalidEncoding("bad hex digit".into()))?;
-        let lo = nib(chunk[1]).ok_or_else(|| CryptoError::InvalidEncoding("bad hex digit".into()))?;
+        let hi =
+            nib(chunk[0]).ok_or_else(|| CryptoError::InvalidEncoding("bad hex digit".into()))?;
+        let lo =
+            nib(chunk[1]).ok_or_else(|| CryptoError::InvalidEncoding("bad hex digit".into()))?;
         out.push((hi << 4) | lo);
     }
     Ok(out)

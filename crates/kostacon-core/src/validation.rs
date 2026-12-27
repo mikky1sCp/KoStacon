@@ -1,15 +1,17 @@
 //! Stateless + stateful validation of blocks, transactions and coinbase txs.
 //!
 //! Privacy checks performed here (all mandatory):
-//! * every output has a non-identity stealth key and a valid zero-knowledge
-//!   range proof for its Pedersen commitment;
-//! * every input carries a ring signature of exactly `RING_SIZE` members, with
-//!   ring members resolved from chain outputs and required to be unlocked;
-//! * the ring proof proves `C_in - C_real` is a multiple of `H`, i.e. the
-//!   re-randomized input commitment commits to the same hidden amount;
+//! * every output has a non-identity stealth key and a valid logarithmic
+//!   Bulletproofs range proof for its Pedersen commitment `v*H + y*G`;
+//! * every input carries a CLSAG ring signature with between `MIN_RING_SIZE`
+//!   (8) and `MAX_RING_SIZE` (16) members, with ring members resolved from
+//!   chain outputs and required to be unlocked;
+//! * the CLSAG proof ties the re-randomized input commitment `C_in =
+//!   C_real + delta*G` to the real decoy;
 //! * key images are globally unique within the chain, the mempool and the tx;
 //! * `sum(C_in) = sum(C_out) + C_fee` in the group, and the fee offset
-//!   `C_fee - MIN_FEE*G` has a valid range proof (fee >= MIN_FEE, hidden fee);
+//!   `C_fee - threshold(tier)*H` has a valid range proof. The tier is public,
+//!   the exact fee remains hidden, and the proof implies `fee >= threshold`;
 //! * coinbase outputs commit to exactly the block subsidy via a Schnorr proof.
 //!
 //! No transparent transaction path exists: there are no plaintext amount,
@@ -18,8 +20,8 @@
 use crate::consensus::ConsensusEngine;
 use crate::error::CoreError;
 use crate::params::{
-    block_subsidy, BLOCK_VERSION, MAX_BLOCK_TXS, MAX_FUTURE_DRIFT_SECS, MAX_TX_INPUTS,
-    MAX_TX_OUTPUTS, MIN_FEE, RING_SIZE, TX_VERSION,
+    block_subsidy, fee_tier_threshold, BLOCK_VERSION, MAX_BLOCK_TXS, MAX_FEE_TIER,
+    MAX_FUTURE_DRIFT_SECS, MAX_RING_SIZE, MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE, TX_VERSION,
 };
 use crate::types::{Block, BlockHeader, ChainState, Hash32, OutPoint, Transaction};
 use curve25519_dalek::ristretto::RistrettoPoint;
@@ -28,7 +30,7 @@ use kostacon_crypto::coinbase as coinbase_proof;
 use kostacon_crypto::hash::{decompress_non_identity, hex_encode};
 use kostacon_crypto::ring as ring_sig;
 use kostacon_crypto::stealth::validate_stealth_pub;
-use kostacon_crypto::{BitDecompositionRangeProof, RangeProofScheme};
+use kostacon_crypto::{BulletproofRangeProof, RangeProofScheme};
 use std::collections::HashSet;
 
 fn err_block(msg: impl Into<String>) -> CoreError {
@@ -39,17 +41,50 @@ fn err_tx(msg: impl Into<String>) -> CoreError {
     CoreError::InvalidTransaction(msg.into())
 }
 
+fn reject_old_tx_version(v: u8) -> CoreError {
+    if v == 1 {
+        err_tx(
+            "unsupported tx version 1 (KoStacon v0.1.0 bLSAG/bit-decomposition format); \
+             v0.2.0 requires transaction version 2 (CLSAG + Bulletproofs)",
+        )
+    } else {
+        err_tx(format!(
+            "unsupported tx version {v} (expected {TX_VERSION})"
+        ))
+    }
+}
+
+fn reject_old_block_version(v: u32) -> CoreError {
+    if v == 1 {
+        err_block(
+            "unsupported block version 1 (KoStacon v0.1.0 format); v0.2.0 requires block version 2 \
+             (new hash domains + header version)",
+        )
+    } else {
+        err_block(format!(
+            "unsupported block version {v} (expected {BLOCK_VERSION})"
+        ))
+    }
+}
+
 /// Validate a coinbase transaction for `height`.
 ///
 /// A coinbase has exactly one confidential output. The range proof bounds its
 /// value to 64 bits, and the Schnorr equality proof pins the committed value to
 /// `block_subsidy(height)` without revealing the blinding factor.
-pub fn validate_coinbase(tx: &Transaction, height: u64, expected_subsidy: u64) -> Result<(), CoreError> {
+pub fn validate_coinbase(
+    tx: &Transaction,
+    height: u64,
+    expected_subsidy: u64,
+) -> Result<(), CoreError> {
     if tx.version != TX_VERSION {
-        return Err(err_tx(format!("coinbase: bad version {}", tx.version)));
+        return Err(reject_old_tx_version(tx.version));
     }
     if tx.coinbase_height != Some(height) {
         return Err(err_tx("coinbase: height field does not match block height"));
+    }
+    if tx.fee_tier != 0 {
+        return Err(err_tx("coinbase: must not set a fee tier"));
     }
     if !tx.inputs.is_empty() {
         return Err(err_tx("coinbase: must not have inputs"));
@@ -67,14 +102,20 @@ pub fn validate_coinbase(tx: &Transaction, height: u64, expected_subsidy: u64) -
     out.commitment
         .non_identity_point()
         .map_err(|_| err_tx("coinbase: invalid/identity commitment"))?;
-    if !BitDecompositionRangeProof::verify(&out.commitment, &out.range_proof) {
+    if !BulletproofRangeProof::verify(&out.commitment, &out.range_proof) {
         return Err(err_tx("coinbase: range proof failed"));
     }
     let proof = tx
         .coinbase_proof
         .as_ref()
         .ok_or_else(|| err_tx("coinbase: missing subsidy equality proof"))?;
-    if !coinbase_proof::verify(height, &out.commitment, expected_subsidy, &tx.tx_pub_key, proof) {
+    if !coinbase_proof::verify(
+        height,
+        &out.commitment,
+        expected_subsidy,
+        &tx.tx_pub_key,
+        proof,
+    ) {
         return Err(err_tx("coinbase: subsidy equality proof failed"));
     }
     Ok(())
@@ -90,7 +131,7 @@ pub fn validate_regular_transaction(
     next_height: u64,
 ) -> Result<(), CoreError> {
     if tx.version != TX_VERSION {
-        return Err(err_tx(format!("unsupported tx version {}", tx.version)));
+        return Err(reject_old_tx_version(tx.version));
     }
     if tx.coinbase_height.is_some() || tx.coinbase_proof.is_some() {
         return Err(err_tx("regular tx must not carry coinbase fields"));
@@ -113,6 +154,12 @@ pub fn validate_regular_transaction(
     if state.txids.contains(&txid) || extra_txids.contains(&txid) {
         return Err(err_tx("duplicate transaction id"));
     }
+    if tx.fee_tier > MAX_FEE_TIER {
+        return Err(err_tx(format!(
+            "fee tier {} exceeds maximum {}",
+            tx.fee_tier, MAX_FEE_TIER
+        )));
+    }
     decompress_non_identity(&tx.tx_pub_key)
         .map_err(|_| err_tx("invalid transaction public key"))?;
 
@@ -128,7 +175,7 @@ pub fn validate_regular_transaction(
         .non_identity_point()
         .map_err(|_| err_tx("invalid fee commitment"))?;
 
-    // Outputs: stealth key, non-identity commitment, 64-bit range proof.
+    // Outputs: stealth key, non-identity commitment, 64-bit Bulletproofs range proof.
     let mut sum_out = RistrettoPoint::identity();
     for (i, out) in tx.outputs.iter().enumerate() {
         validate_stealth_pub(&out.stealth_pub)
@@ -137,34 +184,36 @@ pub fn validate_regular_transaction(
             .commitment
             .non_identity_point()
             .map_err(|_| err_tx(format!("output {i}: invalid/identity commitment")))?;
-        if !BitDecompositionRangeProof::verify(&out.commitment, &out.range_proof) {
+        if !BulletproofRangeProof::verify(&out.commitment, &out.range_proof) {
             return Err(err_tx(format!("output {i}: range proof failed")));
         }
         sum_out += c;
     }
 
-    // Fee: C_fee - MIN_FEE*G must be a commitment to a value in [0, 2^64).
-    // This enforces fee >= MIN_FEE without revealing the fee. Fees are burned
-    // in v0.1.0, so no miner needs to learn the fee value.
+    // Fee: tier threshold is public; proof over `C_fee - threshold*H` shows the
+    // hidden fee is at least the threshold (and below 2^64 + threshold).
+    let threshold = fee_tier_threshold(tx.fee_tier)
+        .ok_or_else(|| err_tx(format!("invalid fee tier {}", tx.fee_tier)))?;
     let fee_offset = fee_commitment
-        .sub_value(MIN_FEE)
+        .sub_value(threshold)
         .map_err(|_| err_tx("fee commitment arithmetic failed"))?;
-    if !BitDecompositionRangeProof::verify(&fee_offset, fee_proof) {
-        return Err(err_tx(
-            "fee range proof failed (fee below minimum or malformed)",
-        ));
+    if !BulletproofRangeProof::verify(&fee_offset, fee_proof) {
+        return Err(err_tx(format!(
+            "fee range proof failed (fee below tier {} threshold {threshold} or malformed)",
+            tx.fee_tier
+        )));
     }
 
-    // Inputs: ring + key image uniqueness + signatures.
+    // Inputs: ring + key image uniqueness + CLSAG signatures.
     let sighash = tx.sighash();
     let mut sum_in = RistrettoPoint::identity();
     let mut local_key_images: HashSet<[u8; 32]> = HashSet::new();
 
     for (input_idx, input) in tx.inputs.iter().enumerate() {
-        if input.ring.len() != RING_SIZE {
+        let ring_len = input.ring.len();
+        if !(MIN_RING_SIZE..=MAX_RING_SIZE).contains(&ring_len) {
             return Err(err_tx(format!(
-                "input {input_idx}: ring size {} != {RING_SIZE}",
-                input.ring.len()
+                "input {input_idx}: ring size {ring_len} outside {MIN_RING_SIZE}..={MAX_RING_SIZE}"
             )));
         }
         // Key image: valid non-identity point, not spent anywhere.
@@ -187,8 +236,8 @@ pub fn validate_regular_transaction(
         // Resolve decoys and the real member from the output set. All members
         // must exist and be unlocked at the inclusion height so an immature
         // coinbase cannot hide inside a ring.
-        let mut ring_pubkeys: Vec<[u8; 32]> = Vec::with_capacity(RING_SIZE);
-        let mut ring_commitments: Vec<[u8; 32]> = Vec::with_capacity(RING_SIZE);
+        let mut ring_pubkeys: Vec<[u8; 32]> = Vec::with_capacity(ring_len);
+        let mut ring_commitments: Vec<[u8; 32]> = Vec::with_capacity(ring_len);
         let mut seen_outpoints: HashSet<&OutPoint> = HashSet::new();
         for (member_idx, op) in input.ring.iter().enumerate() {
             if !seen_outpoints.insert(op) {
@@ -221,7 +270,7 @@ pub fn validate_regular_transaction(
             &input.key_image,
             &input.signature,
         )
-        .map_err(|e| err_tx(format!("input {input_idx}: ring signature invalid: {e}")))?;
+        .map_err(|e| err_tx(format!("input {input_idx}: CLSAG signature invalid: {e}")))?;
     }
 
     // Confidential balance equation in the group.
@@ -243,15 +292,13 @@ pub fn validate_block(
     engine: &dyn ConsensusEngine,
     now: Option<u64>,
 ) -> Result<(), CoreError> {
+    engine.check_supported()?;
     let Some(parent) = parent_chain.last() else {
         return Err(err_block("empty parent chain"));
     };
     let parent_hash = crate::encode::header_hash(parent);
     if block.header.version != BLOCK_VERSION {
-        return Err(err_block(format!(
-            "unsupported block version {}",
-            block.header.version
-        )));
+        return Err(reject_old_block_version(block.header.version));
     }
     if parent_chain.len() as u64 != block.header.height {
         return Err(err_block(format!(
@@ -323,8 +370,9 @@ pub fn validate_block(
 /// Validate a standalone candidate genesis block. The genesis hash is the
 /// chain id; every node must load the same genesis block.
 pub fn validate_genesis(block: &Block, engine: &dyn ConsensusEngine) -> Result<(), CoreError> {
+    engine.check_supported()?;
     if block.header.version != BLOCK_VERSION {
-        return Err(err_block("genesis: bad version"));
+        return Err(reject_old_block_version(block.header.version));
     }
     if block.header.height != 0 {
         return Err(err_block("genesis: height must be 0"));

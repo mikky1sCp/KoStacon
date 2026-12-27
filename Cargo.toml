@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -23,6 +23,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 rusqlite = { version = "=0.31.0", features = ["bundled"] }
 thiserror = "=1.0.69"
+aes-gcm = "=0.10.3"
 
 [profile.dev]
 opt-level = 1

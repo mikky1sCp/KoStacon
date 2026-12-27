@@ -20,8 +20,15 @@ pub fn merkle_root(txids: &[Hash32]) -> Hash32 {
         let mut i = 0;
         while i < level.len() {
             let left = &level[i];
-            let right = if i + 1 < level.len() { &level[i + 1] } else { &level[i] };
-            next.push(hash256("KoStacon/merkle-node/v1", &[left.as_slice(), right.as_slice()]));
+            let right = if i + 1 < level.len() {
+                &level[i + 1]
+            } else {
+                &level[i]
+            };
+            next.push(hash256(
+                "KoStacon/merkle-node/v1",
+                &[left.as_slice(), right.as_slice()],
+            ));
             i += 2;
         }
         level = next;

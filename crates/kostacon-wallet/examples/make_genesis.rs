@@ -1,15 +1,19 @@
-//! One-off genesis generator for the KoStacon v0.1.0 dev network.
+//! One-off genesis generator for the KoStacon v0.2.0 dev network.
 //!
 //! Usage:
 //! ```text
 //! cargo run --offline -p kostacon-wallet --example make_genesis -- genesis.json
 //! ```
 //!
-//! The genesis coinbase is fully confidential and pays the initial 50 KST
-//! subsidy to the address derived from the well-known DEV founder seed
-//! `[0x42; 32]`. This seed is public test material and must never be used on a
-//! network with real value. Genesis is mined to the initial difficulty and is
-//! committed into the repository so every node starts from the same chain id.
+//! The genesis coinbase is fully confidential (Bulletproofs range proof,
+//! stealth one-time key, Pedersen commitment, coinbase equality proof) and pays
+//! the initial 50 KST subsidy to the main `kst1` address derived from the
+//! well-known DEV founder seed `[0x42; 32]`. This seed is public test material
+//! and must never be used on a network with real value. Genesis is mined to the
+//! initial difficulty and is committed into the repository so every node starts
+//! from the same chain id. v0.2.0 changed the commitment convention, proof
+//! systems, header hash domain and tx format, so the v0.1.0 genesis file is
+//! intentionally incompatible and must be regenerated (not migrated).
 
 use kostacon_core::builder::build_coinbase;
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
@@ -50,7 +54,10 @@ fn main() {
     println!("genesis written to {out_path} ({} bytes)", json.len());
     println!("hash:            {}", hex_encode(&block.hash()));
     println!("founder address: {}", founder.encode());
-    println!("dev founder seed (PUBLIC TEST KEY): {}", hex_encode(&DEV_FOUNDER_SEED));
+    println!(
+        "dev founder seed (PUBLIC TEST KEY): {}",
+        hex_encode(&DEV_FOUNDER_SEED)
+    );
     println!("merkle root:     {}", hex_encode(&block.header.merkle_root));
     println!("nonce:           {}", block.header.nonce);
 }

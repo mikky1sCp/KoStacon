@@ -1,24 +1,33 @@
-//! Node service: chain tree + fork choice + mempool + wallet + mining + P2P callbacks.
+//! Node service (v0.2.0): chain tree + fork choice + finality guard + mempool
+//! + wallet + mining + P2P callbacks (headers-first sync, Dandelion++).
 //!
-//! ## Chain selection
+//! ## Chain selection and finality
 //! Every valid block is kept in memory and in storage, including side branches.
 //! Cumulative work is `sum(2^difficulty_bits)`. The active chain is the tip with
 //! the greatest work; ties are broken by the lexicographically smaller block
 //! hash. Reorganizations rebuild the derived state (`ChainState`) from genesis
 //! and revalidate/re-add non-conflicting transactions to the mempool.
 //!
+//! **Finality-depth guard:** if the best chain would replace more than
+//! [`FINALITY_DEPTH`] blocks of the current active chain, the node does NOT
+//! reorganize. It logs a warning, records the reason in `finality_halt`, and
+//! rejects that block and every later block with an explicit consensus error
+//! until an operator investigates (possible chain split or attack).
+//!
 //! ## Privacy
 //! The service never decrypts transaction amounts for validation. Range proofs,
-//! ring signatures, key images and commitment balance are checked in
+//! CLSAG ring signatures, key images and commitment balance are checked in
 //! `kostacon_core::validation`. Wallet decryption happens only inside wallet
-//! methods for outputs owned by the supplied/embedded wallet keys.
+//! methods for outputs owned by the embedded wallet keys. Locally sent
+//! transactions are propagated with Dandelion++ (stem then fluff).
 
 use kostacon_core::builder::build_coinbase;
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
+use kostacon_core::encode::header_hash;
 use kostacon_core::error::CoreError;
-use kostacon_core::mempool::Mempool;
+use kostacon_core::mempool::{Mempool, MempoolEntryInfo};
 use kostacon_core::params::{
-    block_subsidy, BLOCK_VERSION, GENESIS_TIMESTAMP,
+    block_subsidy, BLOCK_VERSION, FINALITY_DEPTH, GENESIS_TIMESTAMP, MAX_FUTURE_DRIFT_SECS,
 };
 use kostacon_core::storage::Storage;
 use kostacon_core::types::{Block, BlockHeader, ChainState, Hash32, Transaction};
@@ -27,17 +36,22 @@ use kostacon_crypto::hash::{compress_point, generator_g, hex_encode};
 use kostacon_crypto::ring::compute_key_image;
 use kostacon_crypto::stealth::{recover_output_view, recover_output_with_spend};
 use kostacon_crypto::Address;
-use kostacon_net::network::{PeerInfo, NodeApi};
+use kostacon_net::network::{NodeApi, PeerInfo};
 use kostacon_net::protocol::{Message, VersionMessage};
 use kostacon_net::Network;
 use kostacon_wallet::{Balance, OwnedOutput, OwnedOutputView, Wallet, WALLET_PLAINTEXT_WARNING};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const AGENT: &str = "kostacond/0.1.0";
+pub const AGENT: &str = "kostacond/0.2.0";
 pub const SYNC_BATCH: u32 = 64;
+/// Maximum number of header hashes requested per `Headers` batch when the batch
+/// does not extend our active tip.
+const MAX_SIDE_BRANCH_FETCH: usize = 64;
+const MAX_HEADER_BATCH: usize = 512;
 
 pub fn unix_now() -> u64 {
     SystemTime::now()
@@ -48,9 +62,14 @@ pub fn unix_now() -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportOutcome {
-    Added { hash: Hash32, active_chain_changed: bool },
+    Added {
+        hash: Hash32,
+        active_chain_changed: bool,
+    },
     Known,
-    Orphan { missing_parent: Hash32 },
+    Orphan {
+        missing_parent: Hash32,
+    },
 }
 
 struct NodeInner {
@@ -62,6 +81,9 @@ struct NodeInner {
     active_chain: Vec<Hash32>,
     state: ChainState,
     mempool: Mempool,
+    /// Set when a reorganization deeper than FINALITY_DEPTH was refused. While
+    /// set, all block imports are rejected with this reason.
+    finality_halt: Option<String>,
 }
 
 impl NodeInner {
@@ -83,6 +105,7 @@ impl NodeInner {
             active_chain: vec![gh],
             state,
             mempool: Mempool::new(),
+            finality_halt: None,
         }
     }
 }
@@ -109,6 +132,23 @@ pub struct WalletScan {
     pub next_height: u64,
 }
 
+/// Node-level P2P stats that the network layer cannot observe (message-level
+/// Dandelion counters and headers-first counters).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct P2pNodeStats {
+    pub headers_received: u64,
+    pub headers_validated: u64,
+    pub blocks_received: u64,
+    pub blocks_accepted: u64,
+    pub blocks_rejected: u64,
+    pub stem_received: u64,
+    pub stem_forwarded: u64,
+    pub fluff_received: u64,
+    pub fluff_relayed: u64,
+    pub peers_gossiped: u64,
+    pub peer_addrs_learned: u64,
+}
+
 pub struct NodeService {
     pub chain_id: Hash32,
     pub data_dir: PathBuf,
@@ -117,14 +157,29 @@ pub struct NodeService {
     storage: Arc<dyn Storage>,
     inner: Mutex<NodeInner>,
     wallet: Mutex<Wallet>,
+    wallet_password: Mutex<Option<String>>,
     network: Mutex<Option<Weak<Network>>>,
     listen_addr: Mutex<String>,
+    started_at: Instant,
+    fluff_seen: Mutex<HashSet<Hash32>>,
+    headers_received: AtomicU64,
+    headers_validated: AtomicU64,
+    blocks_received: AtomicU64,
+    blocks_accepted: AtomicU64,
+    blocks_rejected: AtomicU64,
+    stem_received: AtomicU64,
+    stem_forwarded: AtomicU64,
+    fluff_received: AtomicU64,
+    fluff_relayed: AtomicU64,
+    peers_gossiped: AtomicU64,
+    peer_addrs_learned: AtomicU64,
 }
 
 impl NodeService {
-    /// Open or initialize a node. If storage is empty, `genesis` is validated,
-    /// saved and made the active chain. If storage is non-empty, the genesis hash
-    /// must match the stored chain id.
+    /// Open or initialize a node with a plaintext (development) wallet file.
+    /// If storage is empty, `genesis` is validated, saved and made the active
+    /// chain. If storage is non-empty, the genesis hash must match the stored
+    /// chain id.
     pub fn open(
         storage: Arc<dyn Storage>,
         engine: Arc<dyn ConsensusEngine>,
@@ -133,6 +188,33 @@ impl NodeService {
         wallet_path: PathBuf,
         listen_addr: String,
     ) -> Result<Arc<Self>, CoreError> {
+        Self::open_with_wallet_password(
+            storage,
+            engine,
+            genesis,
+            data_dir,
+            wallet_path,
+            listen_addr,
+            None,
+        )
+    }
+
+    /// Like [`NodeService::open`], but the wallet file is encrypted at rest
+    /// with AES-256-GCM under `wallet_password` (PBKDF2-HMAC-SHA512). An
+    /// existing encrypted wallet requires the same password; an existing
+    /// plaintext wallet can be opened without a password and re-saved through
+    /// [`NodeService::encrypt_wallet_file`] migration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_wallet_password(
+        storage: Arc<dyn Storage>,
+        engine: Arc<dyn ConsensusEngine>,
+        genesis: Block,
+        data_dir: PathBuf,
+        wallet_path: PathBuf,
+        listen_addr: String,
+        wallet_password: Option<String>,
+    ) -> Result<Arc<Self>, CoreError> {
+        engine.check_supported()?;
         validate_genesis(&genesis, &*engine)?;
         let genesis_hash = genesis.hash();
         let all_blocks = storage.load_all_blocks()?;
@@ -151,18 +233,34 @@ impl NodeService {
                     )
                 })?;
             let _ = stored_genesis;
-            let tip = storage
-                .load_tip_hash()?
-                .ok_or_else(|| CoreError::Storage("database has blocks but no active tip".into()))?;
+            let tip = storage.load_tip_hash()?.ok_or_else(|| {
+                CoreError::Storage("database has blocks but no active tip".into())
+            })?;
             Self::load_inner(all_blocks, genesis_hash, tip, &*engine)?
         };
 
         let wallet = if wallet_path.exists() {
-            Wallet::load(&wallet_path)?
+            match &wallet_password {
+                Some(pw) => Wallet::load_encrypted(&wallet_path, pw)?,
+                None => {
+                    if Wallet::is_encrypted(&wallet_path).unwrap_or(false) {
+                        return Err(CoreError::Wallet(format!(
+                            "wallet file {} is encrypted; set KOSTACOND_WALLET_PASSWORD (do not pass secrets on the command line) or call NodeService::open_with_wallet_password",
+                            wallet_path.display()
+                        )));
+                    }
+                    Wallet::load(&wallet_path)?
+                }
+            }
         } else {
             let w = Wallet::new_random();
-            w.save(&wallet_path)?;
-            eprintln!("[wallet] {WALLET_PLAINTEXT_WARNING}");
+            match &wallet_password {
+                Some(pw) => w.save_encrypted(&wallet_path, pw)?,
+                None => {
+                    w.save(&wallet_path)?;
+                    eprintln!("[wallet] {WALLET_PLAINTEXT_WARNING}");
+                }
+            }
             w
         };
 
@@ -174,8 +272,22 @@ impl NodeService {
             storage,
             inner: Mutex::new(inner),
             wallet: Mutex::new(wallet),
+            wallet_password: Mutex::new(wallet_password),
             network: Mutex::new(None),
             listen_addr: Mutex::new(listen_addr),
+            started_at: Instant::now(),
+            fluff_seen: Mutex::new(HashSet::new()),
+            headers_received: AtomicU64::new(0),
+            headers_validated: AtomicU64::new(0),
+            blocks_received: AtomicU64::new(0),
+            blocks_accepted: AtomicU64::new(0),
+            blocks_rejected: AtomicU64::new(0),
+            stem_received: AtomicU64::new(0),
+            stem_forwarded: AtomicU64::new(0),
+            fluff_received: AtomicU64::new(0),
+            fluff_relayed: AtomicU64::new(0),
+            peers_gossiped: AtomicU64::new(0),
+            peer_addrs_learned: AtomicU64::new(0),
         }))
     }
 
@@ -187,7 +299,9 @@ impl NodeService {
     ) -> Result<NodeInner, CoreError> {
         let map: HashMap<Hash32, Block> = all_blocks.into_iter().map(|b| (b.hash(), b)).collect();
         if !map.contains_key(&genesis_hash) {
-            return Err(CoreError::Storage("genesis block missing from database".into()));
+            return Err(CoreError::Storage(
+                "genesis block missing from database".into(),
+            ));
         }
         // Build child adjacency from parent pointers.
         let mut children: HashMap<Hash32, Vec<Hash32>> = HashMap::new();
@@ -202,7 +316,10 @@ impl NodeService {
         let mut tips: HashSet<Hash32> = HashSet::new();
         let genesis = map.get(&genesis_hash).unwrap();
         blocks.insert(genesis_hash, genesis.clone());
-        work.insert(genesis_hash, engine.block_work(genesis.header.difficulty_bits));
+        work.insert(
+            genesis_hash,
+            engine.block_work(genesis.header.difficulty_bits),
+        );
         let mut queue = VecDeque::from([genesis_hash]);
         while let Some(parent) = queue.pop_front() {
             let kids = children.get(&parent).cloned().unwrap_or_default();
@@ -216,13 +333,18 @@ impl NodeService {
                     }
                     blocks.insert(child, cb.clone());
                     let pw = *work.get(&parent).unwrap_or(&0);
-                    work.insert(child, pw.saturating_add(engine.block_work(cb.header.difficulty_bits)));
+                    work.insert(
+                        child,
+                        pw.saturating_add(engine.block_work(cb.header.difficulty_bits)),
+                    );
                     queue.push_back(child);
                 }
             }
         }
         if !blocks.contains_key(&committed_tip) {
-            return Err(CoreError::Storage("stored tip is not connected to genesis".into()));
+            return Err(CoreError::Storage(
+                "stored tip is not connected to genesis".into(),
+            ));
         }
         let mut active_chain = Vec::new();
         let mut cur = committed_tip;
@@ -236,7 +358,9 @@ impl NodeService {
                 .ok_or_else(|| CoreError::Storage("broken parent chain at tip".into()))?;
             cur = b.header.prev_hash;
             if active_chain.len() > blocks.len() + 1 {
-                return Err(CoreError::Storage("cycle in stored block parent links".into()));
+                return Err(CoreError::Storage(
+                    "cycle in stored block parent links".into(),
+                ));
             }
         }
         active_chain.reverse();
@@ -254,6 +378,7 @@ impl NodeService {
             active_chain,
             state,
             mempool: Mempool::new(),
+            finality_halt: None,
         })
     }
 
@@ -270,7 +395,10 @@ impl NodeService {
     }
 
     fn network(&self) -> Option<Arc<Network>> {
-        self.network.lock().ok().and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
+        self.network
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
     }
 
     pub fn broadcast(&self, msg: &Message) {
@@ -283,28 +411,62 @@ impl NodeService {
         self.engine.name().to_string()
     }
 
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
     pub fn height(&self) -> u64 {
         self.inner.lock().map(|i| i.state.height).unwrap_or(0)
     }
 
     pub fn tip_hash(&self) -> Hash32 {
-        self.inner.lock().map(|i| i.state.tip_hash).unwrap_or([0u8; 32])
+        self.inner
+            .lock()
+            .map(|i| i.state.tip_hash)
+            .unwrap_or([0u8; 32])
     }
 
     pub fn block_count(&self) -> u64 {
         self.height().saturating_add(1)
     }
 
+    /// Reason the node halted after a too-deep reorganization attempt, if any.
+    pub fn finality_halt(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|i| i.finality_halt.clone())
+    }
+
     pub fn mempool_len(&self) -> usize {
         self.inner.lock().map(|i| i.mempool.len()).unwrap_or(0)
     }
 
-    /// Transaction ids currently waiting in the mempool, in inclusion order.
+    /// Transaction ids currently waiting in the mempool, in inclusion order
+    /// (fee tier descending, arrival ascending).
     pub fn mempool_txids(&self) -> Vec<Hash32> {
         self.inner
             .lock()
-            .map(|i| i.mempool.ordered_txids().to_vec())
+            .map(|i| i.mempool.ordered_txids())
             .unwrap_or_default()
+    }
+
+    pub fn mempool_entries(&self) -> Vec<MempoolEntryInfo> {
+        self.inner
+            .lock()
+            .map(|i| i.mempool.entries_in_order())
+            .unwrap_or_default()
+    }
+
+    pub fn mempool_entry(&self, txid: &Hash32) -> Option<MempoolEntryInfo> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|i| i.mempool.entry_info(txid))
+    }
+
+    pub fn mempool_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|i| i.mempool.total_bytes())
+            .unwrap_or(0)
     }
 
     pub fn peer_count(&self) -> usize {
@@ -313,6 +475,26 @@ impl NodeService {
 
     pub fn peers_info(&self) -> Vec<PeerInfo> {
         self.network().map(|n| n.peers_info()).unwrap_or_default()
+    }
+
+    pub fn network_stats(&self) -> Option<kostacon_net::network::NetworkStats> {
+        self.network().map(|n| n.stats())
+    }
+
+    pub fn p2p_node_stats(&self) -> P2pNodeStats {
+        P2pNodeStats {
+            headers_received: self.headers_received.load(Ordering::Relaxed),
+            headers_validated: self.headers_validated.load(Ordering::Relaxed),
+            blocks_received: self.blocks_received.load(Ordering::Relaxed),
+            blocks_accepted: self.blocks_accepted.load(Ordering::Relaxed),
+            blocks_rejected: self.blocks_rejected.load(Ordering::Relaxed),
+            stem_received: self.stem_received.load(Ordering::Relaxed),
+            stem_forwarded: self.stem_forwarded.load(Ordering::Relaxed),
+            fluff_received: self.fluff_received.load(Ordering::Relaxed),
+            fluff_relayed: self.fluff_relayed.load(Ordering::Relaxed),
+            peers_gossiped: self.peers_gossiped.load(Ordering::Relaxed),
+            peer_addrs_learned: self.peer_addrs_learned.load(Ordering::Relaxed),
+        }
     }
 
     pub fn next_difficulty_bits(&self) -> u32 {
@@ -355,9 +537,31 @@ impl NodeService {
         out
     }
 
+    /// Active-chain headers starting at `from_height` (for `GetHeaders`).
+    pub fn get_headers_from_height(&self, from_height: u64, limit: u32) -> Vec<BlockHeader> {
+        let Ok(inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let limit = limit.min(MAX_HEADER_BATCH as u32) as usize;
+        let start = from_height as usize;
+        if start >= inner.active_chain.len() {
+            return Vec::new();
+        }
+        inner
+            .active_chain
+            .iter()
+            .skip(start)
+            .take(limit)
+            .filter_map(|h| inner.blocks.get(h).map(|b| b.header.clone()))
+            .collect()
+    }
+
     /// Find a transaction in the active chain or mempool.
     /// Returns `(tx, block_height_if_confirmed, block_hash_if_confirmed)`.
-    pub fn find_transaction(&self, txid: &Hash32) -> Option<(Transaction, Option<u64>, Option<Hash32>)> {
+    pub fn find_transaction(
+        &self,
+        txid: &Hash32,
+    ) -> Option<(Transaction, Option<u64>, Option<Hash32>)> {
         let inner = self.inner.lock().ok()?;
         for bh in inner.active_chain.iter().rev() {
             if let Some(block) = inner.blocks.get(bh) {
@@ -368,10 +572,7 @@ impl NodeService {
                 }
             }
         }
-        inner
-            .mempool
-            .get(txid)
-            .map(|tx| (tx.clone(), None, None))
+        inner.mempool.get(txid).map(|tx| (tx.clone(), None, None))
     }
 
     pub fn active_blocks_snapshot(&self) -> Vec<Block> {
@@ -393,6 +594,35 @@ impl NodeService {
     }
 
     // ------------------------------------------------------------------
+    // Diagnostics helpers
+    // ------------------------------------------------------------------
+
+    pub fn storage_integrity_check(&self) -> Result<String, CoreError> {
+        self.storage.integrity_check()
+    }
+
+    pub fn storage_schema_version(&self) -> Result<Option<String>, CoreError> {
+        self.storage.get_meta("schema_version")
+    }
+
+    pub fn prune_noncanonical_below(&self, height: u64) -> Result<usize, CoreError> {
+        self.storage.prune_noncanonical_below(height)
+    }
+
+    /// Known block count including side branches (in memory).
+    pub fn known_block_count(&self) -> usize {
+        self.inner.lock().map(|i| i.blocks.len()).unwrap_or(0)
+    }
+
+    /// Number of known side-branch tips other than the active tip.
+    pub fn side_tip_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|i| i.tips.len().saturating_sub(1))
+            .unwrap_or(0)
+    }
+
+    // ------------------------------------------------------------------
     // Import and fork choice
     // ------------------------------------------------------------------
 
@@ -405,7 +635,13 @@ impl NodeService {
             let chain = blocks_for_chain(inner, parent_hash)?;
             ChainState::from_blocks(&chain)
         };
-        validate_block(block, &headers, &parent_state, &*self.engine, Some(unix_now()))
+        validate_block(
+            block,
+            &headers,
+            &parent_state,
+            &*self.engine,
+            Some(unix_now()),
+        )
     }
 
     fn insert_connected(&self, inner: &mut NodeInner, block: &Block, parent_work: u128) -> Hash32 {
@@ -426,6 +662,11 @@ impl NodeService {
         block: Block,
         now: u64,
     ) -> Result<ImportOutcome, CoreError> {
+        if let Some(reason) = &inner.finality_halt {
+            return Err(CoreError::Consensus(format!(
+                "node is halted after a finality-depth reorganization attempt: {reason}"
+            )));
+        }
         let hash = block.hash();
         if inner.blocks.contains_key(&hash) {
             return Ok(ImportOutcome::Known);
@@ -440,11 +681,17 @@ impl NodeService {
                 eprintln!(
                     "[chain] orphan block {} height {} waiting for parent {}",
                     &hex_encode(&hash)[..16],
-                    inner.orphans.get(&hash).map(|b| b.header.height).unwrap_or(0),
+                    inner
+                        .orphans
+                        .get(&hash)
+                        .map(|b| b.header.height)
+                        .unwrap_or(0),
                     &hex_encode(&parent_hash)[..16]
                 );
             }
-            return Ok(ImportOutcome::Orphan { missing_parent: parent_hash });
+            return Ok(ImportOutcome::Orphan {
+                missing_parent: parent_hash,
+            });
         }
 
         // Validate the directly submitted block.
@@ -514,14 +761,36 @@ impl NodeService {
         let mut active_chain_changed = false;
         if best != active_tip {
             let new_chain_hashes = chain_hashes(inner, best)?;
+            let common = new_chain_hashes
+                .iter()
+                .zip(inner.active_chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let depth = inner.active_chain.len().saturating_sub(common) as u64;
+            let is_reorg = !new_chain_hashes.starts_with(&inner.active_chain);
+
+            // Finality-depth guard: refuse and halt on a too-deep reorganization.
+            if depth > FINALITY_DEPTH {
+                let old_tip = inner.active_chain.last().copied().unwrap_or([0u8; 32]);
+                let new_tip = *new_chain_hashes.last().unwrap_or(&[0u8; 32]);
+                let msg = format!(
+                    "reorganization depth {depth} from old tip {} (height {}) to candidate tip {} (height {}) exceeds FINALITY_DEPTH {FINALITY_DEPTH}; refusing to reorganize automatically (possible chain split or attack). Node halted: investigate and resync manually.",
+                    &hex_encode(&old_tip)[..16],
+                    inner.state.height,
+                    &hex_encode(&new_tip)[..16],
+                    new_chain_hashes.len().saturating_sub(1),
+                );
+                inner.finality_halt = Some(msg.clone());
+                eprintln!("[chain] WARNING: {msg}");
+                return Err(CoreError::Consensus(format!("finality halt: {msg}")));
+            }
+
             let new_blocks: Vec<Block> = new_chain_hashes
                 .iter()
                 .map(|h| inner.blocks[h].clone())
                 .collect();
             let new_state = ChainState::from_blocks(&new_blocks);
             let old_blocks = blocks_for_chain(inner, active_tip)?;
-            // A pure tip extension keeps the old active chain as a prefix.
-            let is_reorg = !new_chain_hashes.starts_with(&inner.active_chain);
 
             // Persist the new canonical chain before exposing it in memory.
             self.storage.set_canonical_chain(&new_blocks)?;
@@ -545,10 +814,11 @@ impl NodeService {
             inner.mempool = new_pool;
             active_chain_changed = true;
             eprintln!(
-                "[chain] active tip height={} hash={} (reorg={})",
+                "[chain] active tip height={} hash={} (reorg={} depth={})",
                 inner.state.height,
                 &hex_encode(&inner.state.tip_hash)[..16],
-                is_reorg
+                is_reorg,
+                depth
             );
         }
 
@@ -571,6 +841,7 @@ impl NodeService {
     fn import_from_peer(&self, block: Block) -> Vec<Message> {
         let hash = block.hash();
         let now = unix_now();
+        self.blocks_received.fetch_add(1, Ordering::Relaxed);
         let outcome = {
             let Ok(mut inner) = self.inner.lock() else {
                 return Vec::new();
@@ -579,6 +850,7 @@ impl NodeService {
         };
         match outcome {
             Ok(ImportOutcome::Added { .. }) => {
+                self.blocks_accepted.fetch_add(1, Ordering::Relaxed);
                 self.broadcast(&Message::NewBlock { block });
                 Vec::new()
             }
@@ -589,9 +861,12 @@ impl NodeService {
                     &hex_encode(&missing_parent)[..16],
                     &hex_encode(&hash)[..16]
                 );
-                vec![Message::GetBlock { hash: missing_parent }]
+                vec![Message::GetBlock {
+                    hash: missing_parent,
+                }]
             }
             Err(e) => {
+                self.blocks_rejected.fetch_add(1, Ordering::Relaxed);
                 eprintln!("[chain] rejected block {}: {e}", &hex_encode(&hash)[..16]);
                 Vec::new()
             }
@@ -602,28 +877,62 @@ impl NodeService {
     // Transactions and mining
     // ------------------------------------------------------------------
 
-    pub fn submit_transaction(&self, tx: Transaction, broadcast: bool) -> Result<Hash32, CoreError> {
+    /// Validate and add a transaction to the mempool. With `broadcast = true`
+    /// it is relayed via Dandelion++ (`StemTx` to one outbound peer, or
+    /// `FluffTx` to all when selected/needed).
+    pub fn submit_transaction(
+        &self,
+        tx: Transaction,
+        broadcast: bool,
+    ) -> Result<Hash32, CoreError> {
         let txid = tx.txid();
         {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| CoreError::Storage("node state mutex poisoned".into()))?;
+            if let Some(reason) = &inner.finality_halt {
+                return Err(CoreError::Consensus(format!(
+                    "node is halted after a finality-depth reorganization attempt: {reason}"
+                )));
+            }
             let next_height = inner.state.height + 1;
             let NodeInner { mempool, state, .. } = &mut *inner;
             mempool.add(tx.clone(), state, next_height)?;
-            eprintln!("[mempool] accepted tx {} (size {} bytes)", &hex_encode(&txid)[..16], tx.total_proof_bytes());
+            eprintln!(
+                "[mempool] accepted tx {} tier={} size={} bytes",
+                &hex_encode(&txid)[..16],
+                tx.fee_tier,
+                tx.weight_bytes()
+            );
         }
         if broadcast {
-            self.broadcast(&Message::NewTx { tx });
+            if let Some(net) = self.network() {
+                let fluffed_directly = net.relay_transaction(&tx, true);
+                if fluffed_directly {
+                    if let Ok(mut seen) = self.fluff_seen.lock() {
+                        if seen.len() > 100_000 {
+                            seen.clear();
+                        }
+                        seen.insert(txid);
+                    }
+                }
+            }
         }
         Ok(txid)
     }
 
     /// Mine one block paying the subsidy to `address`, including valid mempool
-    /// transactions. Retries if another block changes the tip while hashing.
+    /// transactions (ordered by fee tier, then arrival). Retries if another
+    /// block changes the tip while hashing.
     pub fn mine_one(&self, address: &Address) -> Result<Hash32, CoreError> {
+        self.engine.check_supported()?;
         address.validate()?;
+        if let Some(reason) = self.finality_halt() {
+            return Err(CoreError::Consensus(format!(
+                "node is halted after a finality-depth reorganization attempt: {reason}"
+            )));
+        }
         for _attempt in 0..8 {
             let snapshot = {
                 let inner = self
@@ -658,7 +967,10 @@ impl NodeService {
             let mut header = Block::header_with_root(height, prev_hash, ts, bits, txs.clone());
             header.version = BLOCK_VERSION;
             header.nonce = 0;
-            let mut block = Block { header, transactions: txs };
+            let mut block = Block {
+                header,
+                transactions: txs,
+            };
             self.engine.mine(&mut block.header)?;
             let hash = block.hash();
             eprintln!(
@@ -699,7 +1011,9 @@ impl NodeService {
                 }
             }
         }
-        Err(CoreError::Consensus("could not mine a stable block after retries".into()))
+        Err(CoreError::Consensus(
+            "could not mine a stable block after retries".into(),
+        ))
     }
 
     pub fn mine_blocks(&self, address: &Address, count: u64) -> Result<Vec<Hash32>, CoreError> {
@@ -714,13 +1028,74 @@ impl NodeService {
     // Wallet methods
     // ------------------------------------------------------------------
 
+    fn save_wallet(&self, w: &Wallet) -> Result<(), CoreError> {
+        let pw = self
+            .wallet_password
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet password mutex poisoned".into()))?
+            .clone();
+        match pw {
+            Some(pw) => w.save_encrypted(&self.wallet_path, &pw),
+            None => w.save(&self.wallet_path),
+        }
+    }
+
+    pub fn wallet_is_encrypted(&self) -> bool {
+        Wallet::is_encrypted(&self.wallet_path).unwrap_or(false)
+    }
+
+    /// Upgrade a plaintext wallet file to an encrypted v2 file using
+    /// `password` and switch this service to encrypted persistence. Also used
+    /// to rotate the password of an already-encrypted wallet that the service
+    /// opened successfully. Refuses an empty password.
+    pub fn encrypt_wallet_file(&self, password: &str) -> Result<(), CoreError> {
+        if password.is_empty() {
+            return Err(CoreError::Wallet(
+                "wallet password must not be empty".into(),
+            ));
+        }
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        w.save_encrypted(&self.wallet_path, password)?;
+        let mut guard = self
+            .wallet_password
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet password mutex poisoned".into()))?;
+        *guard = Some(password.to_string());
+        Ok(())
+    }
+
+    /// Seed the wallet from a BIP39 mnemonic (restore path) and persist it.
+    /// The restored wallet must be reopened or addressed via `getnewaddress`
+    /// before spending. Existing wallet files are never overwritten by
+    /// accident: the caller must ensure the wallet file was absent or has
+    /// already been backed up.
+    pub fn wallet_restore_from_mnemonic(
+        &self,
+        phrase: &str,
+        passphrase: &str,
+    ) -> Result<[u8; 32], CoreError> {
+        use sha2::{Digest, Sha256};
+        let restored = Wallet::from_mnemonic(phrase, passphrase)?;
+        let fingerprint: [u8; 32] = Sha256::digest(restored.seed_hex().as_bytes()).into();
+        let mut w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        *w = restored;
+        self.save_wallet(&w)?;
+        Ok(fingerprint)
+    }
+
     pub fn wallet_new_address(&self) -> Result<(u32, Address), CoreError> {
         let mut w = self
             .wallet
             .lock()
             .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
         let (idx, addr) = w.allocate_address();
-        w.save(&self.wallet_path)?;
+        self.save_wallet(&w)?;
         Ok((idx, addr))
     }
 
@@ -732,7 +1107,25 @@ impl NodeService {
     }
 
     pub fn wallet_address_count(&self) -> usize {
-        self.wallet.lock().map(|w| w.next_index() as usize).unwrap_or(0)
+        self.wallet
+            .lock()
+            .map(|w| w.next_index() as usize)
+            .unwrap_or(0)
+    }
+
+    pub fn wallet_ring_size(&self) -> usize {
+        self.wallet.lock().map(|w| w.ring_size()).unwrap_or(0)
+    }
+
+    /// Configure the ring size (8..=16) the embedded wallet uses for new
+    /// transactions. The setting is per-process and not written to the wallet
+    /// file.
+    pub fn wallet_set_ring_size(&self, ring_size: usize) -> Result<(), CoreError> {
+        let mut w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        w.set_ring_size(ring_size)
     }
 
     pub fn wallet_default_address(&self) -> Result<Address, CoreError> {
@@ -740,9 +1133,9 @@ impl NodeService {
             .wallet
             .lock()
             .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
-        w.latest_address()
-            .map(|(_, a)| a)
-            .ok_or_else(|| CoreError::Wallet("wallet has no address; call getnewaddress first".into()))
+        w.latest_address().map(|(_, a)| a).ok_or_else(|| {
+            CoreError::Wallet("wallet has no address; call getnewaddress first".into())
+        })
     }
 
     pub fn wallet_scan(&self) -> Result<WalletScan, CoreError> {
@@ -829,12 +1222,18 @@ impl NodeService {
         };
         let address = match address_str {
             Some(s) => {
-                let addr = Address::decode(s).map_err(|e| CoreError::Wallet(format!("invalid address: {e}")))?;
-                if compress_point(&(view * generator_g())) != addr.view_pub {
+                let addr = Address::decode(s)
+                    .map_err(|e| CoreError::Wallet(format!("invalid address: {e}")))?;
+                // Both main and subaddresses use the master view secret `a`
+                // with the base ECDH key (A for main, carried base A for sub).
+                let expected_view_pub = addr.ecdh_view_pub();
+                if compress_point(&(view * generator_g())) != *expected_view_pub {
                     return Err(CoreError::Wallet(
                         "view key does not correspond to the supplied address".into(),
                     ));
                 }
+                // Main: spend secret b with bG = B. Subaddress: subaddress
+                // spend secret d = b + m with dG = D = spend_pub.
                 if let Some(b) = &spend {
                     if compress_point(&(b * generator_g())) != addr.spend_pub {
                         return Err(CoreError::Wallet(
@@ -847,7 +1246,8 @@ impl NodeService {
             None => {
                 let Some(b) = &spend else {
                     return Err(CoreError::Wallet(
-                        "scanoutputs requires either an address (view-only scan) or a spend key".into(),
+                        "scanoutputs requires either an address (view-only scan) or a spend key"
+                            .into(),
                     ));
                 };
                 Address::from_secret(&view, b)
@@ -945,9 +1345,182 @@ impl NodeService {
         );
         header.version = BLOCK_VERSION;
         engine.mine(&mut header)?;
-        let block = Block { header, transactions: vec![tx] };
+        let block = Block {
+            header,
+            transactions: vec![tx],
+        };
         validate_genesis(&block, &engine)?;
         Ok(block)
+    }
+
+    // ------------------------------------------------------------------
+    // P2P message handling
+    // ------------------------------------------------------------------
+
+    /// Headers-first step 1: validate a batch of headers, then request bodies
+    /// for unknown blocks (batched `GetBlocks` when the batch extends our tip,
+    /// per-hash `GetBlock` for side branches). Bodies are never requested for
+    /// headers that fail continuity, PoW or expected-difficulty checks.
+    fn handle_headers(&self, headers: Vec<BlockHeader>) -> Vec<Message> {
+        self.headers_received.fetch_add(1, Ordering::Relaxed);
+        if headers.is_empty() {
+            return Vec::new();
+        }
+        let now = unix_now();
+        let inner = match self.inner.lock() {
+            Ok(i) => i,
+            Err(_) => return Vec::new(),
+        };
+        let first = &headers[0];
+        if first.height == 0 || !inner.blocks.contains_key(&first.prev_hash) {
+            // We do not know the fork point yet: fetch the parent block body.
+            return vec![Message::GetBlock {
+                hash: first.prev_hash,
+            }];
+        }
+        let mut chain_headers = match headers_for_chain(&inner, first.prev_hash) {
+            Ok(h) => h,
+            Err(_) => return Vec::new(),
+        };
+        let mut unknown: Vec<Hash32> = Vec::new();
+        let mut validated = 0usize;
+        let mut last_hash = first.prev_hash;
+        for (i, h) in headers.iter().take(MAX_HEADER_BATCH).enumerate() {
+            let expected_height = match first.height.checked_add(i as u64) {
+                Some(v) => v,
+                None => break,
+            };
+            if h.height != expected_height || h.version != BLOCK_VERSION {
+                eprintln!("[headers] dropping batch at header {i}: bad height/version");
+                break;
+            }
+            if h.prev_hash != last_hash {
+                eprintln!(
+                    "[headers] dropping batch at height {}: broken prev_hash link",
+                    h.height
+                );
+                break;
+            }
+            let parent_ts = chain_headers.last().map(|p| p.timestamp).unwrap_or(0);
+            if h.timestamp < parent_ts || h.timestamp > now.saturating_add(MAX_FUTURE_DRIFT_SECS) {
+                eprintln!(
+                    "[headers] rejecting header at height {}: bad timestamp",
+                    h.height
+                );
+                break;
+            }
+            let expected_bits = self.engine.expected_difficulty_bits(&chain_headers);
+            if h.difficulty_bits != expected_bits {
+                eprintln!(
+                    "[headers] rejecting header at height {}: difficulty {} != expected {expected_bits}",
+                    h.height, h.difficulty_bits
+                );
+                break;
+            }
+            if !self.engine.verify_pow(h) {
+                eprintln!(
+                    "[headers] rejecting header at height {}: insufficient proof of work",
+                    h.height
+                );
+                break;
+            }
+            let hash = header_hash(h);
+            last_hash = hash;
+            chain_headers.push(h.clone());
+            validated += 1;
+            if !inner.blocks.contains_key(&hash) {
+                unknown.push(hash);
+            }
+        }
+        self.headers_validated
+            .fetch_add(validated as u64, Ordering::Relaxed);
+        if validated == 0 {
+            return Vec::new();
+        }
+        // Only when the entire validated prefix extends our active tip can we
+        // request the bodies as a contiguous range.
+        if first.prev_hash == inner.state.tip_hash {
+            if unknown.is_empty() {
+                // Headers are already known; nothing to fetch.
+                return Vec::new();
+            }
+            let from_height = first.height;
+            return vec![Message::GetBlocks {
+                from_height,
+                limit: (validated as u32).min(MAX_HEADER_BATCH as u32),
+            }];
+        }
+        unknown
+            .into_iter()
+            .take(MAX_SIDE_BRANCH_FETCH)
+            .map(|hash| Message::GetBlock { hash })
+            .collect()
+    }
+
+    fn relay_fluff(&self, except: Option<u64>, tx: Transaction, net: &Network) {
+        net.broadcast_except(except, &Message::FluffTx { tx });
+        net.note_fluff_broadcast();
+        self.fluff_relayed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn handle_stem(&self, peer_id: u64, tx: Transaction, hops: u8) -> Vec<Message> {
+        self.stem_received.fetch_add(1, Ordering::Relaxed);
+        // Validate and add locally without normal gossip.
+        if self.submit_transaction(tx.clone(), false).is_err() {
+            return Vec::new();
+        }
+        let Some(net) = self.network() else {
+            // No live network (direct handler call): report fluff to the
+            // caller so the transaction is not silently dropped.
+            return vec![Message::FluffTx { tx }];
+        };
+        let stem_hops = net.dandelion_config().stem_hops;
+        if hops >= stem_hops {
+            self.relay_fluff(Some(peer_id), tx, &net);
+            return Vec::new();
+        }
+        match net.pick_outbound_except(peer_id) {
+            Some(next) => {
+                if net.send_to(
+                    next,
+                    &Message::StemTx {
+                        tx: tx.clone(),
+                        hops: hops.saturating_add(1),
+                    },
+                ) {
+                    net.note_stem_forwarded();
+                    self.stem_forwarded.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.relay_fluff(Some(peer_id), tx, &net);
+                }
+            }
+            None => self.relay_fluff(Some(peer_id), tx, &net),
+        }
+        Vec::new()
+    }
+
+    fn handle_fluff(&self, peer_id: u64, tx: Transaction) -> Vec<Message> {
+        self.fluff_received.fetch_add(1, Ordering::Relaxed);
+        let txid = tx.txid();
+        let first_time = match self.fluff_seen.lock() {
+            Ok(mut seen) => {
+                if seen.len() > 100_000 {
+                    seen.clear();
+                }
+                seen.insert(txid)
+            }
+            Err(_) => false,
+        };
+        if !first_time {
+            return Vec::new();
+        }
+        // Accept into our mempool if new; duplicates are fine (we relay the
+        // fluff once regardless, which is what diffuses it across the network).
+        let _ = self.submit_transaction(tx.clone(), false);
+        if let Some(net) = self.network() {
+            self.relay_fluff(Some(peer_id), tx, &net);
+        }
+        Vec::new()
     }
 }
 
@@ -1038,7 +1611,11 @@ impl NodeApi for NodeService {
             chain_id: self.chain_id,
             height,
             tip,
-            listen_addr: if listen_addr.is_empty() { None } else { Some(listen_addr) },
+            listen_addr: if listen_addr.is_empty() {
+                None
+            } else {
+                Some(listen_addr)
+            },
             agent: AGENT.to_string(),
         }
     }
@@ -1047,21 +1624,36 @@ impl NodeApi for NodeService {
         let local = self.local_version();
         let mut requests = Vec::new();
         if remote.height > local.height {
-            requests.push(Message::GetBlocks {
+            // Headers-first sync: ask for headers before any bodies.
+            requests.push(Message::GetHeaders {
                 from_height: local.height + 1,
                 limit: SYNC_BATCH,
             });
-        } else if remote.height == local.height && remote.tip != local.tip {
-            // Same height but different tip: fetch the remote tip and walk back
-            // by parent hashes until the branches meet.
-            requests.push(Message::GetBlock { hash: remote.tip });
+        } else if remote.tip != local.tip {
+            // Same or lower height with a different tip: inspect headers around
+            // our tip height to locate the fork point, then fetch bodies.
+            let lookback = SYNC_BATCH as u64;
+            requests.push(Message::GetHeaders {
+                from_height: local.height.saturating_sub(lookback),
+                limit: lookback as u32 + SYNC_BATCH,
+            });
         }
+        requests.push(Message::GetPeers);
         requests
     }
 
     fn on_message(&self, message: Message) -> Vec<Message> {
+        self.on_peer_message(0, message)
+    }
+
+    fn on_peer_message(&self, peer_id: u64, message: Message) -> Vec<Message> {
         match message {
             Message::Version(_) => Vec::new(),
+            Message::GetHeaders { from_height, limit } => {
+                let headers = self.get_headers_from_height(from_height, limit);
+                vec![Message::Headers { headers }]
+            }
+            Message::Headers { headers } => self.handle_headers(headers),
             Message::GetBlocks { from_height, limit } => {
                 let blocks = self.get_blocks_from_height(from_height, limit);
                 vec![Message::Blocks { blocks }]
@@ -1086,8 +1678,8 @@ impl NodeApi for NodeService {
                     && batch_len == SYNC_BATCH as usize
                     && self.height() > height_before
                 {
-                    // Full batch made progress: ask for the next chunk.
-                    replies.push(Message::GetBlocks {
+                    // Full batch made progress: ask for the next header chunk.
+                    replies.push(Message::GetHeaders {
                         from_height: self.height() + 1,
                         limit: SYNC_BATCH,
                     });
@@ -1099,15 +1691,185 @@ impl NodeApi for NodeService {
                 None => Vec::new(),
             },
             Message::Block { block } | Message::NewBlock { block } => self.import_from_peer(block),
-            Message::NewTx { tx } => {
-                // submit_transaction re-broadcasts only on first acceptance.
-                let _ = self.submit_transaction(tx, true);
+            Message::StemTx { tx, hops } => self.handle_stem(peer_id, tx, hops),
+            Message::FluffTx { tx } | Message::NewTx { tx } => self.handle_fluff(peer_id, tx),
+            Message::GetPeers => {
+                self.peers_gossiped.fetch_add(1, Ordering::Relaxed);
+                let addrs: Vec<String> = self
+                    .peers_info()
+                    .into_iter()
+                    .filter_map(|p| p.listen_addr)
+                    .filter(|a| !a.is_empty() && a != "0.0.0.0:0" && !a.starts_with("0.0.0.0"))
+                    .collect();
+                vec![Message::Peers { addrs }]
+            }
+            Message::Peers { addrs } => {
+                if let Some(net) = self.network() {
+                    let added = net.add_peer_candidates(addrs);
+                    self.peer_addrs_learned
+                        .fetch_add(added as u64, Ordering::Relaxed);
+                }
                 Vec::new()
             }
+            Message::Ping { nonce } => vec![Message::Pong { nonce }],
+            Message::Pong { .. } => Vec::new(),
         }
     }
 
     fn on_peer_disconnected(&self) {}
 }
 
+/// Compile-time guard module documenting that the node-level stats types live
+/// in this file (kept separate so public exports stay tidy).
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kostacon_core::params::{FINALITY_DEPTH, INITIAL_DIFFICULTY_BITS};
+
+    /// Test engine: accepts any PoW (nonce ignored) with a fixed difficulty so
+    /// fork-choice/finality logic can be exercised without hashing cost.
+    struct FixedBitsEngine;
+    impl ConsensusEngine for FixedBitsEngine {
+        fn name(&self) -> &'static str {
+            "test-fixed-bits"
+        }
+        fn initial_difficulty_bits(&self) -> u32 {
+            INITIAL_DIFFICULTY_BITS
+        }
+        fn expected_difficulty_bits(&self, _parent_chain: &[BlockHeader]) -> u32 {
+            INITIAL_DIFFICULTY_BITS
+        }
+        fn block_work(&self, difficulty_bits: u32) -> u128 {
+            1u128 << difficulty_bits.min(127)
+        }
+        fn verify_pow(&self, _header: &BlockHeader) -> bool {
+            true
+        }
+        fn mine(&self, header: &mut BlockHeader) -> Result<(), CoreError> {
+            header.nonce = header.nonce.wrapping_add(1);
+            Ok(())
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "kostacon_service_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn fixed_node(dir: &PathBuf) -> Arc<NodeService> {
+        let storage =
+            Arc::new(kostacon_storage::SqliteStorage::open(dir.join("chain.sqlite")).unwrap());
+        let engine: Arc<dyn ConsensusEngine> = Arc::new(FixedBitsEngine);
+        NodeService::open(
+            storage,
+            engine,
+            kostacon_node_genesis(),
+            dir.clone(),
+            dir.join("wallet.json"),
+            "127.0.0.1:0".into(),
+        )
+        .unwrap()
+    }
+
+    fn kostacon_node_genesis() -> Block {
+        crate::genesis::genesis_block()
+    }
+
+    #[test]
+    fn deep_reorg_halts_and_shallow_reorg_succeeds() {
+        let dir_a = tmp_dir("deep_a");
+        let dir_b = tmp_dir("deep_b");
+        let a = fixed_node(&dir_a);
+        let b = fixed_node(&dir_b);
+        let addr = Address::from_secret(
+            &kostacon_crypto::hash::random_scalar(),
+            &kostacon_crypto::hash::random_scalar(),
+        );
+        // Fork B must exceed FINALITY_DEPTH so its reorg attempt is deeper than allowed.
+        // A's chain is FINALITY_DEPTH + 1 blocks and B's is two blocks longer. If B
+        // wins the equal-work tie-break at A's height the reorg depth is already
+        // FINALITY_DEPTH + 1; otherwise B only becomes the best tip one block later
+        // and the depth is still FINALITY_DEPTH + 1. Either way the guard must fire.
+        let depth = FINALITY_DEPTH as usize + 1;
+        let a_blocks = a.mine_blocks(&addr, depth as u64).unwrap();
+        // Make sure B's first block gets a different timestamp/hash from A's, so
+        // the two branches diverge at genesis instead of being the same chain.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let b_blocks = b.mine_blocks(&addr, depth as u64 + 2).unwrap();
+        assert_eq!(a.height(), depth as u64);
+        assert_ne!(a_blocks[0], b_blocks[0]);
+        // Feed B's blocks (skip genesis) into A.
+        let mut saw_finality_error = false;
+        for h in 1..=b_blocks.len() {
+            let blk = b.get_block_by_height(h as u64).unwrap();
+            match a.import_block(blk) {
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(msg.contains("finality"), "unexpected error: {msg}");
+                    saw_finality_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_finality_error, "deep reorg must be rejected");
+        assert!(a.finality_halt().is_some());
+        // The HTTP health/metrics surface reports the halt so operators and
+        // orchestrators notice it (GET /health -> 503, metrics gauge 1).
+        {
+            use kostacon_rpc::RpcBackend;
+            let backend = crate::rpc_backend::NodeRpcBackend::new(a.clone());
+            let (healthy, body) = backend.health();
+            assert!(!healthy, "halted service must be unhealthy: {body}");
+            assert_eq!(body["status"], "halted", "{body}");
+            assert_eq!(body["healthy"], false, "{body}");
+            assert!(body["finality_halt"].as_str().is_some(), "{body}");
+            assert!(backend.metrics().contains("kostacon_finality_halted 1"));
+            assert_eq!(
+                backend.call("gethealth", serde_json::json!([])).unwrap()["status"],
+                "halted"
+            );
+            // Mempool submission and mining are refused while halted.
+            assert!(a.mine_one(&addr).is_err());
+        }
+        assert_eq!(a.height(), depth as u64, "active chain must not change");
+        assert_eq!(a.tip_hash(), a_blocks.last().copied().unwrap());
+        // Further imports stay rejected while halted.
+        let extra = b.get_block_by_height(b_blocks.len() as u64).unwrap();
+        let err = a.import_block(extra).unwrap_err().to_string();
+        assert!(err.contains("halted"), "unexpected error: {err}");
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        // Shallow reorg (well within FINALITY_DEPTH) must succeed.
+        let dir_c = tmp_dir("shallow_c");
+        let dir_d = tmp_dir("shallow_d");
+        let c = fixed_node(&dir_c);
+        let d = fixed_node(&dir_d);
+        c.mine_blocks(&addr, 3).unwrap();
+        d.mine_blocks(&addr, 5).unwrap();
+        for h in 1..=5u64 {
+            let blk = d.get_block_by_height(h).unwrap();
+            // Ignore errors for intermediate tie-break states; final must be active.
+            let _ = c.import_block(blk);
+        }
+        assert!(c.finality_halt().is_none());
+        assert_eq!(c.height(), 5);
+        assert_eq!(c.tip_hash(), d.tip_hash());
+        drop((c, d));
+        let _ = std::fs::remove_dir_all(&dir_c);
+        let _ = std::fs::remove_dir_all(&dir_d);
+    }
+}

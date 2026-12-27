@@ -1,11 +1,13 @@
-//! JSON-RPC backend exposing the node service.
+//! JSON-RPC backend exposing the node service (v0.2.0).
 //!
 //! Required methods: `getblockcount`, `getblock`, `getrawtransaction`,
 //! `sendrawtransaction`, `getbalance`, `getnewaddress`, `scanoutputs`.
-//! Helper methods for demos/tests: `generateblocks`, `createtransaction`,
+//! Helper methods: `generateblocks`, `createtransaction`,
 //! `sendtransaction`/`sendtoaddress`, `getaddresses`, `getwalletoutputs`,
-//! `getpeers`, `getinfo`, `getblockhash`, `getblockheader`, `getbestblockhash`,
-//! `getmempoolinfo`, `getrawmempool`, `getwalletinfo`, `ping`, `help`.
+//! `getwalletinfo`, `getpeers`, `getinfo`, `getblockhash`, `getblockheader`,
+//! `getbestblockhash`, `getmempoolinfo`, `getrawmempool`, `ping`, `help`.
+//! v0.2.0 additions: `getdiagnostics`, `getnetworkinfo`, `gethealth`,
+//! `getmetrics`, `validateaddress`, `encryptwallet`, `setringsize`.
 //!
 //! All chain-facing responses go through [`crate::rpc_format`] which only
 //! serializes public chain data. Plaintext amounts/addresses/blindings leave
@@ -14,17 +16,17 @@
 
 use crate::rpc_format;
 use crate::service::{NodeService, ScanOutput, AGENT};
-use kostacon_core::consensus::Sha256Pow;
 use kostacon_core::error::CoreError;
 use kostacon_core::params::{
-    block_subsidy, COINBASE_MATURITY, INITIAL_SUBSIDY, MIN_FEE, RING_SIZE,
+    block_subsidy, COINBASE_MATURITY, FINALITY_DEPTH, INITIAL_SUBSIDY, MAX_FEE_TIER, MAX_RING_SIZE,
+    MIN_FEE, MIN_RING_SIZE, P2P_PROTOCOL_VERSION, RING_SIZE,
 };
 use kostacon_core::types::{Block, OutPoint, Transaction, TxInput, TxOutput};
 use kostacon_crypto::coinbase::CoinbaseProof;
 use kostacon_crypto::hash::{hex_decode, hex_decode_32, hex_encode};
-use kostacon_crypto::range::BitProof;
+use kostacon_crypto::range::RANGE_BITS;
 use kostacon_crypto::{Address, Commitment, RangeProof, RingSignature};
-use kostacon_rpc::{RpcBackend, RpcError};
+use kostacon_rpc::{RpcBackend, RpcError, RPC_API_VERSION};
 use kostacon_wallet::WALLET_PLAINTEXT_WARNING;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -45,7 +47,9 @@ impl NodeRpcBackend {
 fn map_core_error(err: CoreError) -> RpcError {
     match &err {
         CoreError::InvalidTransaction(_) => RpcError::new(-32010, err.to_string()),
-        CoreError::InvalidBlock(_) | CoreError::Consensus(_) => RpcError::new(-32013, err.to_string()),
+        CoreError::InvalidBlock(_) | CoreError::Consensus(_) => {
+            RpcError::new(-32013, err.to_string())
+        }
         CoreError::NotFound(_) => RpcError::new(-32001, err.to_string()),
         CoreError::Wallet(_) => RpcError::new(-32012, err.to_string()),
         CoreError::Storage(_) | CoreError::Network(_) => RpcError::server(err.to_string()),
@@ -57,11 +61,7 @@ fn not_found(msg: impl Into<String>) -> RpcError {
 }
 
 fn kst_string(atomic: u64) -> String {
-    format!(
-        "{}.{:08}",
-        atomic / ATOMIC_PER_KST,
-        atomic % ATOMIC_PER_KST
-    )
+    format!("{}.{:08}", atomic / ATOMIC_PER_KST, atomic % ATOMIC_PER_KST)
 }
 
 fn parse_u64_value(v: &Value) -> Option<u64> {
@@ -83,7 +83,8 @@ fn parse_u64_param(v: &Value, name: &str) -> Result<u64, RpcError> {
 fn parse_hash32(s: &str) -> Result<[u8; 32], RpcError> {
     let trimmed = s.trim();
     let hex_part = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    hex_decode_32(hex_part).map_err(|e| RpcError::invalid_params(format!("invalid 32-byte hash: {e}")))
+    hex_decode_32(hex_part)
+        .map_err(|e| RpcError::invalid_params(format!("invalid 32-byte hash: {e}")))
 }
 
 fn parse_address(s: &str) -> Result<Address, RpcError> {
@@ -124,69 +125,83 @@ fn hex_array<const N: usize>(v: &Value, name: &str) -> Result<[u8; N], RpcError>
     Ok(out)
 }
 
-fn obj_field<'a>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-    ctx: &str,
-) -> Result<&'a Value, RpcError> {
+fn obj_field<'a>(obj: &'a Map<String, Value>, key: &str, ctx: &str) -> Result<&'a Value, RpcError> {
     obj.get(key)
         .ok_or_else(|| RpcError::invalid_params(format!("{ctx}: missing field '{key}'")))
 }
 
 fn hex32_list(v: &Value, name: &str) -> Result<Vec<[u8; 32]>, RpcError> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| RpcError::invalid_params(format!("{name} must be an array of hex strings")))?;
+    let arr = v.as_array().ok_or_else(|| {
+        RpcError::invalid_params(format!("{name} must be an array of hex strings"))
+    })?;
     arr.iter()
         .enumerate()
         .map(|(i, item)| hex_array::<32>(item, &format!("{name}[{i}]")))
         .collect()
 }
 
+/// Parse a CLSAG signature `{c1, d, s[]}`. The legacy v0.1.0 `{c0, s, t}`
+/// format is rejected explicitly by the required-field error (no silent
+/// migration of unauthenticated signatures).
 fn parse_ring_signature(v: &Value, name: &str) -> Result<RingSignature, RpcError> {
     let obj = v
         .as_object()
         .ok_or_else(|| RpcError::invalid_params(format!("{name} must be an object")))?;
+    if obj.contains_key("c0") || obj.contains_key("t") {
+        return Err(RpcError::invalid_params(format!(
+            "{name}: legacy v0.1.0 ring signature (c0/t) is not accepted; expected CLSAG {{c1, d, s[]}}"
+        )));
+    }
     Ok(RingSignature {
-        c0: hex_array::<32>(obj_field(obj, "c0", name)?, &format!("{name}.c0"))?,
+        c1: hex_array::<32>(obj_field(obj, "c1", name)?, &format!("{name}.c1"))?,
+        d: hex_array::<32>(obj_field(obj, "d", name)?, &format!("{name}.d"))?,
         s: hex32_list(obj_field(obj, "s", name)?, &format!("{name}.s"))?,
-        t: hex32_list(obj_field(obj, "t", name)?, &format!("{name}.t"))?,
     })
 }
 
+/// Parse a flat Bulletproofs range proof `{a,s,t1,t2,taux,mu,t_hat,ip_a,ip_b,l[],r[]}`.
+/// The legacy v0.1.0 `{bit_commitments, bits[]}` format is rejected explicitly.
 fn parse_range_proof(v: &Value, name: &str) -> Result<RangeProof, RpcError> {
     let obj = v
         .as_object()
         .ok_or_else(|| RpcError::invalid_params(format!("{name} must be an object")))?;
-    let commitments_v = obj
-        .get("bit_commitments")
-        .or_else(|| obj.get("commitments"))
-        .ok_or_else(|| RpcError::invalid_params(format!("{name}: missing 'bit_commitments'")))?;
-    let commitments = hex32_list(commitments_v, &format!("{name}.bit_commitments"))?
-        .into_iter()
-        .map(Commitment::from_bytes)
-        .collect();
-    let bits_v = obj_field(obj, "bits", name)?
-        .as_array()
-        .ok_or_else(|| RpcError::invalid_params(format!("{name}.bits must be an array")))?;
-    let mut bits = Vec::with_capacity(bits_v.len());
-    for (i, bit) in bits_v.iter().enumerate() {
-        let ctx = format!("{name}.bits[{i}]");
-        let bo = bit
-            .as_object()
-            .ok_or_else(|| RpcError::invalid_params(format!("{ctx} must be an object")))?;
-        bits.push(BitProof {
-            c0: hex_array::<32>(obj_field(bo, "c0", &ctx)?, &format!("{ctx}.c0"))?,
-            s0: hex_array::<32>(obj_field(bo, "s0", &ctx)?, &format!("{ctx}.s0"))?,
-            s1: hex_array::<32>(obj_field(bo, "s1", &ctx)?, &format!("{ctx}.s1"))?,
-            a0: hex_array::<32>(obj_field(bo, "a0", &ctx)?, &format!("{ctx}.a0"))?,
-            a1: hex_array::<32>(obj_field(bo, "a1", &ctx)?, &format!("{ctx}.a1"))?,
-        });
+    if obj.contains_key("bit_commitments") || obj.contains_key("bits") {
+        return Err(RpcError::invalid_params(format!(
+            "{name}: legacy v0.1.0 bit-decomposition range proof is not accepted; expected a 672-byte Bulletproofs proof"
+        )));
     }
-    Ok(RangeProof {
-        commitments,
-        bits,
-    })
+    let scalar = |key: &str| -> Result<[u8; 32], RpcError> {
+        let value = obj_field(obj, key, name)?;
+        hex_array::<32>(value, &format!("{name}.{key}"))
+    };
+    let rounds = |key: &str| -> Result<Vec<[u8; 32]>, RpcError> {
+        let value = obj_field(obj, key, name)?;
+        hex32_list(value, &format!("{name}.{key}"))
+    };
+    let proof = RangeProof {
+        a: scalar("a")?,
+        s: scalar("s")?,
+        t1: scalar("t1")?,
+        t2: scalar("t2")?,
+        taux: scalar("taux")?,
+        mu: scalar("mu")?,
+        t_hat: scalar("t_hat")?,
+        ip_a: scalar("ip_a")?,
+        ip_b: scalar("ip_b")?,
+        l: rounds("l")?,
+        r: rounds("r")?,
+    };
+    // Structural check only (exact 6 rounds for 64-bit proofs). Cryptographic
+    // verification happens in consensus validation; malformed sizes are
+    // rejected here with a clear parameter error.
+    if proof.l.len() != 6 || proof.r.len() != 6 {
+        return Err(RpcError::invalid_params(format!(
+            "{name}: expected 6 IPA rounds (64-bit range), got l={} r={}",
+            proof.l.len(),
+            proof.r.len()
+        )));
+    }
+    Ok(proof)
 }
 
 /// Convert the privacy-safe formatted transaction (hex fields, as returned by
@@ -203,10 +218,20 @@ fn parse_formatted_tx(obj: &Map<String, Value>) -> Result<Transaction, RpcError>
     }
     let coinbase_height = match obj.get("coinbase_height") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .ok_or_else(|| RpcError::invalid_params("transaction.coinbase_height must be an integer or null"))?,
-        ),
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            RpcError::invalid_params("transaction.coinbase_height must be an integer or null")
+        })?),
+    };
+    let fee_tier = match obj.get("fee_tier") {
+        None | Some(Value::Null) => 0u8,
+        Some(v) => match v.as_u64() {
+            Some(t) if t <= u8::MAX as u64 => t as u8,
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "transaction.fee_tier must be an integer in 0..=255",
+                ))
+            }
+        },
     };
     let inputs_v = obj_field(obj, "inputs", ctx)?
         .as_array()
@@ -228,14 +253,17 @@ fn parse_formatted_tx(obj: &Map<String, Value>) -> Result<Transaction, RpcError>
                 .ok_or_else(|| RpcError::invalid_params(format!("{rctx} must be an object")))?;
             ring.push(OutPoint {
                 txid: hex_array::<32>(obj_field(ro, "txid", &rctx)?, &format!("{rctx}.txid"))?,
-                index: obj_field(ro, "index", &rctx)?
-                    .as_u64()
-                    .ok_or_else(|| RpcError::invalid_params(format!("{rctx}.index must be an integer")))? as u32,
+                index: obj_field(ro, "index", &rctx)?.as_u64().ok_or_else(|| {
+                    RpcError::invalid_params(format!("{rctx}.index must be an integer"))
+                })? as u32,
             });
         }
         inputs.push(TxInput {
             ring,
-            key_image: hex_array::<32>(obj_field(io, "key_image", &ictx)?, &format!("{ictx}.key_image"))?,
+            key_image: hex_array::<32>(
+                obj_field(io, "key_image", &ictx)?,
+                &format!("{ictx}.key_image"),
+            )?,
             commitment: Commitment::from_bytes(hex_array::<32>(
                 obj_field(io, "commitment", &ictx)?,
                 &format!("{ictx}.commitment"),
@@ -256,12 +284,18 @@ fn parse_formatted_tx(obj: &Map<String, Value>) -> Result<Transaction, RpcError>
             .as_object()
             .ok_or_else(|| RpcError::invalid_params(format!("{octx} must be an object")))?;
         outputs.push(TxOutput {
-            stealth_pub: hex_array::<32>(obj_field(oo, "stealth_pub", &octx)?, &format!("{octx}.stealth_pub"))?,
+            stealth_pub: hex_array::<32>(
+                obj_field(oo, "stealth_pub", &octx)?,
+                &format!("{octx}.stealth_pub"),
+            )?,
             commitment: Commitment::from_bytes(hex_array::<32>(
                 obj_field(oo, "commitment", &octx)?,
                 &format!("{octx}.commitment"),
             )?),
-            enc_amount: hex_array::<8>(obj_field(oo, "enc_amount", &octx)?, &format!("{octx}.enc_amount"))?,
+            enc_amount: hex_array::<8>(
+                obj_field(oo, "enc_amount", &octx)?,
+                &format!("{octx}.enc_amount"),
+            )?,
             range_proof: parse_range_proof(
                 obj_field(oo, "range_proof", &octx)?,
                 &format!("{octx}.range_proof"),
@@ -283,18 +317,25 @@ fn parse_formatted_tx(obj: &Map<String, Value>) -> Result<Transaction, RpcError>
     let coinbase_proof = match obj.get("coinbase_proof") {
         None | Some(Value::Null) => None,
         Some(v) => {
-            let po = v
-                .as_object()
-                .ok_or_else(|| RpcError::invalid_params("transaction.coinbase_proof must be an object or null"))?;
+            let po = v.as_object().ok_or_else(|| {
+                RpcError::invalid_params("transaction.coinbase_proof must be an object or null")
+            })?;
             Some(CoinbaseProof {
-                r: hex_array::<32>(obj_field(po, "r", "transaction.coinbase_proof")?, "transaction.coinbase_proof.r")?,
-                s: hex_array::<32>(obj_field(po, "s", "transaction.coinbase_proof")?, "transaction.coinbase_proof.s")?,
+                r: hex_array::<32>(
+                    obj_field(po, "r", "transaction.coinbase_proof")?,
+                    "transaction.coinbase_proof.r",
+                )?,
+                s: hex_array::<32>(
+                    obj_field(po, "s", "transaction.coinbase_proof")?,
+                    "transaction.coinbase_proof.s",
+                )?,
             })
         }
     };
     Ok(Transaction {
         version: version_u64 as u8,
         coinbase_height,
+        fee_tier,
         inputs,
         outputs,
         fee_commitment,
@@ -325,11 +366,14 @@ fn parse_tx_value(v: &Value) -> Result<Transaction, RpcError> {
         Value::String(s) => {
             let trimmed = s.trim();
             if trimmed.starts_with('{') {
-                let value: Value = serde_json::from_str(trimmed)
-                    .map_err(|e| RpcError::invalid_params(format!("invalid transaction JSON: {e}")))?;
+                let value: Value = serde_json::from_str(trimmed).map_err(|e| {
+                    RpcError::invalid_params(format!("invalid transaction JSON: {e}"))
+                })?;
                 match value {
                     Value::Object(obj) => parse_tx_object(&obj),
-                    _ => Err(RpcError::invalid_params("transaction JSON must be an object")),
+                    _ => Err(RpcError::invalid_params(
+                        "transaction JSON must be an object",
+                    )),
                 }
             } else {
                 let hex_part = trimmed.strip_prefix("0x").unwrap_or(trimmed);
@@ -341,7 +385,9 @@ fn parse_tx_value(v: &Value) -> Result<Transaction, RpcError> {
                 })?;
                 match value {
                     Value::Object(obj) => parse_tx_object(&obj),
-                    _ => Err(RpcError::invalid_params("hex payload must decode to a transaction object")),
+                    _ => Err(RpcError::invalid_params(
+                        "hex payload must decode to a transaction object",
+                    )),
                 }
             }
         }
@@ -466,7 +512,9 @@ impl NodeRpcBackend {
         };
         let block = self.block_by_selector(&selector)?;
         match verbosity {
-            0 => rpc_format::raw_hex(&block).map(Value::String).map_err(RpcError::server),
+            0 => rpc_format::raw_hex(&block)
+                .map(Value::String)
+                .map_err(RpcError::server),
             1 => Ok(rpc_format::block_json(&block, false)),
             _ => Ok(rpc_format::block_json(&block, true)),
         }
@@ -505,7 +553,9 @@ impl NodeRpcBackend {
             .find_transaction(&txid)
             .ok_or_else(|| not_found(format!("transaction not found: {}", hex_encode(&txid))))?;
         if !verbose {
-            return rpc_format::raw_hex(&tx).map(Value::String).map_err(RpcError::server);
+            return rpc_format::raw_hex(&tx)
+                .map(Value::String)
+                .map_err(RpcError::server);
         }
         let mut obj = match rpc_format::transaction_json(&tx) {
             Value::Object(m) => m,
@@ -517,7 +567,11 @@ impl NodeRpcBackend {
                 obj.insert("block_hash".into(), json!(hex_encode(&hash)));
                 obj.insert(
                     "confirmations".into(),
-                    json!(self.service.height().saturating_sub(height).saturating_add(1)),
+                    json!(self
+                        .service
+                        .height()
+                        .saturating_sub(height)
+                        .saturating_add(1)),
                 );
                 obj.insert("in_mempool".into(), json!(false));
             }
@@ -619,7 +673,11 @@ impl NodeRpcBackend {
                 arr.get(1).cloned(),
             ),
             Value::Number(_) => (params.clone(), None),
-            _ => return Err(RpcError::invalid_params("expected count or [count, address?]")),
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "expected count or [count, address?]",
+                ))
+            }
         };
         let count = parse_u64_param(&count_value, "count")?;
         if count > MAX_GENERATE_BLOCKS {
@@ -628,28 +686,42 @@ impl NodeRpcBackend {
             )));
         }
         let address = match address_value {
-            None | Some(Value::Null) => self.service.wallet_default_address().map_err(map_core_error)?,
+            None | Some(Value::Null) => self
+                .service
+                .wallet_default_address()
+                .map_err(map_core_error)?,
             Some(Value::String(s)) => parse_address(&s)?,
-            Some(_) => {
-                return Err(RpcError::invalid_params(
-                    "address must be a kst1... string",
-                ))
-            }
+            Some(_) => return Err(RpcError::invalid_params("address must be a kst1... string")),
         };
         let hashes = self
             .service
             .mine_blocks(&address, count)
             .map_err(map_core_error)?;
-        Ok(json!(hashes.iter().map(|h| hex_encode(h)).collect::<Vec<_>>()))
+        Ok(json!(hashes
+            .iter()
+            .map(|h| hex_encode(h))
+            .collect::<Vec<_>>()))
     }
 
     fn handle_getinfo(&self) -> Result<Value, RpcError> {
         let height = self.service.height();
         let tip_block = self.service.get_block_by_height(height);
-        let tip_bits = tip_block.as_ref().map(|b| b.header.difficulty_bits).unwrap_or(0);
+        let tip_bits = tip_block
+            .as_ref()
+            .map(|b| b.header.difficulty_bits)
+            .unwrap_or(0);
         let balances = NodeRpcBackend::balance_json(&self.service)?;
+        let fee_tiers: Vec<Value> = (0..=MAX_FEE_TIER)
+            .filter_map(|t| {
+                kostacon_core::params::fee_tier_threshold(t)
+                    .map(|threshold| json!({"tier": t, "min_fee": threshold}))
+            })
+            .collect();
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": kostacon_core::params::PROTOCOL_VERSION,
+            "api_version": RPC_API_VERSION,
+            "p2p_protocol_version": P2P_PROTOCOL_VERSION,
             "agent": AGENT,
             "chain_id": hex_encode(&self.service.chain_id),
             "height": height,
@@ -659,29 +731,323 @@ impl NodeRpcBackend {
             "next_difficulty_bits": self.service.next_difficulty_bits(),
             "engine": self.service.engine_name(),
             "mempool_size": self.service.mempool_len(),
+            "mempool_bytes": self.service.mempool_bytes(),
             "peer_count": self.service.peer_count(),
             "wallet_address_count": self.service.wallet_address_count(),
             "balance": balances,
             "wallet_warning": WALLET_PLAINTEXT_WARNING,
+            "finality_halt": self.service.finality_halt(),
             "privacy": {
-                "ring_size": RING_SIZE,
+                "ring_signature": "CLSAG (linkable, compact)",
+                "ring_size": self.service.wallet_ring_size(),
+                "default_ring_size": RING_SIZE,
+                "min_ring_size": MIN_RING_SIZE,
+                "max_ring_size": MAX_RING_SIZE,
+                "range_proof": "Bulletproofs (single-value 64-bit, logarithmic inner-product argument, 6 IPA rounds)",
+                "range_proof_bytes": 9 * 32 + 12 * 32,
+                "range_bits": RANGE_BITS,
+                "range_proof_impl": "bulletproofs-single-value-v2",
                 "transparent_transactions": false,
                 "hidden": ["sender", "recipient", "amount"],
-                "fee": "hidden in Pedersen commitment; burned to keep coinbase subsidy public",
-                "range_proof": "64-bit bit-decomposition OR-proof (RangeProofScheme swappable for Bulletproofs)",
+                "addresses": "main kst1 addresses and Monero-style ksub1 subaddresses",
+                "fee": "hidden in a Pedersen commitment plus a fee-tier range proof; fees are burned",
+                "tx_relay": "Dandelion++ (StemTx along one outbound peer, then FluffTx diffusion)",
             },
             "consensus": {
-                "pow": Sha256Pow::NAME,
+                "pow": self.service.engine_name(),
+                "difficulty": "LWMA (window 20, solvetime clamp 1..=6x target)",
+                "finality_depth": FINALITY_DEPTH,
                 "coinbase_maturity": COINBASE_MATURITY,
                 "initial_subsidy": INITIAL_SUBSIDY,
                 "subsidy_at_height": block_subsidy(height.saturating_add(1)),
                 "min_fee": MIN_FEE,
+                "fee_tiers": fee_tiers,
             },
         }))
     }
 
+    fn health_body(&self) -> (bool, Value) {
+        let halt = self.service.finality_halt();
+        let (healthy, status) = match &halt {
+            None => (true, "ok"),
+            Some(_) => (false, "halted"),
+        };
+        let body = json!({
+            "status": status,
+            "healthy": healthy,
+            "agent": AGENT,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": kostacon_core::params::PROTOCOL_VERSION,
+            "api_version": RPC_API_VERSION,
+            "uptime_secs": self.service.uptime_secs(),
+            "height": self.service.height(),
+            "best_block_hash": hex_encode(&self.service.tip_hash()),
+            "engine": self.service.engine_name(),
+            "finality_halt": halt,
+            "mempool_size": self.service.mempool_len(),
+            "peer_count": self.service.peer_count(),
+        });
+        (healthy, body)
+    }
+
+    fn diagnostics_json(&self) -> Value {
+        let (healthy, health) = self.health_body();
+        let storage_schema = self.service.storage_schema_version();
+        let integrity = self.service.storage_integrity_check();
+        let net_stats = self.service.network_stats();
+        let node_stats = self.service.p2p_node_stats();
+        let entries = self.service.mempool_entries();
+        json!({
+            "agent": AGENT,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": kostacon_core::params::PROTOCOL_VERSION,
+            "api_version": RPC_API_VERSION,
+            "p2p_protocol_version": P2P_PROTOCOL_VERSION,
+            "uptime_secs": self.service.uptime_secs(),
+            "engine": self.service.engine_name(),
+            "healthy": healthy,
+            "health": health,
+            "chain": {
+                "chain_id": hex_encode(&self.service.chain_id),
+                "height": self.service.height(),
+                "best_block_hash": hex_encode(&self.service.tip_hash()),
+                "known_blocks": self.service.known_block_count(),
+                "side_tips": self.service.side_tip_count(),
+                "finality_depth": FINALITY_DEPTH,
+                "finality_halt": self.service.finality_halt(),
+            },
+            "storage": {
+                "schema_version": storage_schema.as_ref().ok().cloned().flatten(),
+                "expected_schema_version": kostacon_storage::SCHEMA_VERSION,
+                "integrity": match &integrity {
+                    Ok(s) => json!(s),
+                    Err(e) => json!(format!("error: {e}")),
+                },
+                "prunable_side_branches": self.service.side_tip_count(),
+            },
+            "mempool": {
+                "size": entries.len(),
+                "bytes": self.service.mempool_bytes(),
+                "order": "fee tier descending, arrival ascending",
+                "entries": entries,
+            },
+            "network": {
+                "stats": net_stats,
+                "node": node_stats,
+                "peers": self.service.peers_info(),
+            },
+            "wallet": {
+                "address_count": self.service.wallet_address_count(),
+                "ring_size": self.service.wallet_ring_size(),
+                "encrypted_at_rest": self.service.wallet_is_encrypted(),
+                "plaintext_warning": WALLET_PLAINTEXT_WARNING,
+            },
+        })
+    }
+
+    fn metrics_text(&self) -> String {
+        let mut out = String::new();
+        let health = self.service.finality_halt();
+        let height = self.service.height();
+        let net = self.service.network_stats();
+        let node = self.service.p2p_node_stats();
+        let entries = self.service.mempool_entries();
+        out.push_str("# HELP kostacon_build_info Build and protocol information.\n# TYPE kostacon_build_info gauge\n");
+        out.push_str(&format!(
+            "kostacon_build_info{{version=\"{}\",protocol=\"{}\",api_version=\"{}\",agent=\"{}\",engine=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION"),
+            kostacon_core::params::PROTOCOL_VERSION,
+            RPC_API_VERSION,
+            AGENT,
+            self.service.engine_name(),
+        ));
+        out.push_str("# HELP kostacon_block_height Current active chain height.\n# TYPE kostacon_block_height gauge\n");
+        out.push_str(&format!("kostacon_block_height {height}\n"));
+        out.push_str("# HELP kostacon_blocks_total Blocks on the active chain including genesis.\n# TYPE kostacon_blocks_total gauge\n");
+        out.push_str(&format!(
+            "kostacon_blocks_total {}\n",
+            height.saturating_add(1)
+        ));
+        out.push_str("# HELP kostacon_side_tips Number of known side-branch tips.\n# TYPE kostacon_side_tips gauge\n");
+        out.push_str(&format!(
+            "kostacon_side_tips {}\n",
+            self.service.side_tip_count()
+        ));
+        out.push_str("# HELP kostacon_finality_halted 1 when the node halted after a too-deep reorg attempt.\n# TYPE kostacon_finality_halted gauge\n");
+        out.push_str(&format!(
+            "kostacon_finality_halted {}\n",
+            if health.is_some() { 1 } else { 0 }
+        ));
+        out.push_str("# HELP kostacon_uptime_seconds Node process uptime.\n# TYPE kostacon_uptime_seconds gauge\n");
+        out.push_str(&format!(
+            "kostacon_uptime_seconds {}\n",
+            self.service.uptime_secs()
+        ));
+        out.push_str("# HELP kostacon_mempool_transactions Transactions waiting in the mempool.\n# TYPE kostacon_mempool_transactions gauge\n");
+        out.push_str(&format!(
+            "kostacon_mempool_transactions {}\n",
+            entries.len()
+        ));
+        out.push_str("# HELP kostacon_mempool_bytes Approximate bytes used by mempool transactions.\n# TYPE kostacon_mempool_bytes gauge\n");
+        out.push_str(&format!(
+            "kostacon_mempool_bytes {}\n",
+            self.service.mempool_bytes()
+        ));
+        out.push_str("# HELP kostacon_mempool_transactions_by_tier Mempool transactions per fee tier.\n# TYPE kostacon_mempool_transactions_by_tier gauge\n");
+        let mut per_tier = [0usize; (MAX_FEE_TIER + 1) as usize];
+        for e in &entries {
+            if let Some(slot) = per_tier.get_mut(e.fee_tier as usize) {
+                *slot += 1;
+            }
+        }
+        for (tier, count) in per_tier.iter().enumerate() {
+            out.push_str(&format!(
+                "kostacon_mempool_transactions_by_tier{{tier=\"{tier}\"}} {count}\n"
+            ));
+        }
+        out.push_str("# HELP kostacon_peers Connected P2P peers.\n# TYPE kostacon_peers gauge\n");
+        out.push_str(&format!("kostacon_peers {}\n", self.service.peer_count()));
+        let (
+            outbound,
+            inbound,
+            rejected_limit,
+            rejected_per_ip,
+            inbound_rejected,
+            discovered,
+            stem_sent,
+            fluff_sent,
+        ) = match &net {
+            Some(s) => (
+                s.outbound_peers,
+                s.inbound_peers,
+                s.outbound_rejected_limit,
+                s.outbound_rejected_per_ip,
+                s.inbound_rejected_limit,
+                s.discovered_peers,
+                s.stem_sent,
+                s.fluff_sent,
+            ),
+            None => (0, 0, 0, 0, 0, 0, 0, 0),
+        };
+        out.push_str("# HELP kostacon_peers_outbound Outbound P2P connections.\n# TYPE kostacon_peers_outbound gauge\n");
+        out.push_str(&format!("kostacon_peers_outbound {outbound}\n"));
+        out.push_str("# HELP kostacon_peers_inbound Inbound P2P connections.\n# TYPE kostacon_peers_inbound gauge\n");
+        out.push_str(&format!("kostacon_peers_inbound {inbound}\n"));
+        let counters: [(&str, u64, &str); 17] = [
+            (
+                "kostacon_p2p_outbound_rejected_limit_total",
+                rejected_limit,
+                "Outbound dials rejected because max_outbound was reached.",
+            ),
+            (
+                "kostacon_p2p_outbound_rejected_per_ip_total",
+                rejected_per_ip,
+                "Outbound dials rejected by the per-IP diversity limit.",
+            ),
+            (
+                "kostacon_p2p_inbound_rejected_limit_total",
+                inbound_rejected,
+                "Inbound connections rejected because max_inbound was reached.",
+            ),
+            (
+                "kostacon_p2p_discovered_peers_total",
+                discovered,
+                "Peer candidates learned from gossiped Peers messages.",
+            ),
+            (
+                "kostacon_p2p_stem_sent_total",
+                stem_sent,
+                "StemTx messages sent by Dandelion++.",
+            ),
+            (
+                "kostacon_p2p_fluff_sent_total",
+                fluff_sent,
+                "FluffTx messages sent.",
+            ),
+            (
+                "kostacon_p2p_headers_received_total",
+                node.headers_received,
+                "Headers batches received.",
+            ),
+            (
+                "kostacon_p2p_headers_validated_total",
+                node.headers_validated,
+                "Individual headers validated before body requests.",
+            ),
+            (
+                "kostacon_p2p_blocks_received_total",
+                node.blocks_received,
+                "Blocks received from peers.",
+            ),
+            (
+                "kostacon_p2p_blocks_accepted_total",
+                node.blocks_accepted,
+                "Blocks accepted from peers.",
+            ),
+            (
+                "kostacon_p2p_blocks_rejected_total",
+                node.blocks_rejected,
+                "Blocks rejected from peers.",
+            ),
+            (
+                "kostacon_p2p_stem_received_total",
+                node.stem_received,
+                "StemTx messages received.",
+            ),
+            (
+                "kostacon_p2p_stem_forwarded_total",
+                node.stem_forwarded,
+                "StemTx messages forwarded to another outbound peer.",
+            ),
+            (
+                "kostacon_p2p_fluff_received_total",
+                node.fluff_received,
+                "FluffTx messages received.",
+            ),
+            (
+                "kostacon_p2p_fluff_relayed_total",
+                node.fluff_relayed,
+                "FluffTx messages relayed once.",
+            ),
+            (
+                "kostacon_p2p_peers_gossiped_total",
+                node.peers_gossiped,
+                "GetPeers requests answered.",
+            ),
+            (
+                "kostacon_p2p_peer_addrs_learned_total",
+                node.peer_addrs_learned,
+                "Peer addresses added from Peers messages.",
+            ),
+        ];
+        for (name, value, help) in counters {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+            ));
+        }
+        out.push_str("# HELP kostacon_wallet_encrypted 1 when the local wallet file is encrypted at rest.\n# TYPE kostacon_wallet_encrypted gauge\n");
+        out.push_str(&format!(
+            "kostacon_wallet_encrypted {}\n",
+            if self.service.wallet_is_encrypted() {
+                1
+            } else {
+                0
+            }
+        ));
+        out.push_str("# HELP kostacon_wallet_addresses Number of allocated local wallet addresses (main + subaddresses).\n# TYPE kostacon_wallet_addresses gauge\n");
+        out.push_str(&format!(
+            "kostacon_wallet_addresses {}\n",
+            self.service.wallet_address_count()
+        ));
+        // Deliberately no balance, amount, address or key metrics: Prometheus
+        // scrapes must not become a privacy leak.
+        out
+    }
+
     fn handle_help(&self) -> Value {
         json!({
+            "api_version": RPC_API_VERSION,
+            "p2p_protocol_version": P2P_PROTOCOL_VERSION,
             "required": [
                 "getblockcount", "getblock", "getrawtransaction", "sendrawtransaction",
                 "getbalance", "getnewaddress", "scanoutputs"
@@ -691,6 +1057,10 @@ impl NodeRpcBackend {
                 "getaddresses", "getwalletoutputs", "getwalletinfo", "getpeers", "getinfo",
                 "getblockhash", "getblockheader", "getbestblockhash", "getmempoolinfo",
                 "getrawmempool", "ping", "help"
+            ],
+            "diagnostics_and_wallet_v2": [
+                "getdiagnostics", "getnetworkinfo", "gethealth", "getmetrics",
+                "validateaddress", "encryptwallet", "setringsize"
             ],
             "units": "amounts are atomic u64; 1 KST = 100000000 atomic",
             "privacy": "on-chain RPC responses never include plaintext amounts, addresses, or keys",
@@ -758,12 +1128,120 @@ impl RpcBackend for NodeRpcBackend {
                     Value::Object(m) => m,
                     _ => Map::new(),
                 };
+                let encrypted = self.service.wallet_is_encrypted();
                 obj.insert(
                     "address_count".into(),
                     json!(self.service.wallet_address_count()),
                 );
+                obj.insert("ring_size".into(), json!(self.service.wallet_ring_size()));
+                obj.insert("encrypted_at_rest".into(), json!(encrypted));
                 obj.insert("warning".into(), json!(WALLET_PLAINTEXT_WARNING));
                 Ok(Value::Object(obj))
+            }
+            "encryptwallet" => {
+                let password = match &params {
+                    Value::Array(a) => a.first().and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    Value::Object(o) => o
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    RpcError::invalid_params("encryptwallet requires a password string")
+                })?;
+                self.service
+                    .encrypt_wallet_file(&password)
+                    .map_err(map_core_error)?;
+                Ok(json!({
+                    "encrypted": true,
+                    "cipher": kostacon_wallet::ENCRYPTED_WALLET_CIPHER,
+                    "kdf": kostacon_wallet::ENCRYPTED_WALLET_KDF,
+                    "iterations": kostacon_wallet::DEFAULT_KDF_ITERATIONS,
+                    "note": "wallet file re-saved encrypted; on restart set KOSTACOND_WALLET_PASSWORD in the environment",
+                }))
+            }
+            "setringsize" => {
+                let n = match &params {
+                    Value::Array(a) => a
+                        .first()
+                        .ok_or_else(|| RpcError::invalid_params("missing ring size"))?,
+                    Value::Object(o) => o
+                        .get("ring_size")
+                        .or_else(|| o.get("size"))
+                        .ok_or_else(|| RpcError::invalid_params("missing 'ring_size'"))?,
+                    other => other,
+                };
+                let n = parse_u64_param(n, "ring_size")?;
+                let n = usize::try_from(n)
+                    .map_err(|_| RpcError::invalid_params("ring_size out of range"))?;
+                self.service
+                    .wallet_set_ring_size(n)
+                    .map_err(map_core_error)?;
+                Ok(json!({
+                    "ring_size": n,
+                    "min_ring_size": MIN_RING_SIZE,
+                    "max_ring_size": MAX_RING_SIZE,
+                    "note": "applies to new wallet transactions in this process; not persisted in the wallet file",
+                }))
+            }
+            "validateaddress" => {
+                let addr_str = match &params {
+                    Value::Array(a) => a.first().and_then(|v| v.as_str()),
+                    Value::Object(o) => o.get("address").and_then(|v| v.as_str()),
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    RpcError::invalid_params("validateaddress requires an address string")
+                })?;
+                match Address::decode(addr_str.trim()) {
+                    Ok(addr) => Ok(json!({
+                        "address": addr.encode(),
+                        "isvalid": true,
+                        "is_subaddress": addr.is_subaddress(),
+                        "type": if addr.is_subaddress() { "subaddress" } else { "main" },
+                    })),
+                    Err(e) => Ok(json!({
+                        "address": addr_str,
+                        "isvalid": false,
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            "getdiagnostics" => Ok(self.diagnostics_json()),
+            "getnetworkinfo" => {
+                let p2p = self.service.network_stats();
+                Ok(json!({
+                    "p2p_protocol_version": P2P_PROTOCOL_VERSION,
+                    "dandelion": {
+                        "enabled": p2p.as_ref().map(|s| s.dandelion_enabled).unwrap_or(true),
+                        "stem_hops": p2p.as_ref().map(|s| s.stem_hops).unwrap_or(0),
+                        "stem_sent": p2p.as_ref().map(|s| s.stem_sent).unwrap_or(0),
+                        "fluff_sent": p2p.as_ref().map(|s| s.fluff_sent).unwrap_or(0),
+                        "stem_received": self.service.p2p_node_stats().stem_received,
+                        "stem_forwarded": self.service.p2p_node_stats().stem_forwarded,
+                        "fluff_received": self.service.p2p_node_stats().fluff_received,
+                        "fluff_relayed": self.service.p2p_node_stats().fluff_relayed,
+                    },
+                    "eclipse_protection": {
+                        "max_outbound": p2p.as_ref().map(|s| s.max_outbound),
+                        "max_inbound": p2p.as_ref().map(|s| s.max_inbound),
+                        "max_outbound_per_ip": p2p.as_ref().map(|s| s.max_outbound_per_ip),
+                        "outbound_rejected_limit": p2p.as_ref().map(|s| s.outbound_rejected_limit).unwrap_or(0),
+                        "outbound_rejected_per_ip": p2p.as_ref().map(|s| s.outbound_rejected_per_ip).unwrap_or(0),
+                        "inbound_rejected_limit": p2p.as_ref().map(|s| s.inbound_rejected_limit).unwrap_or(0),
+                        "discovered_peers": p2p.as_ref().map(|s| s.discovered_peers).unwrap_or(0),
+                    },
+                    "stats": p2p,
+                    "node_stats": self.service.p2p_node_stats(),
+                    "peers": self.service.peers_info(),
+                }))
+            }
+            "gethealth" => Ok(self.health_body().1),
+            "getmetrics" => {
+                Ok(json!({"format": "prometheus_text", "content": self.metrics_text()}))
             }
             "getnewaddress" => {
                 let (index, addr) = self.service.wallet_new_address().map_err(map_core_error)?;
@@ -800,24 +1278,33 @@ impl RpcBackend for NodeRpcBackend {
             "getpeers" => {
                 let peers = self.service.peers_info();
                 let count = peers.len();
-                let value = serde_json::to_value(peers).map_err(|e| RpcError::server(e.to_string()))?;
+                let value =
+                    serde_json::to_value(peers).map_err(|e| RpcError::server(e.to_string()))?;
                 Ok(json!({"count": count, "peers": value}))
             }
-            "getmempoolinfo" => {
-                let txids = self.service.mempool_txids();
+            "getmempoolinfo" | "getrawmempool" => {
+                let entries = self.service.mempool_entries();
+                let txids: Vec<String> = entries.iter().map(|e| hex_encode(&e.txid)).collect();
                 Ok(json!({
-                    "size": txids.len(),
-                    "txids": txids.iter().map(|t| hex_encode(t)).collect::<Vec<_>>(),
+                    "size": entries.len(),
+                    "bytes": self.service.mempool_bytes(),
+                    "order": "fee tier descending, arrival ascending",
+                    "entries": entries,
+                    "txids": txids,
                 }))
-            }
-            "getrawmempool" => {
-                let txids = self.service.mempool_txids();
-                Ok(json!(txids.iter().map(|t| hex_encode(t)).collect::<Vec<_>>()))
             }
             "getinfo" | "getblockchaininfo" => self.handle_getinfo(),
             "ping" => Ok(json!("pong")),
             "help" => Ok(self.handle_help()),
             other => Err(RpcError::method_not_found(other)),
         }
+    }
+
+    fn health(&self) -> (bool, Value) {
+        self.health_body()
+    }
+
+    fn metrics(&self) -> String {
+        self.metrics_text()
     }
 }

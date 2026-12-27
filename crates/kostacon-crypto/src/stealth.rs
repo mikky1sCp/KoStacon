@@ -1,15 +1,18 @@
-﻿//! Stealth addresses and encrypted output amounts.
+//! Stealth addresses and encrypted output amounts.
 //!
 //! Sender picks ephemeral `r`, publishes `R = rG` once per transaction and
-//! derives, for recipient address `(A = aG, B = bG)` and output index `i`:
+//! derives, for a main address `(A = aG, B = bG)` or subaddress
+//! `(C = aD, D = B + mG, base A)` and output index `i`. The shared secret is
+//! always `rA` (main and subaddress), the spend key added into `P_i` is `B`
+//! for main and `D` for subaddresses:
 //!
 //! ```text
 //! shared_i   = rA = aR                 (ECDH, never published)
-//! s_i        = Hs("KoStacon/stealth/v1"  || shared_i || i)
+//! s_i        = Hs("KoStacon/stealth/v2"  || shared_i || i)
 //! P_i        = s_i G + B               (one-time output key, published)
 //! spend_i    = s_i + b mod l           (only recipient can compute)
-//! blind_i    = Hs("KoStacon/blind/v1"   || shared_i || i)
-//! mask_i     = H256("KoStacon/amount/v1" || shared_i || i)[0..8]
+//! blind_i    = Hs("KoStacon/blind/v2"   || shared_i || i)
+//! mask_i     = H256("KoStacon/amount/v2" || shared_i || i)[0..8]
 //! enc_amount = amount XOR mask_i       (published, 8 bytes)
 //! C_i        = amount * G + blind_i * H (published)
 //! ```
@@ -22,7 +25,7 @@
 use crate::commitment::Commitment;
 use crate::error::CryptoError;
 use crate::hash::{
-    compress_point, decompress_non_identity, generator_g, hash64, hash256, hash_to_scalar,
+    compress_point, decompress_non_identity, generator_g, hash256, hash64, hash_to_scalar,
 };
 use crate::keys::Address;
 use curve25519_dalek::ristretto::RistrettoPoint;
@@ -57,7 +60,7 @@ fn idx_bytes(index: u32) -> [u8; 4] {
 fn amount_mask(shared: &RistrettoPoint, index: u32) -> [u8; 8] {
     let idx = idx_bytes(index);
     let shared_bytes = shared_scalar_bytes(shared, index);
-    let h = hash256("KoStacon/amount/v1", &[&shared_bytes, &idx]);
+    let h = hash256("KoStacon/amount/v2", &[&shared_bytes, &idx]);
     let mut out = [0u8; 8];
     out.copy_from_slice(&h[..8]);
     out
@@ -75,8 +78,8 @@ fn xor8(a: &[u8; 8], b: &[u8; 8]) -> [u8; 8] {
 fn derive_from_shared(shared: &RistrettoPoint, index: u32) -> (Scalar, Scalar) {
     let shared_bytes = shared_scalar_bytes(shared, index);
     let idx = idx_bytes(index);
-    let s = hash_to_scalar("KoStacon/stealth/v1", &[&shared_bytes, &idx]);
-    let blind = hash_to_scalar("KoStacon/blind/v1", &[&shared_bytes, &idx]);
+    let s = hash_to_scalar("KoStacon/stealth/v2", &[&shared_bytes, &idx]);
+    let blind = hash_to_scalar("KoStacon/blind/v2", &[&shared_bytes, &idx]);
     (s, blind)
 }
 
@@ -92,7 +95,7 @@ pub fn derive_output(
     if *ephemeral_r == Scalar::ZERO {
         return Err(CryptoError::InvalidScalar);
     }
-    let a_point = decompress_non_identity(&recipient.view_pub)?;
+    let a_point = decompress_non_identity(recipient.ecdh_view_pub())?;
     let b_point = decompress_non_identity(&recipient.spend_pub)?;
     let shared = ephemeral_r * a_point;
     let (s, blind) = derive_from_shared(&shared, index);
@@ -154,7 +157,8 @@ pub fn recover_output_view(
         stealth_pub,
         enc_amount,
         commitment,
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     Ok(Some(RecoveredOutput {
@@ -185,7 +189,8 @@ pub fn recover_output_with_spend(
         stealth_pub,
         enc_amount,
         commitment,
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     Ok(Some(RecoveredOutput {
@@ -227,22 +232,47 @@ mod tests {
         let tx_pub = compress_point(&(r * generator_g()));
 
         // View-only scan works.
-        let v = recover_output_view(&a, &addr, &tx_pub, 3, &out.stealth_pub, &out.enc_amount, &out.commitment)
-            .unwrap()
-            .expect("owned by view key");
+        let v = recover_output_view(
+            &a,
+            &addr,
+            &tx_pub,
+            3,
+            &out.stealth_pub,
+            &out.enc_amount,
+            &out.commitment,
+        )
+        .unwrap()
+        .expect("owned by view key");
         assert_eq!(v.amount, amount);
         assert_eq!(v.blinding, out.blinding);
         assert!(v.spend_key.is_none());
 
         // Wrong index does not recognize the output.
-        assert!(recover_output_view(&a, &addr, &tx_pub, 2, &out.stealth_pub, &out.enc_amount, &out.commitment)
-            .unwrap()
-            .is_none());
+        assert!(recover_output_view(
+            &a,
+            &addr,
+            &tx_pub,
+            2,
+            &out.stealth_pub,
+            &out.enc_amount,
+            &out.commitment
+        )
+        .unwrap()
+        .is_none());
 
         // Full scan yields a spend key x with xG == stealth_pub.
-        let full = recover_output_with_spend(&a, &b, &addr, &tx_pub, 3, &out.stealth_pub, &out.enc_amount, &out.commitment)
-            .unwrap()
-            .unwrap();
+        let full = recover_output_with_spend(
+            &a,
+            &b,
+            &addr,
+            &tx_pub,
+            3,
+            &out.stealth_pub,
+            &out.enc_amount,
+            &out.commitment,
+        )
+        .unwrap()
+        .unwrap();
         let x = full.spend_key.unwrap();
         assert_eq!(compress_point(&(x * generator_g())), out.stealth_pub);
     }
@@ -259,8 +289,16 @@ mod tests {
         // Using another wallet's keys must not recognize the output.
         let other_a = random_scalar();
         let other_b = random_scalar();
-        let res = recover_output_view(&other_a, &other, &tx_pub, 0, &out.stealth_pub, &out.enc_amount, &out.commitment)
-            .unwrap();
+        let res = recover_output_view(
+            &other_a,
+            &other,
+            &tx_pub,
+            0,
+            &out.stealth_pub,
+            &out.enc_amount,
+            &out.commitment,
+        )
+        .unwrap();
         assert!(res.is_none());
         let _ = other_b;
     }

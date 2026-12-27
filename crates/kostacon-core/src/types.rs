@@ -16,9 +16,11 @@ pub struct OutPoint {
     pub index: u32,
 }
 
-/// A confidential transaction input. The ring contains `RING_SIZE` outpoints,
-/// one of which is the real output being spent. `commitment` is the freshly
-/// re-randomized Pedersen commitment carried into the balance equation.
+/// A confidential transaction input. The ring contains between `MIN_RING_SIZE`
+/// and `MAX_RING_SIZE` outpoints, one of which is the real output being spent.
+/// `commitment` is the freshly re-randomized Pedersen commitment
+/// `C_real + delta*G` carried into the balance equation; `signature` is a
+/// CLSAG signature over the ring.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxInput {
     pub ring: Vec<OutPoint>,
@@ -29,7 +31,8 @@ pub struct TxInput {
 
 /// A confidential transaction output. There is no recipient address in
 /// plaintext: `stealth_pub` is a one-time key; `commitment` hides the amount;
-/// `enc_amount` is an 8-byte XOR-encrypted amount under the ECDH shared secret.
+/// `enc_amount` is an 8-byte XOR-encrypted amount under the ECDH shared secret;
+/// `range_proof` is a logarithmic Bulletproofs range proof for `commitment`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxOutput {
     pub stealth_pub: [u8; 32],
@@ -40,13 +43,17 @@ pub struct TxOutput {
 
 /// A private transaction.
 ///
-/// Regular transactions have inputs, outputs, `fee_commitment` and
+/// Regular transactions have inputs, outputs, `fee_tier`, `fee_commitment` and
 /// `fee_range_proof`; coinbase transactions have none of those, set
 /// `coinbase_height`, and carry exactly one `coinbase_proof`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub version: u8,
     pub coinbase_height: Option<u64>,
+    /// Public fee-priority tier in `0..=MAX_FEE_TIER`. The fee itself remains
+    /// hidden; `fee_range_proof` proves `fee >= tier_threshold(fee_tier)`.
+    #[serde(default)]
+    pub fee_tier: u8,
     pub inputs: Vec<TxInput>,
     pub outputs: Vec<TxOutput>,
     pub fee_commitment: Option<Commitment>,
@@ -69,22 +76,32 @@ impl Transaction {
         encode::sighash(self)
     }
 
+    /// Canonical proof bytes (range proofs + coinbase proof), excluding JSON
+    /// and signature overhead. Used for mempool byte accounting.
     pub fn total_proof_bytes(&self) -> usize {
-        let out: usize = self
-            .outputs
-            .iter()
-            .map(|o| o.range_proof.bits.len() * 5 * 32 + o.range_proof.commitments.len() * 32)
-            .sum();
-        out + self
+        let out: usize = self.outputs.iter().map(|o| o.range_proof.byte_len()).sum();
+        let fee = self
             .fee_range_proof
             .as_ref()
-            .map(|p| p.bits.len() * 5 * 32 + p.commitments.len() * 32)
-            .unwrap_or(0)
+            .map(|p| p.byte_len())
+            .unwrap_or(0);
+        let cb = self.coinbase_proof.as_ref().map(|_| 64).unwrap_or(0);
+        out + fee + cb
+    }
+
+    /// Approximate serialized size used for mempool byte limits.
+    pub fn weight_bytes(&self) -> usize {
+        let sigs: usize = self
+            .inputs
+            .iter()
+            .map(|i| i.signature.byte_len() + i.ring.len() * 36)
+            .sum();
+        self.total_proof_bytes() + sigs + self.outputs.len() * 44 + self.inputs.len() * 36 + 128
     }
 }
 
 /// Block header. `merkle_root` commits to the transactions, and the PoW hash is
-/// `SHA-256("KoStacon/block-hash/v1" || encode_header(header))`.
+/// `SHA-256("KoStacon/block-hash/v2" || encode_header(header))`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
     pub version: u32,
@@ -121,7 +138,10 @@ impl Block {
 
     /// Genesis-style empty header helper used by tests/tools.
     pub fn new(header: BlockHeader, transactions: Vec<Transaction>) -> Self {
-        Self { header, transactions }
+        Self {
+            header,
+            transactions,
+        }
     }
 
     pub fn header_with_root(
@@ -144,14 +164,19 @@ impl Block {
     }
 
     pub fn from_parts(header: BlockHeader, transactions: Vec<Transaction>) -> Self {
-        Self { header, transactions }
+        Self {
+            header,
+            transactions,
+        }
     }
 }
 
 impl Transaction {
+    #[allow(clippy::too_many_arguments)]
     pub fn new_regular(
         inputs: Vec<TxInput>,
         outputs: Vec<TxOutput>,
+        fee_tier: u8,
         fee_commitment: Commitment,
         fee_range_proof: RangeProof,
         tx_pub_key: [u8; 32],
@@ -159,6 +184,7 @@ impl Transaction {
         Transaction {
             version: TX_VERSION,
             coinbase_height: None,
+            fee_tier,
             inputs,
             outputs,
             fee_commitment: Some(fee_commitment),

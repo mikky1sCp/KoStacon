@@ -22,3 +22,14 @@ kostacon-rpc = { path = "../kostacon-rpc" }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+
+[features]
+default = ["pow"]
+# SHA-256 proof of work with LWMA difficulty (deployment default).
+pow = ["kostacon-core/pow"]
+# Placeholder feature selecting the proof-of-useful-work engine. v0.2.0 does
+# NOT implement PoUW: the selected engine returns an explicit error at startup
+# and on every consensus call. The P2P, storage, wallet and RPC layers do not
+# change when a real PoUW engine replaces it behind `ConsensusEngine`.
+pouw = ["kostacon-core/pouw"]
