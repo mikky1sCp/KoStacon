@@ -262,7 +262,10 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         .as_str()
         .unwrap()
         .contains("gamma(k=19.28"));
-    assert_eq!(info0["privacy"]["cover_traffic"]["default"], "off (opt-in via --cover-traffic / config cover_traffic = true)");
+    assert_eq!(
+        info0["privacy"]["cover_traffic"]["default"],
+        "off (opt-in via --cover-traffic / config cover_traffic = true)"
+    );
     assert_eq!(info0["consensus"]["finality_depth"], 12);
     assert!(info0["finality_halt"].is_null());
     // The legacy bit-decomposition OR-proof name must be gone from info.
@@ -573,7 +576,10 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         bal_a1["available"], 55_000_000_000u64,
         "A available: {bal_a1}"
     );
-    assert_eq!(bal_a1["immature"], 47_999_000_000u64, "A immature: {bal_a1}");
+    assert_eq!(
+        bal_a1["immature"], 47_999_000_000u64,
+        "A immature: {bal_a1}"
+    );
     assert_eq!(bal_a1["spent"], 50 * KST, "A spent: {bal_a1}");
     assert_eq!(bal_a1["total"], 102_999_000_000u64, "A total: {bal_a1}");
 

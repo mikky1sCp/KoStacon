@@ -1,9 +1,9 @@
-﻿//! Derived chain state: all outputs ever created and all spent key images.
+//! Derived chain state: all outputs ever created and all spent key images.
 //!
 //! Outputs are never deleted: a spent output is still a valid decoy in a future
 //! ring. Double-spend prevention therefore uses key images, not UTXO deletion.
-//! (A production node can prune old outputs outside the decoy window; v0.1.0
-//! keeps everything, which is also what lets wallets scan history.)
+//! (A production node can prune old outputs outside the decoy window; v0.3.0
+//! keeps every canonical output, which is also what lets wallets scan history.)
 
 use crate::params::COINBASE_MATURITY;
 use crate::types::{Block, ChainState, OutPoint, OutputMeta};

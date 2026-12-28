@@ -156,7 +156,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, CryptoError> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(CryptoError::InvalidEncoding("odd hex length".into()));
     }
     let bytes = s.as_bytes();
@@ -169,7 +169,7 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>, CryptoError> {
             _ => None,
         }
     };
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let hi =
             nib(chunk[0]).ok_or_else(|| CryptoError::InvalidEncoding("bad hex digit".into()))?;
         let lo =

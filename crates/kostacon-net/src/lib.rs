@@ -16,6 +16,8 @@
 //! The node supplies a [`NodeApi`] callback implementation; the network layer
 //! never touches chain state directly.
 
+#![forbid(unsafe_code)]
+
 pub mod network;
 pub mod protocol;
 pub mod transport;

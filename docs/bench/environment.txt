@@ -1,0 +1,9 @@
+KoStacon v0.3.0 release-candidate benchmark environment
+Machine: Intel(R) Core(TM) i3-12100, 12th Gen, ~3300 MHz, 4 cores / 8 logical processors
+OS: Windows 10 Pro 22H2 build 19045.6456, x86-64
+Toolchain: rustc 1.99.1 (58cf8f9c3 2026-10-13), cargo 1.99.1 (5f94df478 2026-08-27)
+Profile: release, opt-level=3, thin LTO
+Build: cargo build --offline --release -p kostacon-node --features pouw --example bench
+Additional sampled runs: workload wall times / CPU / working set (sampled externally during the hold period)
+pow sampled: workload_wall_ms=7838.716, CPU sampled=7.500s, one-core utilization=95.7%, working_set=6.4MiB, peak=6.4MiB
+pouw sampled: workload_wall_ms=7830.194, CPU sampled=7.734s, one-core utilization=98.8%, working_set=6.4MiB, peak=6.4MiB

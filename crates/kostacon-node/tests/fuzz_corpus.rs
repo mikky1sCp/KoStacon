@@ -25,6 +25,7 @@
 
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
 use kostacon_core::params::P2P_PROTOCOL_VERSION;
+use kostacon_core::storage::Storage;
 use kostacon_core::types::{Block, BlockHeader, ChainState, Transaction, TxProof};
 use kostacon_core::validation::{validate_block, validate_regular_transaction};
 use kostacon_crypto::hash::hex_encode;
@@ -324,12 +325,7 @@ fn dump_corpus(tx: &Transaction, blocks: &[Block], headers: &[BlockHeader], gene
             },
         ),
         ("flufftx", Message::FluffTx { tx: tx.clone() }),
-        (
-            "gettxproof",
-            Message::GetTxProof {
-                txid: tx.txid(),
-            },
-        ),
+        ("gettxproof", Message::GetTxProof { txid: tx.txid() }),
         (
             "txproof_some",
             Message::TxProof {
@@ -496,7 +492,6 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
     }
     let fee_commitment = parsed_tx
         .fee_commitment
-        .clone()
         .expect("corpus tx has a confidential fee");
     let fee_proof: &RangeProof = parsed_tx
         .fee_range_proof
@@ -622,7 +617,7 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
     );
 
     // ---- Bulletproofs proof-level mutation ----
-    let commitment = parsed_tx.outputs[0].commitment.clone();
+    let commitment = parsed_tx.outputs[0].commitment;
     let rp_value = serde_json::to_value(&parsed_tx.outputs[0].range_proof).unwrap();
     let mut proof_rejected = 0usize;
     let mut proof_verified = 0usize;
@@ -721,12 +716,9 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
             reader.push(&mutated);
             // Must never panic, allocate unbounded memory or return Ok(Some)
             // with a frame that re-encodes to something larger than the input.
-            match reader.next_frame() {
-                Ok(Some(m)) => {
-                    let re = encode_frame(&m).expect("decoded message re-encodes");
-                    assert!(re.len() <= mutated.len(), "decoded frame larger than input");
-                }
-                Ok(None) | Err(_) => {}
+            if let Ok(Some(m)) = reader.next_frame() {
+                let re = encode_frame(&m).expect("decoded message re-encodes");
+                assert!(re.len() <= mutated.len(), "decoded frame larger than input");
             }
         }
     }
@@ -754,7 +746,7 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
         "incomplete frame must wait for more bytes"
     );
     // ...and a complete frame whose payload is not a valid message is an error.
-    partial.push(&[b'{']);
+    partial.push(b"{");
     assert!(
         partial.next_frame().is_err(),
         "a complete frame with an invalid JSON payload must be rejected"
@@ -794,4 +786,78 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
 
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!("[fuzz] corpus replay + deterministic mutation passed");
+}
+
+/// Schema-v3 storage robustness: mutate real serialized block images and
+/// insert them (with plausible metadata) directly into the SQLite `blocks`
+/// table. Reopening, loading and the extended integrity check must return
+/// errors rather than panicking or silently accepting corrupt rows.
+#[test]
+fn storage_v3_mutated_block_rows_are_rejected_without_panicking() {
+    let dir = std::env::temp_dir().join(format!(
+        "kostacon_fuzz_storage_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("chain.sqlite");
+    drop(SqliteStorage::open(&db).unwrap());
+
+    let seed_block = serde_json::to_vec(&genesis_block()).unwrap();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for i in 0..96u64 {
+        let mut data = seed_block.clone();
+        let flips = 1 + (next() % 12) as usize;
+        for _ in 0..flips {
+            let pos = (next() as usize) % data.len();
+            data[pos] ^= (next() & 0xff) as u8;
+        }
+        // Mix truncations and insertions to cover short/long JSON inputs.
+        if i % 7 == 0 {
+            data.truncate((next() as usize) % data.len().max(1));
+        }
+        if i % 11 == 0 {
+            data.extend_from_slice(b"{\"garbage\":");
+        }
+        let pouw_root: Vec<u8> = if i == 95 {
+            vec![0u8; 31] // wrong length must be detected by integrity check
+        } else {
+            vec![0u8; 32]
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO blocks(hash,height,parent_hash,data,pouw_root) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![
+                format!("{i:064x}"),
+                i as i64,
+                "0".repeat(64),
+                data,
+                pouw_root
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let store = SqliteStorage::open(&db).unwrap();
+    assert!(
+        store.load_all_blocks().is_err(),
+        "mutated stored blocks must not decode"
+    );
+    let integrity = store.check_integrity();
+    assert!(
+        integrity.is_err(),
+        "extended integrity check must reject mutated rows, got {integrity:?}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

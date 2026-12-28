@@ -1,4 +1,4 @@
-﻿//! P2P network (v0.3.0): pluggable transport (TCP default, Tor via local
+//! P2P network (v0.3.0): pluggable transport (TCP default, Tor via local
 //! SOCKS5 proxy behind the `tor` feature), handshake, peer registry,
 //! headers-first sync support, epoch-based Dandelion++ relay with per-hop
 //! fluffing, SPV proof serving hook and eclipse protections.
@@ -921,6 +921,7 @@ impl Network {
     /// Relay a locally originated transaction using Dandelion++.
     /// Returns `true` when the transaction was fluffed immediately (sent to
     /// all peers), `false` when it entered the stem phase.
+    #[allow(clippy::collapsible_match)] // the match guard keeps send/broadcast fallback explicit
     pub fn relay_transaction(&self, tx: &Transaction, local_origin: bool) -> bool {
         let txid = tx.txid();
         let outbound = self.outbound_peer_ids();

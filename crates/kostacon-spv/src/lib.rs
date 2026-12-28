@@ -1,4 +1,4 @@
-﻿//! KoStacon SPV (Simplified Payment Verification) client — v0.3.0.
+//! KoStacon SPV (Simplified Payment Verification) client — v0.3.0.
 //!
 //! An SPV client stores **block headers only** and fetches Merkle inclusion
 //! proofs for transactions of interest from full nodes over the v3 P2P
@@ -67,13 +67,15 @@
 //! * `.onion` peers are not dialled directly by the SPV client (plain TCP
 //!   only; run it behind a Tor proxy / torsocks if needed).
 
+#![forbid(unsafe_code)]
+
 use kostacon_core::consensus::ConsensusEngine;
 use kostacon_core::encode::header_hash;
 use kostacon_core::error::CoreError;
 use kostacon_core::merkle::verify_merkle_branch;
 use kostacon_core::params::{
-    block_subsidy, fee_tier_threshold, BLOCK_VERSION, MAX_FEE_TIER, MAX_TX_INPUTS, MAX_TX_OUTPUTS,
-    MAX_RING_SIZE, MIN_RING_SIZE, P2P_PROTOCOL_VERSION, TX_VERSION,
+    block_subsidy, fee_tier_threshold, BLOCK_VERSION, MAX_FEE_TIER, MAX_RING_SIZE, MAX_TX_INPUTS,
+    MAX_TX_OUTPUTS, MIN_RING_SIZE, P2P_PROTOCOL_VERSION, TX_VERSION,
 };
 use kostacon_core::types::{Block, BlockHeader, Hash32, Transaction, TxProof};
 use kostacon_core::validation::{validate_coinbase, validate_genesis};
@@ -244,7 +246,10 @@ impl SPVClient {
 
     /// Hash of the best accepted header.
     pub fn tip_hash(&self) -> Hash32 {
-        *self.hashes.last().expect("genesis header is always present")
+        *self
+            .hashes
+            .last()
+            .expect("genesis header is always present")
     }
 
     pub fn chain_id(&self) -> Hash32 {
@@ -268,8 +273,7 @@ impl SPVClient {
 
     /// Send `msg` to the peer.
     fn send(&mut self, msg: &Message) -> Result<(), CoreError> {
-        write_frame(&mut self.stream, msg)
-            .map_err(|e| net_err(format!("send P2P frame: {e}")))?;
+        write_frame(&mut self.stream, msg).map_err(|e| net_err(format!("send P2P frame: {e}")))?;
         self.stream.flush().map_err(|e| net_err(e.to_string()))
     }
 
@@ -308,7 +312,9 @@ impl SPVClient {
                 _ => {}
             }
         }
-        Err(net_err("too many unrelated P2P messages while waiting for a reply"))
+        Err(net_err(
+            "too many unrelated P2P messages while waiting for a reply",
+        ))
     }
 
     /// Synchronise headers from the current height to the peer's tip.
@@ -602,15 +608,18 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
             tx.fee_tier
         )));
     }
-    decompress_non_identity(&tx.tx_pub_key)
-        .map_err(|_| CoreError::InvalidTransaction("SPV tx: invalid transaction public key".into()))?;
+    decompress_non_identity(&tx.tx_pub_key).map_err(|_| {
+        CoreError::InvalidTransaction("SPV tx: invalid transaction public key".into())
+    })?;
 
-    let fee_commitment = tx.fee_commitment.as_ref().ok_or_else(|| {
-        CoreError::InvalidTransaction("SPV tx: missing fee commitment".into())
-    })?;
-    let fee_proof = tx.fee_range_proof.as_ref().ok_or_else(|| {
-        CoreError::InvalidTransaction("SPV tx: missing fee range proof".into())
-    })?;
+    let fee_commitment = tx
+        .fee_commitment
+        .as_ref()
+        .ok_or_else(|| CoreError::InvalidTransaction("SPV tx: missing fee commitment".into()))?;
+    let fee_proof = tx
+        .fee_range_proof
+        .as_ref()
+        .ok_or_else(|| CoreError::InvalidTransaction("SPV tx: missing fee range proof".into()))?;
     let fee_point = fee_commitment
         .non_identity_point()
         .map_err(|_| CoreError::InvalidTransaction("SPV tx: invalid fee commitment".into()))?;
@@ -618,12 +627,14 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
     use curve25519_dalek::traits::Identity;
     let mut sum_out = curve25519_dalek::ristretto::RistrettoPoint::identity();
     for (i, out) in tx.outputs.iter().enumerate() {
-        validate_stealth_pub(&out.stealth_pub)
-            .map_err(|_| CoreError::InvalidTransaction(format!("SPV tx: output {i}: invalid stealth key")))?;
-        let c = out
-            .commitment
-            .non_identity_point()
-            .map_err(|_| CoreError::InvalidTransaction(format!("SPV tx: output {i}: invalid/identity commitment")))?;
+        validate_stealth_pub(&out.stealth_pub).map_err(|_| {
+            CoreError::InvalidTransaction(format!("SPV tx: output {i}: invalid stealth key"))
+        })?;
+        let c = out.commitment.non_identity_point().map_err(|_| {
+            CoreError::InvalidTransaction(format!(
+                "SPV tx: output {i}: invalid/identity commitment"
+            ))
+        })?;
         if !BulletproofRangeProof::verify(&out.commitment, &out.range_proof) {
             return Err(CoreError::InvalidTransaction(format!(
                 "SPV tx: output {i}: range proof failed"
@@ -635,9 +646,9 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
     let threshold = fee_tier_threshold(tx.fee_tier).ok_or_else(|| {
         CoreError::InvalidTransaction(format!("SPV tx: invalid fee tier {}", tx.fee_tier))
     })?;
-    let fee_offset = fee_commitment
-        .sub_value(threshold)
-        .map_err(|_| CoreError::InvalidTransaction("SPV tx: fee commitment arithmetic failed".into()))?;
+    let fee_offset = fee_commitment.sub_value(threshold).map_err(|_| {
+        CoreError::InvalidTransaction("SPV tx: fee commitment arithmetic failed".into())
+    })?;
     if !BulletproofRangeProof::verify(&fee_offset, fee_proof) {
         return Err(CoreError::InvalidTransaction(format!(
             "SPV tx: fee range proof failed (fee below tier {} threshold {threshold})",
@@ -654,17 +665,17 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
                 "SPV tx: input {idx}: ring size {ring_len} outside {MIN_RING_SIZE}..={MAX_RING_SIZE}"
             )));
         }
-        decompress_non_identity(&input.key_image)
-            .map_err(|_| CoreError::InvalidTransaction(format!("SPV tx: input {idx}: invalid key image")))?;
+        decompress_non_identity(&input.key_image).map_err(|_| {
+            CoreError::InvalidTransaction(format!("SPV tx: input {idx}: invalid key image"))
+        })?;
         if !key_images.insert(input.key_image) {
             return Err(CoreError::InvalidTransaction(format!(
                 "SPV tx: input {idx}: duplicate key image inside transaction"
             )));
         }
-        let c_in = input
-            .commitment
-            .non_identity_point()
-            .map_err(|_| CoreError::InvalidTransaction(format!("SPV tx: input {idx}: invalid input commitment")))?;
+        let c_in = input.commitment.non_identity_point().map_err(|_| {
+            CoreError::InvalidTransaction(format!("SPV tx: input {idx}: invalid input commitment"))
+        })?;
         sum_in += c_in;
     }
     if sum_in != sum_out + fee_point {

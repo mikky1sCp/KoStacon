@@ -205,7 +205,7 @@ impl Transaction {
 }
 
 /// Inclusion proof for one transaction in a block, served by full nodes to SPV
-/// clients (`GetTxProof` / `TxProof`, `GetTxProofs` / `TxProofs`).
+/// clients (`GetTxProof` / `TxProof`).
 ///
 /// The proof carries the whole transaction (SPV clients need the outputs,
 /// commitments, encrypted amounts and range proofs to scan with a view key)

@@ -394,7 +394,10 @@ pub fn validate_genesis(block: &Block, engine: &dyn ConsensusEngine) -> Result<(
     if block.header.difficulty_bits != INITIAL_DIFFICULTY_BITS {
         return Err(err_block("genesis: unexpected initial difficulty"));
     }
-    if !hash_meets_bits(&crate::encode::header_hash(&block.header), block.header.difficulty_bits) {
+    if !hash_meets_bits(
+        &crate::encode::header_hash(&block.header),
+        block.header.difficulty_bits,
+    ) {
         return Err(err_block("genesis: proof of work invalid"));
     }
     if !block.has_valid_merkle_root() {

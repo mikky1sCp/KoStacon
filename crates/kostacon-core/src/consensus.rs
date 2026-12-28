@@ -1,4 +1,4 @@
-﻿//! Pluggable consensus engine.
+//! Pluggable consensus engine.
 //!
 //! v0.3.0 ships two real engines behind the [`ConsensusEngine`] trait:
 //!
@@ -214,7 +214,7 @@ pub mod pouw {
     };
 
     /// Stable consensus identifier of the matmul PoUW engine.
-    pub const NAME: &'static str = "pouw-matmul-gf2p31m1-v3";
+    pub const NAME: &str = "pouw-matmul-gf2p31m1-v3";
     /// Domain for the seed that derives both matrices of an attempt.
     pub const D_SEED: &str = "KoStacon/pouw/v3/seed";
     /// Domain for the commitment to the matmul product stored in `pouw_root`.
@@ -259,8 +259,10 @@ pub mod pouw {
         let mut reader = hasher.finalize_xof();
         let mut buf = vec![0u8; n * n * 4];
         reader.fill(&mut buf);
-        buf.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) % POUW_MODULUS)
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c) % POUW_MODULUS)
             .collect()
     }
 
@@ -298,10 +300,8 @@ pub mod pouw {
         let mut hasher = blake3::Hasher::new();
         hasher.update(D_ROOT.as_bytes());
         hasher.update(seed);
-        let mut buf = [0u8; 4];
         for v in product {
-            buf = v.to_le_bytes();
-            hasher.update(&buf);
+            hasher.update(&v.to_le_bytes());
         }
         *hasher.finalize().as_bytes()
     }
@@ -535,7 +535,11 @@ mod tests {
             h.prev_hash = [0x11u8; 32];
             h.merkle_root = [0x22u8; 32];
             engine.mine(&mut h).unwrap();
-            assert!(engine.verify_pow(&h), "engine {} mine/verify", engine.name());
+            assert!(
+                engine.verify_pow(&h),
+                "engine {} mine/verify",
+                engine.name()
+            );
             assert!(engine.block_work(12) == 4096);
 
             // Tamper with the committed nonce, timestamp or PoUW root.
@@ -558,13 +562,21 @@ mod tests {
                 fast.push(header(i, 1_767_225_600 + i, 14));
             }
             let next_fast = engine.expected_difficulty_bits(&fast);
-            assert!(next_fast > 14, "{}: fast blocks raise difficulty", engine.name());
+            assert!(
+                next_fast > 14,
+                "{}: fast blocks raise difficulty",
+                engine.name()
+            );
             let mut slow = Vec::new();
             for i in 0..12u64 {
                 slow.push(header(i, 1_767_225_600 + i * target * 4, 18));
             }
             let next_slow = engine.expected_difficulty_bits(&slow);
-            assert!(next_slow < 18, "{}: slow blocks lower difficulty", engine.name());
+            assert!(
+                next_slow < 18,
+                "{}: slow blocks lower difficulty",
+                engine.name()
+            );
         }
         contract(&Sha256Pow);
         contract(&PouwEngine);
@@ -614,7 +626,11 @@ mod tests {
     #[test]
     fn pouw_verify_detects_tampering_of_every_bound_field() {
         let engine = PouwEngine;
-        let mut h = header(3, 1_767_225_603, crate::params::POUW_INITIAL_DIFFICULTY_BITS);
+        let mut h = header(
+            3,
+            1_767_225_603,
+            crate::params::POUW_INITIAL_DIFFICULTY_BITS,
+        );
         h.prev_hash = [3u8; 32];
         h.merkle_root = [4u8; 32];
         engine.mine(&mut h).unwrap();
@@ -644,21 +660,39 @@ mod tests {
         };
         // Genesis-only chain -> initial bits.
         let one = vec![header(0, 1_767_225_600, 30)];
-        assert_eq!(PouwEngine.expected_difficulty_bits(&one), POUW_INITIAL_DIFFICULTY_BITS);
+        assert_eq!(
+            PouwEngine.expected_difficulty_bits(&one),
+            POUW_INITIAL_DIFFICULTY_BITS
+        );
         // Steady 10s spacing at initial bits keeps the difficulty unchanged.
         let mut steady = Vec::new();
         for i in 0..12u64 {
-            steady.push(header(i, 1_767_225_600 + i * POUW_TARGET_BLOCK_TIME_SECS, POUW_INITIAL_DIFFICULTY_BITS));
+            steady.push(header(
+                i,
+                1_767_225_600 + i * POUW_TARGET_BLOCK_TIME_SECS,
+                POUW_INITIAL_DIFFICULTY_BITS,
+            ));
         }
-        assert_eq!(PouwEngine.expected_difficulty_bits(&steady), POUW_INITIAL_DIFFICULTY_BITS);
+        assert_eq!(
+            PouwEngine.expected_difficulty_bits(&steady),
+            POUW_INITIAL_DIFFICULTY_BITS
+        );
         // Very fast blocks saturate at the PoUW maximum.
-        let fast: Vec<BlockHeader> = (0..12u64).map(|i| header(i, 1_767_225_600 + i, 30)).collect();
-        assert_eq!(PouwEngine.expected_difficulty_bits(&fast), POUW_MAX_DIFFICULTY_BITS);
+        let fast: Vec<BlockHeader> = (0..12u64)
+            .map(|i| header(i, 1_767_225_600 + i, 30))
+            .collect();
+        assert_eq!(
+            PouwEngine.expected_difficulty_bits(&fast),
+            POUW_MAX_DIFFICULTY_BITS
+        );
         // Very slow blocks reach the PoUW floor.
         let slow: Vec<BlockHeader> = (0..12u64)
             .map(|i| header(i, 1_767_225_600 + i * POUW_TARGET_BLOCK_TIME_SECS * 20, 4))
             .collect();
-        assert_eq!(PouwEngine.expected_difficulty_bits(&slow), POUW_MIN_DIFFICULTY_BITS);
+        assert_eq!(
+            PouwEngine.expected_difficulty_bits(&slow),
+            POUW_MIN_DIFFICULTY_BITS
+        );
         // Halving the matrix dimension halves the cost unit, and the
         // retarget is expressed in field multiplications: the formula with an
         // explicit cost agrees with 2^(bits + 3*log2(DIM)).
@@ -666,5 +700,72 @@ mod tests {
             .map(|i| header(i, 1_767_225_600 + i * POUW_TARGET_BLOCK_TIME_SECS, 8))
             .collect();
         assert_eq!(PouwEngine.expected_difficulty_bits(&steady_cost), 8);
+    }
+
+    // Property-based oracle for the consensus matmul kernel: compare against
+    // an independent `u128` reference for arbitrary small matrices and check
+    // that the matrix/root derivation is deterministic and input-bound.
+    #[cfg(feature = "pouw")]
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+        #[test]
+        fn prop_pouw_matmul_matches_independent_wide_reference(
+            n in 1usize..=4,
+            a_seed in proptest::collection::vec(proptest::prelude::any::<u32>(), 16),
+            b_seed in proptest::collection::vec(proptest::prelude::any::<u32>(), 16),
+            seed in proptest::prelude::any::<[u8; 32]>(),
+            label in proptest::prelude::any::<[u8; 4]>(),
+        ) {
+            use super::pouw::{derive_matrix, matmul_mod, root_from_product};
+            use crate::params::{POUW_MATRIX_DIM, POUW_MODULUS};
+
+            let a: Vec<u32> = a_seed[..n * n]
+                .iter()
+                .map(|v| v % POUW_MODULUS)
+                .collect();
+            let b: Vec<u32> = b_seed[..n * n]
+                .iter()
+                .map(|v| v % POUW_MODULUS)
+                .collect();
+            let got = matmul_mod(&a, &b, n);
+
+            // Independent reference: exact integer accumulation, one reduction
+            // at the end. For n <= 4 and p < 2^31 this cannot overflow u128.
+            for i in 0..n {
+                for j in 0..n {
+                    let mut acc: u128 = 0;
+                    for k in 0..n {
+                        acc += a[i * n + k] as u128 * b[k * n + j] as u128;
+                    }
+                    proptest::prop_assert_eq!(
+                        got[i * n + j],
+                        (acc % POUW_MODULUS as u128) as u32
+                    );
+                    proptest::prop_assert!(got[i * n + j] < POUW_MODULUS);
+                }
+            }
+
+            // The consensus root commits to the seed and every product entry.
+            let root = root_from_product(&seed, &got);
+            proptest::prop_assert_eq!(root, root_from_product(&seed, &got));
+            let mut other = got.clone();
+            other[0] ^= 1;
+            if other[0] < POUW_MODULUS {
+                proptest::prop_assert_ne!(root, root_from_product(&seed, &other));
+            }
+            let mut other_seed = seed;
+            other_seed[0] ^= 1;
+            proptest::prop_assert_ne!(root, root_from_product(&other_seed, &got));
+
+            // Matrix derivation: deterministic, input-bound, in-field, sized.
+            let m = derive_matrix(&seed, &label, POUW_MATRIX_DIM);
+            proptest::prop_assert_eq!(m.len(), POUW_MATRIX_DIM * POUW_MATRIX_DIM);
+            proptest::prop_assert!(m.iter().all(|v| *v < POUW_MODULUS));
+            proptest::prop_assert_eq!(&m, &derive_matrix(&seed, &label, POUW_MATRIX_DIM));
+            let mut new_label = label;
+            new_label[0] ^= 1;
+            proptest::prop_assert_ne!(m, derive_matrix(&seed, &new_label, POUW_MATRIX_DIM));
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! Addresses, subaddresses and key helpers (v0.2.0).
+//! Addresses, subaddresses and key helpers (v0.3.0; derivation domains `/v2`).
 //!
 //! ## Main address
 //! An address is a pair of Ristretto public keys `(A, B) = (aG, bG)`:
@@ -17,7 +17,7 @@
 //!
 //! Text form: `ksub1` + hex(C) + hex(D) + hex(A). The separate prefix keeps
 //! main and subaddress strings distinguishable, exactly like Monero's separate
-//! address prefixes; the extra `A` field is a KoStacon v0.2.0 extension needed
+//! address prefixes; the extra `A` field is a KoStacon extension needed
 //! because a transaction carries one shared `tx_pub_key = rG` for all outputs.
 //!
 //! View-key-only scanning works for both forms: the recipient computes

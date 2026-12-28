@@ -2,7 +2,7 @@
 //!
 //! Amounts are atomic units with 8 decimals: 1 KST = 100_000_000 atomic units.
 //!
-//! v0.3.0 bumps every consensus-visible version so v0.2.0 artifacts are
+//! v0.3.0 bumps every chain-visible version so v0.2.0 artifacts are
 //! rejected explicitly instead of being reinterpreted:
 //! * transaction format v3 (hash domains `/v3`),
 //! * block header v3 (adds `pouw_root`, hash domain `/v3`),

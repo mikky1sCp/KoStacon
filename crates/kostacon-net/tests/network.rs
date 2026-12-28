@@ -43,10 +43,9 @@ impl NodeApi for MockApi {
     }
 }
 
-fn start(
-    chain_id: [u8; 32],
-    config: NetworkConfig,
-) -> (Arc<Network>, Arc<Mutex<Vec<(u64, Message)>>>) {
+type SeenMessages = Arc<Mutex<Vec<(u64, Message)>>>;
+
+fn start(chain_id: [u8; 32], config: NetworkConfig) -> (Arc<Network>, SeenMessages) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let api: Arc<dyn NodeApi> = Arc::new(MockApi {
         chain_id,
@@ -270,7 +269,10 @@ fn dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers() {
     // Two honest peers so the client has outbound connections.
     let (p1, p1_seen) = start(CHAIN, cfg(vec![]));
     let (p2, p2_seen) = start(CHAIN, cfg(vec![]));
-    let mut c = cfg(vec![p1.local_addr().to_string(), p2.local_addr().to_string()]);
+    let mut c = cfg(vec![
+        p1.local_addr().to_string(),
+        p2.local_addr().to_string(),
+    ]);
     c.dandelion.stem_hops = 2;
     c.dandelion.fluff_probability_percent = 0; // always originate on the stem
     c.dandelion.per_hop_fluff_probability_percent = 0;
@@ -292,7 +294,11 @@ fn dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers() {
     assert_eq!(client.current_epoch(), 1);
     assert_eq!(client.stats().epoch_rotations, 1);
     let stem_peers = client.epoch_stem_peers();
-    assert_eq!(stem_peers.len(), 2, "epoch snapshot must hold both outbound peers");
+    assert_eq!(
+        stem_peers.len(),
+        2,
+        "epoch snapshot must hold both outbound peers"
+    );
     // Without new blocks, re-noting the same height does not rotate again.
     client.note_block_height(5);
     assert_eq!(client.current_epoch(), 1);
@@ -309,7 +315,10 @@ fn dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers() {
     // chosen peer is part of the epoch stem set.
     let tx = dummy_tx(1);
     let fluffed = client.relay_transaction(&tx, true);
-    assert!(!fluffed, "p_fluff/origin-fluff are 0 and peers exist -> stem phase");
+    assert!(
+        !fluffed,
+        "p_fluff/origin-fluff are 0 and peers exist -> stem phase"
+    );
     let target = client
         .pick_stem_forward(&tx.txid(), None)
         .expect("a stem peer must be selected");
@@ -397,7 +406,10 @@ fn default_config_disables_cover_traffic_and_uses_tcp() {
     });
     let res = Network::start(t, api);
     #[cfg(not(feature = "tor"))]
-    assert!(res.is_err(), "tor transport must be refused without the feature");
+    assert!(
+        res.is_err(),
+        "tor transport must be refused without the feature"
+    );
     #[cfg(feature = "tor")]
     {
         // With the feature it starts (the proxy is dialled lazily).

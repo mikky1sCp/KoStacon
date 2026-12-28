@@ -1,4 +1,4 @@
-//! Pedersen commitments over Ristretto255 (v0.2.0 base convention).
+//! Pedersen commitments over Ristretto255 (v0.3.0).
 //!
 //! `C = value * H + blind * G`, where `G` is the Ristretto basepoint and `H`
 //! is a nothing-up-my-sleeve generator with unknown discrete logarithm base `G`.

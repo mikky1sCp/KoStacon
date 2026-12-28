@@ -1,4 +1,4 @@
-﻿//! KoStacon core: data structures, consensus, validation, chain state, mempool.
+//! KoStacon core: data structures, consensus, validation, chain state, mempool.
 //!
 //! Layering:
 //! * [`crypto`](kostacon_crypto) — Ristretto privacy primitives, no chain types.
@@ -9,6 +9,8 @@
 //! * `kostacon-net` — length-prefixed P2P gossip and sync.
 //! * `kostacon-rpc` — JSON-RPC 2.0 transport.
 //! * `kostacon-node` — binary wiring all components together.
+
+#![forbid(unsafe_code)]
 
 pub mod builder;
 pub mod consensus;

@@ -55,6 +55,8 @@
 //! Requests are capped at 32 MiB (transactions carry ~kilobyte Bulletproofs
 //! and P2P is separate).
 
+#![forbid(unsafe_code)]
+
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -255,7 +257,8 @@ mod tls_support {
     use std::sync::Arc;
 
     fn load_certs(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
-        let file = File::open(path).map_err(|e| format!("open certificate {}: {e}", path.display()))?;
+        let file =
+            File::open(path).map_err(|e| format!("open certificate {}: {e}", path.display()))?;
         let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(file))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("parse PEM certificates {}: {e}", path.display()))?;
@@ -266,7 +269,8 @@ mod tls_support {
     }
 
     fn load_key(path: &Path) -> Result<rustls::pki_types::PrivateKeyDer<'static>, String> {
-        let file = File::open(path).map_err(|e| format!("open private key {}: {e}", path.display()))?;
+        let file =
+            File::open(path).map_err(|e| format!("open private key {}: {e}", path.display()))?;
         let key = rustls_pemfile::private_key(&mut BufReader::new(file))
             .map_err(|e| format!("parse PEM private key {}: {e}", path.display()))?
             .ok_or_else(|| format!("no private key found in {}", path.display()))?;
@@ -283,9 +287,9 @@ mod tls_support {
             let mut roots = rustls::RootCertStore::empty();
             let ca_certs = load_certs(ca_path)?;
             for cert in ca_certs {
-                roots
-                    .add(cert)
-                    .map_err(|e| format!("invalid client CA certificate {}: {e}", ca_path.display()))?;
+                roots.add(cert).map_err(|e| {
+                    format!("invalid client CA certificate {}: {e}", ca_path.display())
+                })?;
             }
             let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
                 // Certificates are requested and verified when presented, but
@@ -391,7 +395,9 @@ impl RpcServer {
                         let _ = stream.set_nodelay(true);
                         #[cfg(feature = "tls")]
                         if let Some(tls_config) = tls_runtime {
-                            let _ = serve_tls_connection(stream, tls_config, backend, config, limiter, peer);
+                            let _ = serve_tls_connection(
+                                stream, tls_config, backend, config, limiter, peer,
+                            );
                             return;
                         }
                         #[cfg(not(feature = "tls"))]
@@ -467,14 +473,7 @@ fn serve_tls_connection(
         }
     }
     let mtls_peer = tls.conn.peer_certificates().is_some_and(|c| !c.is_empty());
-    let result = handle_connection(
-        &mut tls,
-        &*backend,
-        &config,
-        &limiter,
-        peer.ip(),
-        mtls_peer,
-    );
+    let result = handle_connection(&mut tls, &*backend, &config, &limiter, peer.ip(), mtls_peer);
     // Send a TLS close_notify so clients see a clean end-of-stream instead of
     // an unexpected TCP close (important on Windows, where an unclosed socket
     // can surface as WSAECONNABORTED / os error 10053).
@@ -546,13 +545,7 @@ fn handle_connection(
             break;
         }
         if buf.len() > MAX_HEADER_BYTES {
-            return write_http(
-                stream,
-                431,
-                "text/plain",
-                b"request headers too large",
-                &[],
-            );
+            return write_http(stream, 431, "text/plain", b"request headers too large", &[]);
         }
         let n = stream.read(&mut tmp)?;
         if n == 0 {
@@ -644,13 +637,7 @@ fn handle_connection(
         return write_http(stream, 405, "text/plain", b"method not allowed", &[]);
     }
     if path != "/" {
-        return write_http(
-            stream,
-            404,
-            "text/plain",
-            b"not found: use POST /",
-            &[],
-        );
+        return write_http(stream, 404, "text/plain", b"not found: use POST /", &[]);
     }
     if !authorized(&headers, config) {
         return write_unauthorized(stream);
@@ -741,7 +728,10 @@ fn write_rate_limited(stream: &mut dyn Write, retry_after_secs: u64) -> std::io:
 // ----------------------------------------------------------------------
 
 fn parse_http_url(url: &str, scheme: &str) -> Result<(String, String), String> {
-    let rest = url.strip_prefix(scheme).unwrap_or(url).trim_end_matches('/');
+    let rest = url
+        .strip_prefix(scheme)
+        .unwrap_or(url)
+        .trim_end_matches('/');
     // Split authority from an optional path.
     let (authority, path) = match rest.split_once('/') {
         Some((a, p)) => (a.to_string(), format!("/{p}")),
@@ -753,12 +743,7 @@ fn parse_http_url(url: &str, scheme: &str) -> Result<(String, String), String> {
     Ok((authority, path))
 }
 
-fn http_request_string(
-    addr: &str,
-    path: &str,
-    body: &str,
-    token: Option<&str>,
-) -> String {
+fn http_request_string(addr: &str, path: &str, body: &str, token: Option<&str>) -> String {
     let auth_line = match token {
         Some(t) => format!("Authorization: Bearer {t}\r\n"),
         None => String::new(),
@@ -885,23 +870,27 @@ pub fn call_https_raw_with_token(
     let host = if let Some(rest) = addr.strip_prefix('[') {
         rest.split(']').next().unwrap_or("").to_string()
     } else {
-        addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr).to_string()
+        addr.rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(&addr)
+            .to_string()
     };
 
     let mut roots = rustls::RootCertStore::empty();
-    let ca_file = File::open(ca_cert_path)
-        .map_err(|e| format!("open CA {}: {e}", ca_cert_path.display()))?;
+    let ca_file =
+        File::open(ca_cert_path).map_err(|e| format!("open CA {}: {e}", ca_cert_path.display()))?;
     let ca_certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(ca_file))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("parse CA PEM: {e}"))?;
     for cert in ca_certs {
-        roots.add(cert).map_err(|e| format!("invalid CA certificate: {e}"))?;
+        roots
+            .add(cert)
+            .map_err(|e| format!("invalid CA certificate: {e}"))?;
     }
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
     let config = match client_identity {
         Some((cert_path, key_path)) => {
-            let cert_file =
-                File::open(cert_path).map_err(|e| format!("open client cert: {e}"))?;
+            let cert_file = File::open(cert_path).map_err(|e| format!("open client cert: {e}"))?;
             let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("parse client cert PEM: {e}"))?;
@@ -919,7 +908,7 @@ pub fn call_https_raw_with_token(
         .map_err(|e| format!("invalid TLS server name '{host}': {e}"))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS client: {e}"))?;
-    let mut sock = TcpStream::connect(&addr).map_err(|e| format!("connect RPC {addr}: {e}"))?;
+    let sock = TcpStream::connect(&addr).map_err(|e| format!("connect RPC {addr}: {e}"))?;
     sock.set_read_timeout(Some(Duration::from_secs(180)))
         .map_err(|e| e.to_string())?;
     sock.set_write_timeout(Some(Duration::from_secs(30)))
@@ -1162,10 +1151,7 @@ mod tests {
 
     fn http_get(url: &str, path: &str, auth: Option<&str>) -> (String, String) {
         let (head, payload) = http_get_raw(url, path, auth);
-        (
-            head.lines().next().unwrap_or("").to_string(),
-            payload,
-        )
+        (head.lines().next().unwrap_or("").to_string(), payload)
     }
 
     fn http_call(url: &str, body: &str) -> Value {
@@ -1277,7 +1263,10 @@ mod tests {
                 Err(RpcError::method_not_found("x"))
             }
             fn ready(&self) -> (bool, Value) {
-                (false, json!({"ready": false, "status": "not_ready", "reasons": ["finality_halt"]}))
+                (
+                    false,
+                    json!({"ready": false, "status": "not_ready", "reasons": ["finality_halt"]}),
+                )
             }
         }
         let server = RpcServer::start("127.0.0.1:0", Arc::new(NotReady)).unwrap();
@@ -1376,7 +1365,10 @@ mod tests {
         let (status, _) = http_get(&url, "/metrics", None);
         assert!(status.contains(" 429 "), "{status}");
         let (head, _) = http_get_raw(&url, "/metrics", None);
-        assert!(head.to_ascii_lowercase().contains("retry-after: 1"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("retry-after: 1"),
+            "{head}"
+        );
         // Health and readiness probes are never rate limited.
         for _ in 0..10 {
             let (status, _) = http_get(&url, "/health", None);
@@ -1384,7 +1376,10 @@ mod tests {
         }
         // After waiting for the token bucket to refill, requests succeed again.
         std::thread::sleep(Duration::from_millis(1100));
-        let v = http_call(&url, r#"{"jsonrpc":"2.0","id":10,"method":"echo","params":{"ok":1}}"#);
+        let v = http_call(
+            &url,
+            r#"{"jsonrpc":"2.0","id":10,"method":"echo","params":{"ok":1}}"#,
+        );
         assert_eq!(v["result"]["ok"], 1);
     }
 
@@ -1539,15 +1534,9 @@ mod tests {
         .unwrap();
         assert_eq!(ok["tls"], true);
         // Wrong token is rejected inside HTTPS.
-        let raw = call_https_raw_with_token(
-            &url,
-            "echo",
-            json!({}),
-            Some("wrong"),
-            &pki.ca_pem,
-            None,
-        )
-        .unwrap();
+        let raw =
+            call_https_raw_with_token(&url, "echo", json!({}), Some("wrong"), &pki.ca_pem, None)
+                .unwrap();
         assert_eq!(raw["error"]["code"], -32001);
         // Untrusted CA is rejected at the TLS layer.
         assert!(call_https_raw_with_token(
@@ -1584,12 +1573,20 @@ mod tests {
         let url = server.url();
 
         // Non-admin method works over TLS without a client certificate.
-        let ok = call_https_with_token(&url, "echo", json!({"a": 1}), Some("tok"), &pki.ca_pem, None)
-            .unwrap();
+        let ok = call_https_with_token(
+            &url,
+            "echo",
+            json!({"a": 1}),
+            Some("tok"),
+            &pki.ca_pem,
+            None,
+        )
+        .unwrap();
         assert_eq!(ok["a"], 1);
         // Admin method without client cert is denied with -32001.
-        let raw = call_https_raw_with_token(&url, "getseed", json!({}), Some("tok"), &pki.ca_pem, None)
-            .unwrap();
+        let raw =
+            call_https_raw_with_token(&url, "getseed", json!({}), Some("tok"), &pki.ca_pem, None)
+                .unwrap();
         assert_eq!(raw["error"]["code"], -32001);
         assert!(raw["error"]["message"]
             .as_str()
@@ -1603,8 +1600,15 @@ mod tests {
         .to_string();
         assert!(batch.contains("getseed"));
         // Admin method without client cert, batch path: emulate via raw helper.
-        let raw = call_https_raw_with_token(&url, "importwallet", json!({}), Some("tok"), &pki.ca_pem, None)
-            .unwrap();
+        let raw = call_https_raw_with_token(
+            &url,
+            "importwallet",
+            json!({}),
+            Some("tok"),
+            &pki.ca_pem,
+            None,
+        )
+        .unwrap();
         assert_eq!(raw["error"]["code"], -32001);
 
         // With the client certificate the admin method succeeds.

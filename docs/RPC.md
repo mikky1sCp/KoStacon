@@ -1,300 +1,330 @@
-# KoStacon JSON-RPC API v2
+# KoStacon JSON-RPC API v3
 
-KoStacon v0.2.0 exposes a dependency-free HTTP/1.1 JSON-RPC 2.0 server
-(`kostacon-rpc`, backend `kostacon-node::rpc_backend::NodeRpcBackend`). This
-document is the reference for the transport, authentication, versioning, error
-codes, every method, and the two HTTP endpoints (`/health`, `/metrics`).
+KoStacon v0.3.0 exposes a dependency-free HTTP/1.1 + JSON-RPC 2.0 server
+(optionally TLS via rustls). API version **3** is not source-compatible with
+v0.2.0 API v2; see `docs/MIGRATION.md`.
 
-Default listen address: `127.0.0.1:18081` (`--rpc`). Amounts are atomic `u64`
-with 8 decimals: `1 KST = 100 000 000 atomic`.
+## 1. Transport and endpoints
 
-## 1. Transport
+Default bind: `127.0.0.1:18081`.
 
-| Item | Value |
-|------|-------|
-| Protocol | HTTP/1.1, one request per connection (server closes after response) |
-| JSON-RPC endpoint | `POST /` — single request object or non-empty batch array |
-| Liveness probe | `GET /health` (unauthenticated) |
-| Metrics | `GET /metrics` (bearer-token protected when configured) |
-| CORS preflight | `OPTIONS /` (or any path) |
-| Other paths / methods | `POST` to a non-`/` path → 404; non-POST/GET/OPTIONS → 405; unknown GET → 200 text hint |
-| Max request body | 32 MiB (`MAX_REQUEST_BYTES`); larger → `413` |
-| Max request headers | 64 KiB (`MAX_HEADER_BYTES`); larger → `431` |
-| Content type (requests) | `application/json` (not enforced; body is parsed as JSON) |
-| Responses | `application/json` for RPC/health; `text/plain; version=0.0.4; charset=utf-8` for metrics |
+| Method and path | Auth | Purpose |
+|-----------------|------|---------|
+| `POST /` | Bearer (when configured) | Single or batch JSON-RPC 2.0 request |
+| `GET /health` | **never** | Liveness JSON; HTTP 200 normally, 503 when finality-halted |
+| `GET /ready` | Bearer if configured | Readiness JSON; HTTP 200 only if not halted and storage integrity is `ok`, else 503 |
+| `GET /metrics` | Bearer if configured | Prometheus text exposition |
+| `OPTIONS /` | none | CORS preflight |
 
-Request object:
+Request body limit: 32 MiB; header limit: 64 KiB (oversized requests are
+rejected before dispatch). Each response uses `Connection: close`. The server
+is synchronous and spawns a thread per accepted connection; it is intended for
+operator/control traffic, not high-concurrency internet exposure.
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}
-```
+### TLS (feature `tls`)
 
-* `jsonrpc` must be `"2.0"`, `method` must be a string, `id` is echoed as
-  sent (number/string/null; a missing `id` produces `"id": null`).
-* `params` may be omitted, an array (positional) or an object (named); each
-  method accepts the shapes listed below. Wrong shapes produce
-  `-32602 invalid params`.
-* Batch requests: a JSON array with at least one element; an empty batch
-  returns a single error object `-32600 invalid request: empty batch`.
+Configure `--tls-cert CERT.pem --tls-key KEY.pem` (or `RpcConfig.tls` in
+library use). The listener then speaks TLS 1.2/1.3 only; plain HTTP is
+refused. If the binary was built without `tls`, configuring TLS is an explicit
+startup error. Certificate/key files are PEM; the key may be PKCS#8, PKCS#1 or
+SEC1. `--tls-client-ca CA.pem` makes presented client certificates verifiable;
+`--require-mtls-admin` requires a verified client certificate for every method
+in `ADMIN_METHODS`, in addition to the bearer token.
+
+The Rust helpers `call_https_raw_with_token` / `call_https_with_token` take a
+server-CA path and an optional `(client_cert_path, client_key_path)` pair. They
+verify the server certificate against the supplied CA and the hostname/SAN.
+The `reqwest`/curl equivalent is `curl --cacert CA.pem https://HOST:PORT/`.
+
+Development certificate recipe (OpenSSL):
 
 ```powershell
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}'
-# {"jsonrpc":"2.0","id":1,"result":0}
+openssl req -x509 -newkey rsa:2048 -nodes -keyout rpc.key -out rpc.crt -days 365 `
+  -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 ```
+
+For mTLS tests, the repository uses `rcgen` to generate a test CA, server cert
+and client cert; see `crates/kostacon-rpc/src/lib.rs` unit tests and
+`crates/kostacon-node/tests/tls_integration.rs`.
 
 ## 2. Authentication
 
-Set `KOSTACOND_RPC_TOKEN=<token>` (or `RpcConfig { auth_token: Some(..) }` when
-embedding `RpcServer::start_with_config`) to require a bearer token on
-`POST /` and `GET /metrics`:
+Set `KOSTACOND_RPC_TOKEN` (or `RpcConfig::auth_token`) to require
+`Authorization: Bearer <token>` on `POST /`, `GET /metrics` and `GET /ready`.
+Missing/wrong tokens receive HTTP 401 with `WWW-Authenticate: Bearer` and a
+JSON-RPC error `-32001`. Token comparison is constant-time. `/health` remains
+unauthenticated.
 
-```
-Authorization: Bearer <token>
-```
-
-* Missing or wrong token → HTTP **401**, header
-  `WWW-Authenticate: Bearer realm="kostacon-rpc"`, body is a JSON-RPC error
-  response with code **-32001**:
-  `unauthorized: missing or invalid bearer token (Authorization: Bearer <token>)`.
-* `/health` never requires the token so orchestrators can probe liveness.
-* Token comparison is constant-time; the token is read from the environment,
-  never from a CLI flag, and is not logged.
-* Without `KOSTACOND_RPC_TOKEN`, no authentication is performed (default
-  loopback-only deployment). Bind to loopback or put a TLS reverse proxy in
-  front before exposing the port.
-
-## 3. API version negotiation
-
-* `RPC_API_VERSION = 2`; reported in `getinfo`, `getdiagnostics`, `help`,
-  `/health`, and as the `api_version` label of `kostacon_build_info`.
-* **Header**: `X-KoStacon-API-Version: 2`. Any other value → HTTP **400** with
-  JSON-RPC error **-32600**:
-  `unsupported API version '1'; this server implements KoStacon RPC API version 2`.
-  Omitting the header defaults to the current version.
-* **Body**: `"api_version": 2` (number `2` or string `"2"`). Any other value is
-  rejected in the JSON-RPC response with **-32600** and
-  `unsupported API version 1; this server implements KoStacon RPC API version 2`
-  (HTTP status is 200, the error is in the JSON-RPC body).
-* The header check runs before the body is parsed; the body check runs per
-  request (and per batch element).
-
-```powershell
-# Pin the API version
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -H "X-KoStacon-API-Version: 2" -d '{"jsonrpc":"2.0","id":1,"method":"getinfo","params":[]}'
+```http
+Authorization: Bearer change-me
+Content-Type: application/json
 ```
 
-## 4. Error codes
+With `require_mtls_for_admin` enabled, admin methods additionally require a
+client certificate verified against `client_ca_path`. A TLS connection without
+a verified client certificate gets `-32001` for an admin method, including
+when it is smuggled into a batch; non-admin methods still work. Admin methods:
 
-Every error response is `{"jsonrpc":"2.0","id":<id>,"error":{"code":<i32>,"message":"..."}}`.
+| Method | Why admin |
+|--------|-----------|
+| `getseed` | Reveals seed/mnemonic |
+| `exportwallet`, `importwallet` | Exports/imports encrypted wallet material; replaces wallet |
+| `encryptwallet` | Changes wallet-at-rest encryption/password |
+| `restorewallet` | Replaces embedded wallet from mnemonic |
+| `resetfinalityhalt` | Clears the fail-closed safety halt |
+| `setringsize` | Changes wallet transaction policy |
 
-| Code | Meaning | Examples |
-|------|---------|----------|
-| `-32600` | Invalid request / unsupported API version | `jsonrpc must be '2.0'`, `invalid request: empty batch`, `invalid request: method must be a string`, `unsupported API version ...` |
-| `-32601` | Method not found | `method not found: foo` |
-| `-32602` | Invalid params | `missing 'to' address`, `ring size 7 outside 8..=16`, `missing 'view_key'`, `address must be a kst1... string` |
-| `-32000` | Server/application error | consensus/validation/wallet errors, `block not found`, `transaction not found`, `node is halted ...`, `invalid mnemonic ...` |
-| `-32001` | Unauthorized (HTTP 401) | missing/invalid bearer token |
+The bearer token is not accepted in the URL/query string and is not logged.
+Secrets/passwords belong in request bodies over TLS, never in command-line
+flags.
 
-"Not found" conditions (unknown block, transaction, or height) are returned as
-server errors (`-32000`) with a message such as `transaction not found: <hex>`.
-Errors may also be embedded in a successful HTTP response per JSON-RPC 2.0
-(e.g. `-32601` for an unknown method). HTTP-level errors (`400`, `401`, `404`,
-`405`, `413`, `431`) return plain text except `400` and `401`, which return a
-JSON-RPC error object.
+## 3. API versioning and errors
 
-## 5. HTTP endpoints
+Send `X-KoStacon-API-Version: 3` or include `"api_version": 3` in the JSON body.
+Omitting the version means the current version. Header or body version `1`/`2`
+gets HTTP 400 (header) or a JSON-RPC error (body) with code `-32600` and a
+message like `unsupported API version '2'; this server implements KoStacon RPC
+API version 3`. A non-matching `api_version` on a batch is rejected for the
+batch.
 
-### `GET /health` (never authenticated)
+JSON-RPC errors follow standard codes: `-32700` parse error, `-32600` invalid
+request/version, `-32601` method not found, `-32602` invalid params,
+`-32000` server/core error. KoStacon-specific codes:
 
-HTTP **200** when healthy, HTTP **503** when halted after a finality-depth
-reorg attempt. Body (example at genesis):
+| Code | Meaning |
+|------|---------|
+| `-32001` | Unauthorized (bearer/mTLS/admin) or missing/not-found resource in some helpers |
+| `-32029` | RPC rate limit exceeded (HTTP 429, `Retry-After`) |
+| `-32000` | Validation/core error; message carries the explicit reason |
+
+Example error: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}}`.
+
+## 4. Rate limiting
+
+Per-IP token bucket for `POST /` and `GET /metrics` (health/ready bypass).
+Defaults: sustained 100 requests/s, burst 200. Configure with
+`--rpc-rate-limit N --rpc-burst M` (or `RpcConfig.rate_limit`); `N = 0`
+disables limiting. Exhausted buckets get HTTP 429, JSON-RPC code `-32029`, and
+`Retry-After: <seconds>`. Buckets are cleaned after 60 s and the map is bounded
+to keep memory from growing under spoofed IPs. This is a local DoS mitigation,
+not authentication; distributed clients or restarts bypass it.
+
+## 5. Methods
+
+Parameters may be a positional JSON array or, where documented, a named
+object. Return values below are the `result` field; wrappers omit the JSON-RPC
+envelope. Chain-facing methods never return plaintext amounts, recipient
+addresses or keys; wallet methods are owner surfaces.
+
+### 5.1 Chain and mempool
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `getblockcount` | `[]` | Current active height (u64) |
+| `getbestblockhash` | `[]` | Tip hash (64-hex) |
+| `getblockhash` | `[height]` | Hash at height |
+| `getblockheader` | `[height_or_hash]` | Header JSON |
+| `getblock` | `[height_or_hash, verbosity?]` (1 default; 0 raw hex, 1 summary, 2 full txs) or `{height|hash, verbosity}` | Block summary/full JSON or hex. No plaintext amounts/addresses/keys |
+| `getrawtransaction` | `[txid, verbose?]` (verbose default true) or `{txid, verbose}` | Transaction JSON (with `block_height`, `block_hash`, `confirmations`, `in_mempool`) or raw hex. Mempool txids are supported; unknown txids return `-32000` |
+| `sendrawtransaction` | `[tx_or_hex]` | Fully validates, admits to mempool and relays; returns txid hex. Accepts a v3 transaction object (CLSAG `{c1,d,s[]}`, Bulletproofs fields) or hex-encoded raw JSON; rejects v2/legacy shapes |
+| `getmempoolinfo` / `getrawmempool` | `[]` | `{size, bytes, order, entries, txids}`; entries contain txid, fee tier, size, arrival time, key images, no amounts |
+| `getinfo` / `getblockchaininfo` | `[]` | Node/chain/wallet/privacy/consensus summary (see below) |
+| `getpeers` | `[]` | `{count, peers: [PeerInfo...]}` |
+| `ping` | `[]` | `"pong"` |
+
+`getinfo` includes `version`, `protocol_version` `"0.3.0"`, `api_version` 3,
+`p2p_protocol_version` 3, `chain_id`, `height`, `blocks`, `best_block_hash`,
+`tip_difficulty_bits`, `next_difficulty_bits`, `engine`, `engine_pouw`,
+mempool/peer counts, wallet encryption/KDF metadata, `finality_halt`,
+`finality_halt_record`, privacy capabilities, and consensus parameters/current
+subsidy/fee tiers. Wallet balance is included in `getinfo` in this testnet
+release (owner RPC); do not expose it to untrusted callers.
+
+### 5.2 Wallet: addresses, balance, scanning
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `getnewaddress` | `[]` | Next deterministic address string: first call allocates main `kst1...`; subsequent calls allocate `ksub1...` subaddresses (0,1), (0,2), ... . Logs the allocated address to stderr |
+| `getaddresses` | `[]` | `[{index, address}]` for all allocated indices |
+| `getbalance` | `[]` | `{total, available, immature, spent}` atomic units plus `*_kst` strings; `available` is spendable at next height |
+| `getwalletoutputs` | `[]` | Owned outputs with txid, output index, address index, amount, height, coinbase, unlock height, spent, key image (optional) |
+| `getwalletinfo` | `[]` | Balance fields, address count, ring size, encryption warning and KDF/cipher/file version metadata |
+| `scanoutputs` | `{view_key, spend_key?, address?, from_height?}` or positional `[view_key, spend_key?, address?, from_height?]` | Scan outputs for a view key (+ optional spend key), optional single address and start height; view-only reports `spent: null`; invalid/mismatched keys rejected |
+| `validateaddress` | `[address]` (or object) | `{isvalid, is_subaddress, type, ...}` or `{isvalid:false,error}` |
+| `setringsize` | `[ring_size]` or `{ring_size}` | Sets wallet ring size 8..=16 for new transactions; persists in memory only |
+| `encryptwallet` | `[password]` or string | Re-saves plaintext wallet as Argon2id v3 AES-256-GCM; switches service to encrypted persistence. Empty password rejected |
+| `sendtransaction` / `sendtoaddress` | `{to, amount, fee?}` or `[to, amount, fee?]` | Builds private tx with current wallet ring size, submits, relays via Dandelion++; returns txid. `amount` in atomic units; optional fee >= MIN_FEE |
+| `createtransaction` / `createrawtransaction` | same as send | Builds but does not submit; returns full transaction JSON |
+| `gethistory` | `{format:"json"|"csv"}` or `[format]` | JSON records or CSV string; owner-only output history |
+| `restorewallet` | `{mnemonic, passphrase?, start_height?}` or `[mnemonic, passphrase?, start_height?]` | Replaces embedded wallet from BIP39, persists, returns fingerprint/start_height/scan mode. `0` = full scan |
+
+Wallet balance/amounts are in atomic units (1 KST = 100,000,000). Address
+index 0 is the main address; index > 0 are subaddresses `(major=0, minor=i)`.
+
+### 5.3 Wallet: encryption, backup, seeds, finality
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `exportwallet` | `[backup_password]` or `{password}` | Encrypted portable backup: `{format:"kostacon-wallet-encrypted-v3", version:3, cipher, kdf, argon2, backup, warning}`. Backup password independent of node password; required non-empty |
+| `importwallet` | `{backup, password}` or `[backup, password]` | Authenticates/decrypts, replaces embedded wallet, persists under current node mode; returns `{imported,address_count,restore_height,ring_size,has_mnemonic,note}`. Wrong password leaves current wallet unchanged |
+| `getseed` | `{password}` or `[password]` for encrypted-at-rest node; `{confirmation:"SHOW_SEED"}` for plaintext dev wallet | `{seed_hex, mnemonic?, restore_height, encrypted_wallet, warning}`. Requires constant-time proof of node wallet password; backup password does not work. Admin/mTLS-gated; never log |
+| `getsubaddresses` | `[]` | `[{index,address,major,minor,is_subaddress}]` for allocated addresses |
+| `resetfinalityhalt` | `{confirm:"RESET_FINALITY_HALT"}` or `[phrase]` | Clears in-memory + persisted halt, returns `{reset:true, was_halted, previous, note}`. Wrong phrase rejected and halt remains. Admin/mTLS-gated |
+
+`getseed` field is `seed_hex` in v0.3.0. `encrypted_wallet` reflects the file,
+not the backup password. On successful `getseed`, treat the response as a
+bearer secret.
+
+### 5.4 Mining helper
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `generateblocks` / `generatetoaddress` | `[count]`, `[count, address?]` or `{count, address?}` | Mines up to `MAX_GENERATE_BLOCKS` (see source) using the configured engine, paying subsidy to the given or wallet default address; returns array of block hashes. While finality-halted, mining is refused |
+
+This is a testnet/regtest-style helper. It is not a production mining pool
+interface and uses the local CPU; PoUW blocks can take longer depending on
+difficulty. Restrict RPC access.
+
+### 5.5 Diagnostics, health and metrics
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `gethealth` | `[]` | Health JSON (same body as `/health`) |
+| `getready` | `[]` | Readiness JSON (same body as `/ready`) |
+| `getmetrics` | `[]` | `{format:"prometheus_text", content:"..."}` |
+| `getdiagnostics` | `[]` | Agent/version, health, chain (height/tip/known blocks/side tips/halt), storage (schema `"3"`, integrity, prunable side branches), mempool, network stats/peers, wallet encryption metadata, privacy counters |
+| `getnetworkinfo` | `[]` | Network stats, Dandelion config/epoch/counters, eclipse limits, transport, protocol/API versions, node privacy stats, peers |
+| `getfinalityhalt` | `[]` | `{halted, finality_halt, record}`; also present in health/getinfo/diagnostics |
+| `help` | `[]` | Method lists and API/protocol versions |
+
+### 5.6 Health and readiness bodies
+
+`GET /health` (never authenticated):
 
 ```json
 {
   "status": "ok",
   "healthy": true,
-  "agent": "kostacond/0.2.0",
-  "version": "0.2.0",
-  "protocol_version": "0.2.0",
-  "api_version": 2,
-  "uptime_secs": 12,
-  "height": 0,
-  "best_block_hash": "0009dc6315a6d9873935752405b4b8aace652b6ad977c3e40291412050cf4ec0",
-  "engine": "sha256-pow-v2-lwma",
+  "agent": "kostacond/0.3.0",
+  "version": "0.3.0",
+  "protocol_version": "0.3.0",
+  "api_version": 3,
+  "height": 20,
+  "engine": "sha256-pow-v3-lwma",
   "finality_halt": null,
   "mempool_size": 0,
-  "peer_count": 0
+  "peer_count": 1,
+  "wallet_encrypted": true
 }
 ```
 
-(`NodeRpcBackend::health_body` produces exactly these fields; it never contains
-balances, addresses or keys. When halted, `status` is `"halted"`, `healthy` is
-`false`, and `finality_halt` holds the explanation string.)
+When halted: HTTP 503, `"status":"halted"`, `"healthy":false`,
+`"finality_halt":"<reason>"`, plus the record. `/health` exposes no amounts,
+addresses or keys.
 
-### `GET /metrics` (bearer token protected when configured)
+`GET /ready` returns:
 
-Prometheus text exposition format. No balances, addresses or keys — the only
-wallet series are `kostacon_wallet_encrypted` and `kostacon_wallet_addresses`.
-
-| Metric | Type | Meaning |
-|--------|------|---------|
-| `kostacon_build_info{version,protocol,api_version,agent,engine}` | gauge | Build/protocol labels, value 1 |
-| `kostacon_block_height` | gauge | Active chain height |
-| `kostacon_blocks_total` | gauge | Active blocks including genesis (height+1) |
-| `kostacon_side_tips` | gauge | Known side-branch tips |
-| `kostacon_finality_halted` | gauge | 1 after a finality-depth reorg halt, else 0 |
-| `kostacon_uptime_seconds` | gauge | Process uptime |
-| `kostacon_mempool_transactions` | gauge | Mempool entries |
-| `kostacon_mempool_bytes` | gauge | Approximate mempool size in bytes |
-| `kostacon_mempool_transactions_by_tier{tier="0".."4"}` | gauge | Entries per fee tier |
-| `kostacon_peers`, `kostacon_peers_outbound`, `kostacon_peers_inbound` | gauge | Connected peers |
-| `kostacon_p2p_outbound_rejected_limit_total` | counter | Outbound dials rejected by `max_outbound` |
-| `kostacon_p2p_outbound_rejected_per_ip_total` | counter | Outbound dials rejected by per-IP limit |
-| `kostacon_p2p_inbound_rejected_limit_total` | counter | Inbound connections rejected by `max_inbound` |
-| `kostacon_p2p_discovered_peers_total` | counter | Candidate addresses learned (gauge of pool size) |
-| `kostacon_p2p_stem_sent_total`, `kostacon_p2p_fluff_sent_total` | counter | Dandelion++ messages sent |
-| `kostacon_p2p_headers_received_total`, `kostacon_p2p_headers_validated_total` | counter | Headers-first validation |
-| `kostacon_p2p_blocks_received_total`, `kostacon_p2p_blocks_accepted_total`, `kostacon_p2p_blocks_rejected_total` | counter | Block import from peers |
-| `kostacon_p2p_stem_received_total`, `kostacon_p2p_stem_forwarded_total` | counter | Stem messages received / forwarded |
-| `kostacon_p2p_fluff_received_total`, `kostacon_p2p_fluff_relayed_total` | counter | Fluff messages received / relayed once |
-| `kostacon_p2p_peers_gossiped_total`, `kostacon_p2p_peer_addrs_learned_total` | counter | Peer discovery |
-| `kostacon_wallet_encrypted` | gauge | 1 when the wallet file is encrypted at rest |
-| `kostacon_wallet_addresses` | gauge | Allocated address count (main + subaddresses) |
-
-```powershell
-curl.exe -s http://127.0.0.1:18081/metrics
-# With auth: curl.exe -s -H "Authorization: Bearer change-me" http://127.0.0.1:18081/metrics
+```json
+{
+  "ready": true,
+  "status": "ready",
+  "reasons": [],
+  "height": 20,
+  "engine": "sha256-pow-v3-lwma",
+  "storage_integrity": "ok",
+  "storage_schema_version": "3",
+  "finality_halt": null,
+  "health": { "...": "same health body" }
+}
 ```
 
-## 6. Methods
+Not ready (finality halt and/or storage integrity error) gives HTTP 503,
+`"ready": false`, and `reasons` containing `"finality_halt"` and/or
+`"storage_integrity"`. A node that is merely still syncing peers is considered
+ready if its own storage/chain is healthy.
 
-Methods accept named (`{...}`) or positional (`[...]`) params unless noted.
-`getwalletinfo`, `getaddresses`, `getwalletoutputs`, `getnewaddress`,
-`getbalance`, `encryptwallet`, `setringsize`, `validateaddress`,
-`getdiagnostics`, `getnetworkinfo`, `gethealth`, `getmetrics` are v0.2.0
-wallet/diagnostic additions; the remaining methods existed in v0.1.0 (shapes
-adjusted to v2).
+### 5.7 Prometheus metrics
 
-### 6.1 Chain and mempool (privacy-safe: no plaintext amounts, addresses or keys)
+`GET /metrics` returns Prometheus text 0.0.4. Existing series include:
 
-| Method | Params | Result |
-|--------|--------|--------|
-| `getblockcount` | `[]` or `{}` | `u64` active height |
-| `getbestblockhash` | `[]` | hex tip hash |
-| `getblockhash` | `[height]` or `{height}` | hex block hash |
-| `getblockheader` | `[height|hash]` or `{height}` / `{hash}` | header JSON (`hash`, `version`, `height`, `prev_hash`, `merkle_root`, `timestamp`, `difficulty_bits`, `nonce`) |
-| `getblock` | `[height|hash, verbosity?]` or `{height|hash|block, verbosity?}`; verbosity `0` = raw hex, `1` = JSON with txids/ids, `2`+ = JSON with full transactions | block JSON (v2 formatted; outputs carry commitments/stealth keys/range proofs, no plaintext amounts) |
-| `getrawtransaction` | `[txid, verbose?]` or `{txid, verbose?}`; verbose default `true`; `false`/`0` = raw hex | formatted transaction plus `block_height`, `block_hash`, `confirmations` when mined; mempool txs omit block fields |
-| `sendrawtransaction` | `[tx]` or `[hex]` where `tx` is a v2-formatted JSON object (`inputs[].ring/commitment/key_image/signature{c1,d,s[]}`, `outputs[]` with `range_proof{a,s,t1,t2,taux,mu,t_hat,ip_a,ip_b,l[6],r[6]}`, `fee_commitment`, `fee_range_proof`, `fee_tier`, `tx_pub_key`) or hex-encoded raw JSON | hex txid; validates fully (ring 8..=16, CLSAG, Bulletproofs, key images, fee tier), adds to mempool, returns `-32000` with the exact validation reason on failure. Legacy v0.1.0 `{c0,s,t}` signatures and `{bit_commitments,bits}` range proofs are rejected with explicit `legacy v0.1.0 ... not accepted` messages |
-| `getmempoolinfo`, `getrawmempool` | `[]` | `{size, bytes, order: "fee tier descending, arrival ascending", entries: [{txid: [u8;32], fee_tier, bytes, received_at, seq}], txids: [hex...]}` — `txids` is in priority order; `entries[].txid` is a byte array |
-| `ping` | any | `"pong"` |
-| `help` | any | method groups (`required`, `helper`, `diagnostics_and_wallet_v2`), `api_version: 2`, `p2p_protocol_version: 2`, units and privacy note |
-| `getinfo`, `getblockchaininfo` | `[]` | `version`, `protocol_version`, `api_version`, `p2p_protocol_version`, `agent`, `chain_id`, `height`, `blocks`, `best_block_hash`, `tip_difficulty_bits`, `next_difficulty_bits`, `engine`, `mempool_size`, `mempool_bytes`, `peer_count`, `wallet_address_count`, `balance`, `wallet_warning`, `finality_halt`, `privacy{...}`, `consensus{...}` |
+* `kostacon_block_height`, `kostacon_blocks_total`, `kostacon_side_tips`,
+  `kostacon_uptime_seconds`;
+* `kostacon_block_time_seconds` (average timestamp interval over the last up to
+  20 active-chain intervals, 0 when unknown), `kostacon_last_block_time_seconds`;
+* `kostacon_finality_halted` (gauge 1 when halted);
+* `kostacon_transactions_rejected_total` (service-level rejected transaction
+  submissions; parse errors before the service layer are not included);
+* `kostacon_mempool_transactions`, `kostacon_mempool_bytes`,
+  `kostacon_mempool_transactions_by_tier{tier="0".."4"}`;
+* `kostacon_peers`, `kostacon_peers_outbound`, `kostacon_peers_inbound`;
+* P2P counters for outbound/inbound rejections, discovered peers, stem/fluff
+  sent/received/relayed, headers received/validated, blocks received/accepted/
+  rejected, handshake failures, hop fluffs, peer gossip;
+* `kostacon_dandelion_epoch`, `kostacon_dandelion_epochs_total`,
+  `kostacon_dandelion_epoch_seconds`, `kostacon_dandelion_epoch_blocks`,
+  `kostacon_dandelion_per_hop_fluff_probability`,
+  `kostacon_p2p_transport{transport="tcp"|"tor"}`;
+* `kostacon_cover_traffic_compiled`, `kostacon_cover_traffic_sent_total`,
+  `kostacon_cover_traffic_skipped_total`;
+* `kostacon_wallet_encrypted`, `kostacon_wallet_addresses`;
+* `kostacon_storage_integrity_ok`, `kostacon_storage_schema_version`;
+* `kostacon_build_info{version, protocol, api_version, agent, engine}`.
 
-### 6.2 Wallet
+There are deliberately **no** balance, amount, address or key series. Metrics
+are protected by the bearer token when configured. `health`/`ready`/preflight
+bypass the rate limiter; metrics and JSON-RPC do not.
 
-| Method | Params | Result |
-|--------|--------|--------|
-| `getnewaddress` | `[]` | New address string: first call returns the main `kst1...` address (index 0); subsequent calls return `ksub1...` subaddresses `(major 0, minor index)` |
-| `getaddresses` | `[]` | `[{index, address}, ...]` |
-| `getbalance` | `[]` | `{total, available, immature, spent, total_kst, available_kst, immature_kst, spent_kst, unit}`; `total = available + immature`; coinbases mature after 5 blocks (`COINBASE_MATURITY`) |
-| `getwalletinfo` | `[]` | `getbalance` fields + `address_count`, `ring_size`, `encrypted_at_rest`, `warning` (plaintext-seed warning string) |
-| `getwalletoutputs` | `[]` | `[{txid, output_index, address_index, amount, height, coinbase, unlock_height, spent, key_image?}]` — local wallet view; `address_index` is 0 for main, >0 for subaddresses |
-| `scanoutputs` | `{view_key, spend_key?, address?, from_height?}` or `[view_key, spend_key?, address?, from_height?]` (aliases `viewkey`/`spendkey`) | `[{txid, output_index, height, coinbase, amount, commitment, blinding, stealth_pub, spent, key_image}]`. View key only → no `key_image`, `spent: null` (view-only). With `spend_key` → derives key image and on-chain `spent` boolean. With `address` the view key must correspond to that address (main or subaddress), else `-32000` `view key does not correspond ...` |
-| `createtransaction`, `createrawtransaction` | `{to, amount, fee?}` or `[to, amount, fee?]` | unsigned/built v2 transaction JSON ready for inspection or `sendrawtransaction` (uses the wallet's ring size; fee >= `MIN_FEE`; fee tier derived from the fee: 1x/2x/5x/10x/100x `MIN_FEE`) |
-| `sendtransaction`, `sendtoaddress` | `{to, amount, fee?}` or `[to, amount, fee?]` | hex txid. Builds, signs, validates, adds to mempool and relays via Dandelion++ (`StemTx` then fluff). `to` may be a `kst1` main address or a `ksub1` subaddress |
-| `generateblocks`, `generatetoaddress` | `[count, address?]` or `{count|nblocks|blocks, address?}` or `count`; max 1000 per call | array of mined block hashes; coinbase pays the given address or the wallet's latest address |
-| `encryptwallet` | `"password"` or `[password]` or `{password}` (must be non-empty) | Re-saves the wallet file encrypted with AES-256-GCM (PBKDF2-HMAC-SHA512, 210 000 iterations) and returns `{encrypted: true, cipher: "aes-256-gcm", kdf: "pbkdf2-hmac-sha512", iterations: 210000, note}`. On restart set `KOSTACOND_WALLET_PASSWORD` to the same password |
-| `setringsize` | `n`, `[n]` or `{ring_size|size}` | `{ring_size, min_ring_size: 8, max_ring_size: 16, note}`; values outside 8..=16 fail with `ring size N outside 8..=16`. Per-process setting, not persisted |
-| `validateaddress` | `"addr"`, `[addr]` or `{address}` | Valid: `{address, isvalid: true, is_subaddress, type}` with `type` `"main"` or `"subaddress"`. Invalid: `{address, isvalid: false, error}` (the reason string) |
+## 6. Examples
 
-Example — pay a subaddress and inspect:
+PowerShell (escape JSON as shown; `curl.exe` is the real executable):
 
 ```powershell
-# On the recipient node: allocate a subaddress (index 1).
-# The first getnewaddress call returns the main address (index 0, kst1...);
-# the second returns subaddress (major 0, minor 1), ksub1...
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":1,"method":"getnewaddress","params":[]}'
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":2,"method":"getnewaddress","params":[]}'
-# -> "ksub1d0f0b..."
-
-# On the sender node: send 5 KST (500000000 atomic)
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":2,"method":"sendtransaction","params":{"to":"ksub1d0f0b...","amount":500000000}}'
-# -> "<64-hex txid>"
-
-# Inspect a built transaction with ring size 10 and tier 2 fee (0.05 KST)
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":3,"method":"createtransaction","params":{"to":"ksub1...","amount":500000000,"fee":5000000}}'
-
-# Validate an address
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":4,"method":"validateaddress","params":{"address":"ksub1d0f0b..."}}'
-# -> {"isvalid":true,"is_subaddress":true,"type":"subaddress",...}
+$url = "http://127.0.0.1:18081/"
+$headers = @{ "Authorization" = "Bearer change-me" }
+$body = '{"jsonrpc":"2.0","id":1,"api_version":3,"method":"getblockcount","params":[]}'
+curl.exe -s -X POST $url -H "Authorization: Bearer change-me" -H "Content-Type: application/json" -d $body
 ```
 
-### 6.3 Diagnostics and network (v0.2.0)
+TLS (server CA and SAN must match):
 
-| Method | Params | Result |
-|--------|--------|--------|
-| `getdiagnostics` | `[]` | `agent`, `version`, `protocol_version`, `api_version`, `p2p_protocol_version`, `uptime_secs`, `engine`, `healthy`, `health` (same object as `/health`), `chain{chain_id, height, best_block_hash, known_blocks, side_tips, finality_depth, finality_halt}`, `storage{schema_version, expected_schema_version, integrity, prunable_side_branches}`, `mempool{size, bytes, order, entries}`, `network{stats, node, peers}`, `wallet{address_count, ring_size, encrypted_at_rest, plaintext_warning}` |
-| `getnetworkinfo` | `[]` | `p2p_protocol_version`, `dandelion{enabled, stem_hops, stem_sent, fluff_sent, stem_received, stem_forwarded, fluff_received, fluff_relayed}`, `eclipse_protection{max_outbound, max_inbound, max_outbound_per_ip, outbound_rejected_limit, outbound_rejected_per_ip, inbound_rejected_limit, discovered_peers}`, `stats` (full `NetworkStats`), `node_stats` (`headers_received`, `headers_validated`, `blocks_received`, `blocks_accepted`, `blocks_rejected`, `peers_gossiped`, `peer_addrs_learned`, ...), `peers` |
-| `gethealth` | `[]` | Same object as `GET /health` |
-| `getmetrics` | `[]` | `{format: "prometheus_text", content: "<text>"}` — identical text to `GET /metrics` |
-| `getpeers` | `[]` | `{count, peers: [{id, addr, listen_addr, height, tip, outbound}]}` |
+```powershell
+curl.exe -s --cacert rpc.crt -X POST https://127.0.0.1:18089/ `
+  -H "Authorization: Bearer change-me" -H "Content-Type: application/json" `
+  -d '{"jsonrpc":"2.0","id":1,"api_version":3,"method":"gethealth","params":[]}'
+```
 
-`getdiagnostics.storage.schema_version` is `"2"` and `expected_schema_version`
-is `"2"`; `integrity` is the SQLite `PRAGMA integrity_check` result (`"ok"` for
-a healthy database). `getdiagnostics.chain.finality_halt` is `null` normally
-and a warning string after a halt. Default Dandelion++ configuration is
-`enabled: true`, `stem_hops: 4`, `fluff_probability_percent: 10` (the
-probability is a `DandelionConfig`/CLI-level setting; stats expose the
-resulting counters, not the probability).
+mTLS admin: pass a client certificate/key signed by the configured client CA.
+The curl form is `--cert client.pem --key client.key`; the Rust helper takes
+`client_identity: Some((cert_path, key_path))`.
+
+Batch:
+
+```json
+[
+  {"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]},
+  {"jsonrpc":"2.0","id":2,"method":"getblockhash","params":[0]}
+]
+```
+
+Check `getblockcount` and `getbestblockhash` first, then use the
+`getnewaddress` → `sendtransaction` → `generateblocks` flow in
+`docs/TESTNET.md`.
 
 ## 7. Privacy rules enforced by the backend
 
-* Chain-facing methods (`getblock`, `getblockheader`, `getrawtransaction`,
-  `getrawmempool`, `getmempoolinfo`, `getinfo`, `getdiagnostics`,
-  `getnetworkinfo`) never include plaintext output amounts, addresses, view or
-  spend keys. Outputs show commitments, stealth public keys, range proofs and
-  transaction public keys only.
-* Only the local wallet methods (`getbalance`, `getwalletinfo`,
-  `getwalletoutputs`, `createtransaction`/`sendtransaction` results) and the
-  explicit `scanoutputs` call with supplied keys reveal amounts; there is no
-  RPC that exports the mnemonic, seed, spend key or view key.
-* `/metrics` and `/health` never expose balances, addresses or keys.
-* Error messages never include secret material; validation errors name the
-  failing field/index (for example `fee range proof failed (fee below tier 2
-  threshold 5000000 or malformed)`).
-
-## 8. Client helpers (Rust)
-
-`kostacon-rpc` exports blocking HTTP helpers used by tests and operators:
-
-```rust
-use kostacon_rpc::{call_http, call_http_raw, call_http_raw_with_token, call_http_with_token};
-use serde_json::json;
-
-// Without auth
-let height = call_http("http://127.0.0.1:18081", "getblockcount", json!([]))?;
-// With a bearer token; `call_http_raw_with_token` returns the full JSON-RPC
-// object (including {"error":{...}} for HTTP 400/401 error responses).
-let v = call_http_raw_with_token(url, "getinfo", json!([]), Some("change-me"))?;
-```
-
-## 9. curl recipe with auth and version pinning
-
-```powershell
-$token = "change-me"
-curl.exe -s -X POST http://127.0.0.1:18081/ `
-  -H "Content-Type: application/json" `
-  -H "Authorization: Bearer $token" `
-  -H "X-KoStacon-API-Version: 2" `
-  -d '{"jsonrpc":"2.0","id":1,"method":"getdiagnostics","params":[]}'
-curl.exe -s -H "Authorization: Bearer $token" http://127.0.0.1:18081/metrics
-curl.exe -s http://127.0.0.1:18081/health   # no token required
-```
+* Chain RPCs and `/metrics` contain no plaintext outputs, sender/recipient
+  addresses, view/spend keys, seeds, blindings or amounts. Public crypto
+  material (commitments, key images, stealth keys, proofs, txids) is public.
+* Wallet balances and owned-output amounts appear only via wallet RPCs
+  (`getbalance`, `getwalletoutputs`, `getinfo`, `gethistory`, `scanoutputs`,
+  `getseed`, export) intended for the local owner/authorized admin.
+* `scanoutputs` with only a view key returns `spent: null`; with the spend key
+  it derives key images and spent state locally, but the caller has supplied
+  the secrets over RPC.
+* `getseed` and reset-halt require password/phrase confirmation; admin methods
+  are gated by mTLS when configured. Bearer tokens, passwords and seeds must
+  never be logged; the server does not include them in responses except the
+  explicit `getseed`/backup result.
+* The RPC server refuses to start with TLS configured if compiled without the
+  `tls` feature and refuses empty auth tokens or `require_mtls_for_admin`
+  without a TLS client CA.

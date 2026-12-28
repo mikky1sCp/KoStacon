@@ -290,6 +290,9 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     assert!(metrics.contains("kostacon_finality_halted 0"));
     assert!(metrics.contains("kostacon_p2p_stem_received_total 0"));
     assert!(metrics.contains("kostacon_wallet_encrypted 0"));
+    assert!(metrics.contains("kostacon_block_time_seconds 0.000"));
+    assert!(metrics.contains("kostacon_last_block_time_seconds 0.000"));
+    assert!(metrics.contains("kostacon_transactions_rejected_total 0"));
     // Metrics must never leak balances or addresses.
     assert!(!metrics.contains("kostacon_wallet_balance"));
     assert!(!metrics.contains("ksub1"));
@@ -368,10 +371,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
         "resetfinalityhalt",
     ] {
         assert!(
-            help["v3_additions"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(m)),
+            help["v3_additions"].as_array().unwrap().contains(&json!(m)),
             "{m}"
         );
     }
@@ -440,7 +440,10 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     assert_eq!(enc["argon2"]["m_cost_kib"], 65_536);
     assert_eq!(enc["argon2"]["t_cost"], 3);
     assert_eq!(enc["argon2"]["p_cost"], 4);
-    assert!(enc.get("iterations").is_none(), "legacy PBKDF2 field must be gone: {enc}");
+    assert!(
+        enc.get("iterations").is_none(),
+        "legacy PBKDF2 field must be gone: {enc}"
+    );
     assert!(node.service.wallet_is_encrypted());
     assert_eq!(
         node.rpc("getwalletinfo", json!([]))["encrypted_at_rest"],
@@ -525,8 +528,7 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
     assert_eq!(bal_after["available_kst"], "550.00000000");
     assert_eq!(bal_after["spent"], 50 * KST);
     assert_eq!(
-        bal_after["immature"],
-        49_999_000_000u64,
+        bal_after["immature"], 49_999_000_000u64,
         "9 locked coinbases (450 KST) + 44.99 change + 5 subaddress: {bal_after}"
     );
     assert_eq!(bal_after["total"], 104_999_000_000u64, "{bal_after}");
@@ -1105,4 +1107,230 @@ fn headers_first_validates_before_requesting_bodies() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
     let _ = std::fs::remove_dir_all(&b2_dir);
+}
+
+// ======================================================================
+// 5. Wallet RPCs: export/import, password-confirmed seed, history, subaddresses
+// ======================================================================
+#[test]
+fn wallet_rpc_export_import_seed_history_and_subaddresses_roundtrip() {
+    let dir_a = test_dir("wallet_rpc_a");
+    let dir_b = test_dir("wallet_rpc_b");
+    let node_pw_a = "node A wallet password";
+    let node_pw_b = "node B wallet password";
+    let backup_pw = "portable backup password";
+
+    let a = TestNode::start(
+        &dir_a,
+        StartOpts {
+            wallet_password: Some(node_pw_a),
+            ..Default::default()
+        },
+    );
+    let main = a
+        .rpc("getnewaddress", json!([]))
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sub = a
+        .rpc("getnewaddress", json!([]))
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(main.starts_with("kst1"));
+    assert!(sub.starts_with("ksub1"));
+    assert_eq!(
+        a.rpc("generateblocks", json!([20]))
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+    let balance = a.rpc("getbalance", json!([]));
+    assert_eq!(balance["total"], 20 * 50 * KST);
+    assert_eq!(balance["available"], 11 * 50 * KST);
+    let chain_height = a.rpc("getblockcount", json!([]));
+    let best_hash = a.rpc("getbestblockhash", json!([]));
+    let a_p2p = a.p2p_addr.clone();
+
+    // Subaddress table is complete and ordered (index 0 = main).
+    let subs_json = a.rpc("getsubaddresses", json!([]));
+    let subs = subs_json.as_array().unwrap();
+    assert_eq!(subs.len(), 2);
+    assert_eq!(subs[0]["address"], main);
+    assert_eq!(subs[0]["is_subaddress"], false);
+    assert_eq!(subs[1]["address"], sub);
+    assert_eq!(subs[1]["is_subaddress"], true);
+    assert_eq!(subs[1]["minor"], 1);
+
+    // History exports the owner-visible rows in both formats.
+    let history = a.rpc("gethistory", json!({"format": "json"}));
+    assert_eq!(history["format"], "json");
+    assert_eq!(history["records"].as_array().unwrap().len(), 20);
+    assert!(history["records"][0]["amount_atomic"].is_u64());
+    assert_eq!(history["records"][0]["kind"], "coinbase");
+    let csv = a.rpc("gethistory", json!({"format": "csv"}));
+    let csv_text = csv["csv"].as_str().unwrap();
+    assert_eq!(
+        csv_text.lines().next().unwrap(),
+        "txid,output_index,address_index,kind,amount_atomic,amount_kst,height,unlock_height,spent,key_image"
+    );
+    assert_eq!(csv_text.lines().count(), 21);
+    assert!(a.call("gethistory", json!({"format": "xml"})).is_err());
+
+    // Portable export is an encrypted Argon2id v3 envelope.
+    let export = a.rpc("exportwallet", json!(backup_pw));
+    assert_eq!(export["format"], "kostacon-wallet-encrypted-v3");
+    assert_eq!(export["version"], 3);
+    assert_eq!(export["kdf"], "argon2id");
+    let backup = export["backup"].as_str().unwrap().to_string();
+    let envelope: Value = serde_json::from_str(&backup).unwrap();
+    assert_eq!(envelope["version"], 3);
+    assert_eq!(envelope["kdf"], "argon2id");
+    assert!(envelope.get("ciphertext").is_some());
+    assert!(!backup.contains(&main));
+    assert!(a.call("exportwallet", json!("")).is_err());
+
+    // getseed needs the node wallet password, not the backup password.
+    assert!(a
+        .call("getseed", json!({"password": backup_pw}))
+        .unwrap_err()
+        .contains("confirmation failed"));
+    let seed = a.rpc("getseed", json!({"password": node_pw_a}));
+    let seed_hex = seed["seed_hex"].as_str().unwrap();
+    let mnemonic = seed["mnemonic"].as_str().unwrap();
+    assert_eq!(seed_hex.len(), 64);
+    assert_eq!(seed["encrypted_wallet"], true);
+    assert_eq!(seed["restore_height"], 0);
+    assert_eq!(
+        Wallet::from_mnemonic(mnemonic, "")
+            .unwrap()
+            .address_at(0)
+            .encode(),
+        main
+    );
+
+    // A second node syncs the chain, then imports the encrypted backup.
+    let b = TestNode::start(
+        &dir_b,
+        StartOpts {
+            seed: Some(&a_p2p),
+            wallet_password: Some(node_pw_b),
+            ..Default::default()
+        },
+    );
+    assert!(
+        wait_for(
+            || b.rpc("getblockcount", json!([])) == chain_height,
+            Duration::from_secs(90)
+        ),
+        "node B failed to sync: height={}",
+        b.service.height()
+    );
+    assert_eq!(b.rpc("getbestblockhash", json!([])), best_hash);
+    // Wrong backup password must not replace the embedded wallet.
+    let err = b
+        .call(
+            "importwallet",
+            json!({"backup": backup, "password": "wrong"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("decryption failed"), "{err}");
+    let imported = b.rpc(
+        "importwallet",
+        json!({"backup": backup, "password": backup_pw}),
+    );
+    assert_eq!(imported["imported"], true);
+    assert_eq!(imported["address_count"], 2);
+    assert_eq!(imported["has_mnemonic"], true);
+    assert_eq!(b.rpc("getsubaddresses", json!([])), subs_json);
+    assert_eq!(b.rpc("getbalance", json!([])), balance);
+    assert_eq!(
+        b.rpc("getnewaddress", json!([])),
+        json!(Wallet::from_mnemonic(mnemonic, "")
+            .unwrap()
+            .address_at(2)
+            .encode())
+    );
+
+    // On B the seed is protected by B's node password, not by the backup one.
+    assert!(b
+        .call("getseed", json!({"password": backup_pw}))
+        .unwrap_err()
+        .contains("confirmation failed"));
+    let seed_b = b.rpc("getseed", json!({"password": node_pw_b}));
+    assert_eq!(seed_b["seed_hex"], seed_hex);
+    assert_eq!(seed_b["mnemonic"], mnemonic);
+
+    b.shutdown();
+    a.shutdown();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+// ======================================================================
+// 6. Cover traffic (compile-time feature, runtime opt-in)
+// ======================================================================
+#[cfg(not(feature = "cover_traffic"))]
+#[test]
+fn cover_traffic_is_unavailable_without_the_feature() {
+    let dir = test_dir("cover_off");
+    let node = TestNode::start(&dir, StartOpts::default());
+    assert!(!kostacon_node::service::NodeService::cover_traffic_compiled());
+    // Even a funded wallet emits nothing without the compile-time feature.
+    let _ = node.rpc("getnewaddress", json!([]));
+    node.rpc("generateblocks", json!([20]));
+    assert!(node.service.emit_cover_traffic().unwrap().is_none());
+    assert_eq!(node.service.cover_traffic_stats(), (0, 1));
+    assert_eq!(node.rpc("getrawmempool", json!([]))["size"], 0);
+    assert_eq!(
+        node.rpc("getnetworkinfo", json!([]))["privacy"]["cover_traffic"]["compiled"],
+        false
+    );
+    node.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cover_traffic")]
+#[test]
+fn cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart() {
+    let dir = test_dir("cover_on");
+    let node = TestNode::start(&dir, StartOpts::default());
+    assert!(NodeService::cover_traffic_compiled());
+    assert_eq!(node.service.cover_traffic_stats(), (0, 0));
+    let _ = node.rpc("getnewaddress", json!([]));
+    node.rpc("generateblocks", json!([20]));
+
+    // A tick spends real mature outputs and pays the value back to the latest
+    // wallet address; it is validated and admitted exactly like a payment.
+    let txid = node
+        .service
+        .emit_cover_traffic()
+        .unwrap()
+        .expect("funded node must emit cover traffic when opted in");
+    assert_eq!(node.service.cover_traffic_stats(), (1, 0));
+    assert_eq!(node.rpc("getrawmempool", json!([]))["size"], 1);
+    let (tx, confirmed, _) = node.service.find_transaction(&txid).unwrap();
+    assert!(confirmed.is_none(), "cover tx starts in the mempool");
+    assert!(tx.fee_tier == 0);
+    assert_eq!(tx.inputs[0].ring.len(), 8);
+    assert_eq!(tx.outputs.len(), 2, "self-payment + reserve change");
+    assert!(!tx.is_coinbase());
+    // No automatic emitter was started: the metrics counters show exactly the
+    // single explicit tick and the feature is not enabled implicitly.
+    assert_eq!(
+        node.rpc("getnetworkinfo", json!([]))["privacy"]["cover_traffic"]["sent"],
+        1
+    );
+    assert_eq!(
+        node.rpc("getnetworkinfo", json!([]))["privacy"]["cover_traffic"]["compiled"],
+        true
+    );
+    // Mining the cover transaction succeeds and the wallet keeps the reserve.
+    node.rpc("generateblocks", json!([1]));
+    let bal = node.rpc("getbalance", json!([]));
+    assert!(bal["total"].as_u64().unwrap() >= 50 * KST);
+    assert_eq!(node.service.cover_traffic_stats(), (1, 0));
+    node.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

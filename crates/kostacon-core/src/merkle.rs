@@ -19,7 +19,7 @@ pub fn merkle_root(txids: &[Hash32]) -> Hash32 {
         .map(|id| hash256("KoStacon/merkle-leaf/v1", &[id.as_slice()]))
         .collect();
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
             let left = &level[i];
@@ -60,7 +60,7 @@ pub fn merkle_branch(txids: &[Hash32], index: usize) -> Option<(Vec<Hash32>, Has
     let mut idx = index;
     let mut branch = Vec::new();
     while level.len() > 1 {
-        let sibling_idx = if idx % 2 == 0 {
+        let sibling_idx = if idx.is_multiple_of(2) {
             if idx + 1 < level.len() {
                 idx + 1
             } else {
@@ -70,7 +70,7 @@ pub fn merkle_branch(txids: &[Hash32], index: usize) -> Option<(Vec<Hash32>, Has
             idx - 1
         };
         branch.push(level[sibling_idx]);
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
             let right = if i + 1 < level.len() {
@@ -104,7 +104,7 @@ pub fn verify_merkle_branch(
     let mut width = tx_count as usize;
     let mut expected_depth = 0usize;
     while width > 1 {
-        width = (width + 1) / 2;
+        width = width.div_ceil(2);
         expected_depth += 1;
     }
     if branch.len() != expected_depth {
@@ -113,7 +113,7 @@ pub fn verify_merkle_branch(
     let mut cur = hash256("KoStacon/merkle-leaf/v1", &[txid.as_slice()]);
     let mut idx = leaf_index;
     for sibling in branch {
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             cur = parent(&cur, sibling);
         } else {
             cur = parent(sibling, &cur);
@@ -141,7 +141,9 @@ mod tests {
             for i in 0..n {
                 let (branch, b_root) = merkle_branch(&txids, i).unwrap();
                 assert_eq!(b_root, root, "n={n} i={i}");
-                assert!(verify_merkle_branch(&txids[i], i as u32, n as u32, &branch, &root));
+                assert!(verify_merkle_branch(
+                    &txids[i], i as u32, n as u32, &branch, &root
+                ));
             }
         }
     }

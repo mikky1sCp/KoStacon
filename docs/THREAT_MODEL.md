@@ -1,462 +1,731 @@
-# KoStacon v0.2.0 — Threat Model
+# KoStacon v0.3.0 — Threat Model
 
-This document describes what KoStacon v0.2.0 protects, against whom, how each
-attack is mitigated in the code, and which risks remain. It is written for the
-v0.2.0 development network: cryptographic soundness of the privacy primitives is
-implemented and tested, but the network is **not audited and not production
-ready** (see the last section).
+## 0. Status and scope
+
+This threat model covers KoStacon v0.3.0, an **audit-ready release candidate
+for a test network**. KoStacon's cryptography, consensus, wallet, P2P, storage
+and RPC have not been independently audited; do not use this release with real
+value. "Audit-ready" means the implementation, specifications, invariants and
+tests are assembled for review, not that a review has been completed.
+
+The model covers a full node and its embedded wallet, optional Tor SOCKS5
+transport, optional TLS RPC, optional cover traffic, PoW and matmul PoUW
+engines, and the SPV client. ZK-SNARK/STARKs, hardware wallets, GUI/mobile
+clients and an SPV wallet that follows forks are out of scope (see §7).
 
 ## 1. Assets
 
 | Asset | Description |
 |-------|-------------|
-| Funds | Spend authority over owned outputs; integrity of key images and one-time keys |
-| Supply integrity | No inflation: outputs + fees <= inputs + subsidy, coinbase <= subsidy |
-| Sender privacy | Which output was actually spent (ring members, real spender) |
-| Recipient privacy | Who received an output; linkability between a main address and its subaddresses |
-| Amount privacy | Values of outputs and fees |
-| Origin privacy | Which peer/node first broadcast a transaction |
-| Chain integrity & availability | Active chain continuity, finality, resistance to partitioning and DoS |
-| Wallet secrets | Seed, spend keys, view keys, BIP39 phrase, wallet password |
-| Node/RPC surface | Local RPC, metrics, wallet file, datadir, P2P listener |
+| Funds | Authority over owned outputs; integrity of one-time keys and key images |
+| Supply integrity | No inflation; outputs plus fees are funded by inputs; coinbase equals the subsidy |
+| Sender privacy | Which output in a ring is the real spend; which node originated a transaction |
+| Recipient privacy | Which output belongs to which address; linkage between a main address and its subaddresses |
+| Amount privacy | Output values and fee amounts (the fee tier is public) |
+| Origin privacy | Which node/peer first broadcast a transaction; network metadata of peers |
+| Chain integrity and liveness | Active chain continuity, finality behaviour, resistance to partitioning/DoS |
+| Wallet secrets | BIP39 phrase, seed, view/spend keys, wallet password, exported backups |
+| Node/RPC surface | RPC listener, bearer token, TLS/mTLS keys, metrics, P2P listener, datadir |
+| Availability | Mempool, peer slots, CPU used by proof verification/mining/PoUW, disk space |
 
 ## 2. Adversaries and trust boundaries
 
 | Adversary | Capability |
 |-----------|------------|
-| Passive network observer | Sees TCP traffic metadata and all P2P frames (plaintext JSON over TCP) |
-| Active network attacker / MITM | Can drop, delay, reorder, inject or modify P2P frames; can run many IPs |
-| Malicious peer | Sends arbitrary/malformed frames, bogus headers/blocks/transactions, fake peer lists |
-| Malicious miner / pool | Crafts blocks/transactions/commitments, tries inflation, double spends, censorship |
-| Chain analyst | Reads the entire chain, mempool, RPC chain data and metrics |
-| Wallet-file thief | Obtains a copy of `wallet.json` (plaintext or encrypted) and/or `chain.sqlite` |
-| Hostile local RPC client | Can reach the RPC port (loopback or exposed by misconfiguration) |
-| Spammer / DoS attacker | Floods mempool, opens many P2P connections, sends large frames |
-| Buggy/malicious wallet software | Submits malformed or legacy-format transactions/signatures |
+| Passive network observer | Sees TCP metadata and P2P frames on a clearnet link |
+| Active network attacker / MITM | Drops, delays, reorders, injects or modifies clearnet P2P frames; runs many IPs |
+| Malicious peer | Sends arbitrary/malformed frames, bogus headers/blocks/transactions/SPV proofs, fake peer lists |
+| Malicious miner / pool | Crafts blocks/transactions/commitments; attacks fork choice, PoUW grinding, double spends, censorship |
+| Chain analyst | Reads the full chain, mempool, RPC chain data and metrics |
+| Wallet-file thief | Obtains `wallet.json` (encrypted or plaintext), an exported backup, or a datadir copy |
+| Hostile local RPC client | Reaches the RPC port (loopback or a misconfigured/exposed listener) |
+| Spammer / DoS attacker | Floods RPC/mempool, opens many connections, sends large frames, triggers expensive verification |
+| Tor-level adversary | Runs relays/guards, observes traffic volumes/timing, attempts end-to-end correlation; can run an onion-service peer |
+| SPV peer adversary | Serves a malicious header chain/proof, withholds or correlates requested txids |
+| Buggy/malicious wallet or SPV implementation | Submits malformed/legacy artifacts or trusts unvalidated proofs |
 
-Trust boundaries: the local process and datadir are trusted to hold secrets;
-loopback RPC is a local trust boundary (no TLS); all P2P input is untrusted; the
-blockchain itself is public.
+Trust boundaries:
 
-## 3. Cryptographic foundations and assumptions
+* **Trusted:** local process, datadir, environment-supplied wallet password,
+  operator-supplied TLS/PKI material, embedded genesis, local Tor SOCKS5 proxy.
+* **Untrusted:** all P2P input, RPC requests, peer addresses, SQLite rows
+  re-read after a crash, imported wallet backups until authenticated, SPV
+  proofs. The public chain is adversarial input.
+* RPC loopback is a local trust boundary only when bound to loopback and
+  protected by the OS. Exposing RPC beyond loopback requires TLS, a bearer
+  token and, for admin methods, mTLS.
 
-* Group: Ristretto255 via `curve25519-dalek 4.1.3`; scalars mod `l`.
-* Generators: `G` = Ristretto basepoint; `H = hash_to_point("KoStacon/generator/H/v1")`
-  in the effective group; additional generators for Bulletproofs and fee tiers
-  derived by hash-to-point (nothing-up-my-sleeve, no trusted setup).
-* Assumptions: hardness of the discrete-log problem and of the
-  random-oracle model for Fiat-Shamir (SHA-256, domain separated with `/v2`).
-* Commitments: `C = value*H + blind*G` (Monero convention) so the CLSAG
-  commitment difference lives on `G`, the generator of one-time spend keys.
-* Hash domains were bumped to `/v2` for v0.2.0; v0.1.0 proofs, signatures,
-  commitments, addresses, blocks and transactions are rejected, never mixed.
+## 3. Cryptographic foundations
+
+* Ristretto255 (`curve25519-dalek 4.1.3`), prime-order group of order `l`.
+* Pedersen commitments `C = vH + yG`; `H` is hash-to-point under
+  `KoStacon/generator/H/v1`. Pedersen binding assumes `log_G(H)` is unknown.
+* CLSAG ring signatures with ring size 8..=16, key image `I = x Hp(P)` and a
+  re-randomized input commitment difference on `G`.
+* Single-value Bulletproofs (64-bit IPA), not Bulletproofs+ and not
+  aggregated across outputs. Domain-separated hash-to-point generators.
+* Stealth addresses and Monero-style subaddresses over Ristretto255, with the
+  master view key `A` carried by subaddresses for ECDH.
+* SHA-256 for chain hashing, identity/id domains `/v3`; SHA-512 hash-to-scalar
+  in proofs; Blake3 for PoUW derivation/root/target; BLAKE2b/HMAC-SHA512 for
+  BIP39 seed derivation; Argon2id for wallet KDF; AES-256-GCM for wallet
+  encryption.
+* Security assumptions: discrete-log hardness, random-oracle/Fiat-Shamir
+  heuristics, Bulletproof/CLSAG soundness, collision resistance of SHA-256 and
+  Blake3, authenticated encryption security, Argon2id as a memory-hard KDF.
+  These are standard assumptions but the custom implementations have not been
+  externally audited.
+
+Protocol domains are split deliberately: chain artifacts use `/v3`, while
+CLSAG/Bulletproofs/stealth/coinbase/subaddress/wallet domains remain `/v2`;
+merkle and `H` domains remain `/v1`. This preserves v0.2.0 BIP39 address
+derivation without allowing old chain artifacts into a v0.3.0 chain. See
+`docs/SPEC.md` §4.8.
 
 ## 4. Attack catalogue and mitigations
 
-### 4.1 Double spend / key-image reuse
+### 4.1 Double spend and key-image reuse
 
 **Attack.** Spend the same output twice in one transaction, in the mempool, or
 in competing blocks.
 
 **Mitigation.**
-* Key image `I = x * Hp(P)` with domain `"KoStacon/key-image/v2"`; CLSAG
-  verification recomputes `I` from the signer's one-time secret, so the same
-  output always yields the same `I` regardless of ring composition or ring size.
-* `validate_regular_transaction` rejects non-canonical/identity key images,
-  duplicate key images within one transaction, key images already in the chain
-  state, and key images already pending in the mempool (`extra_key_images`).
-* Mempool admission (`Mempool::add`) calls the same validation, so a conflicting
-  transaction is rejected before relay; block validation repeats the check, so a
-  miner cannot include one either.
-* Key images are persisted in SQLite and written in the same transaction as the
-  block that spends them; a restart cannot forget them.
-* The transaction sighash is domain separated (`/v2`), and P2P handshakes
-  require the same chain id / genesis hash.
 
-**Residual risk.** A reorg replaces a chain: a key image spent on a discarded
-branch becomes unspent again on the new branch. Reorgs deeper than
-`FINALITY_DEPTH = 12` halt the node instead (4.5). Cross-chain replay is out of
-scope because only one network (same genesis hash) exists.
+* Key image `I = x Hp(P)`, domain `KoStacon/key-image/v2`, is deterministic in
+  the one-time secret and key and independent of ring/ring index / commitment
+  re-randomization.
+* `validate_regular_transaction` rejects invalid/identity key images,
+  duplicates within the transaction, key images already in chain state, and
+  key images in the mempool or earlier in the block.
+* `Mempool::add` runs the same validation before relay; blocks repeat it, so a
+  miner cannot include a conflicting spend.
+* SQLite stores key images atomically with canonical chain updates; a restart
+  must reload them. Reorg rebuilds state from the new chain and revalidates
+  mempool candidates.
+* CLSAG property tests and node integration tests exercise deterministic
+  images, tampering, mempool conflicts and block-level reuse.
 
-### 4.2 Inflation / range-proof forgery
+**Residual risk.** A reorg can make a previously spent output unspent again if
+the spend disappears from the new chain; this is inherent to probabilistic
+finality. Reorgs deeper than 12 are refused and halt the node (§4.6). Cross-chain
+replay is out of scope because only one active genesis/network exists per
+deployment, and protocol/chain ids are checked at handshake.
 
-**Attack.** Commit to an output `> 2^64 - 1` so that `sum(inputs)` wraps around
-mod `l` and creates value; or claim a fee below the tier threshold; or mint an
-arbitrary coinbase.
+### 4.2 Inflation, range proofs, fee forgery and coinbase
 
-**Mitigation.**
-* 64-bit single-value Bulletproofs IPA (672 bytes) for every output commitment
-  and for the hidden fee (`fee_range_proof` over `C_fee - threshold(tier)*H`,
-  proving `fee >= threshold(tier)` where the tier is public and bounded by
-  `MAX_FEE_TIER = 4`).
-* `validate_regular_transaction` checks `sum(input commitments) == sum(output
-  commitments) + fee_commitment` in the group and requires 1..=16 inputs and
-  outputs, ring size 8..=16, valid non-identity points, valid stealth keys,
-  valid CLSAG signatures over the sighash, and the fee proof for the declared
-  tier. Failure messages distinguish `range proof failed`, `fee range proof
-  failed`, ring-size errors and legacy encodings.
-* Confidential coinbase (`validate_coinbase`): exactly one output, tier 0, no
-  inputs/fee fields, a 64-bit range proof, and a Schnorr `CoinbaseProof`
-  proving `value == block_subsidy(height)` against `INITIAL_SUBSIDY = 50 KST`
-  halving every 100 000 blocks (supply bounded by 10 000 000 KST). The genesis
-  coinbase is validated once at startup and pays a fixed burn-style address.
-* Tested with tampered output proofs, tampered fee proofs, tampered CLSAG
-  scalars, legacy bLSAG/bit-decomposition encodings and ~1 700 fuzz mutations
-  of the validation/RPC path.
-
-**Residual risk.** Standard cryptographic assumptions; no formal verification or
-external audit of the Bulletproofs/CLSAG implementations. The proof system has
-no trusted setup but relies on correct generator derivation.
-
-### 4.3 Chain analysis, sender/recipient/amount privacy
-
-**Attack.** Link an output to an address or a spend to its real input; learn
-amounts/fees; cluster subaddresses with the main address.
+**Attack.** Commit to a value outside 64 bits so sums wrap; forge a range proof;
+claim a fee below the tier threshold; mint an arbitrary coinbase; exploit
+`u64` overflow in arithmetic.
 
 **Mitigation.**
-* Stealth outputs: `P = Hs(rA || i)G + B` (main) or `P = Hs(rA || i)G + D`
-  (subaddress, `D = B + Hs(a || major || minor)G`); only the view key holder can
-  test ownership. Transaction public key `tx_pub_key = rG` is per transaction.
-* Subaddresses: `ksub1` encodes `(C, D, A)`; the spend key is `b_i + m`. Without
-  the view key `a`, nothing links a subaddress output to the main address or to
-  another subaddress of the same wallet.
-* CLSAG: ring of 8 by default (`setringsize` allows 8..=16; consensus accepts
-  8..=16), linkable only through `I` (needed to detect double spends).
-* Amounts and fees are Pedersen commitments; only the coarse fee tier is public.
-* Chain RPC responses never include plaintext amounts, addresses or keys
-  (`getblock`, `getrawtransaction`, `getrawmempool`, `getdiagnostics`);
-  `/metrics` has no balance/address/key series.
-* Wallet `scanoutputs` requires a view key (view-only: no key image, `spent` is
-  `null`) or view+spend key (derives key images and spent state locally).
+
+* Every output and the fee offset carries a canonical 672-byte, 64-bit
+  single-value Bulletproofs proof. Non-canonical points/scalars, malformed L/R
+  lengths, identity points and transcript tampering are rejected.
+* Validation checks `sum(C_in) = sum(C_out) + C_fee` in the group after the
+  range checks. Since the group order exceeds the sum of two 64-bit ranges,
+  honest openings imply integer conservation (see `docs/INVARIANTS.md` §2.1).
+* Fee tiers 0..=4 are public; the proof is over `C_fee - threshold(t)*H`,
+  showing `fee >= threshold(t)`.
+* Coinbase validation requires exactly one output, no inputs/fee fields, the
+  height-bound Schnorr subsidy-equality proof, and a range proof. No second
+  coinbase is allowed; the subsidy is deterministic by height.
+* Public amounts do not exist in the transaction format, so no new transparent
+  path can bypass these checks.
+
+**Residual risk.** Standard proof-system assumptions; no external audit or
+machine-checked proof of the CLSAG/Bulletproofs code. A soundness failure in a
+primitive or a bug in validation would be critical. The fee tier leaks a
+coarse bracket; unusual amounts may be guessable if the analyst knows the
+recipient/amount. The proof systems have no trusted setup but depend on
+correct generator derivation. Batch verification is not implemented.
+
+### 4.3 Chain analysis: sender, recipient, amount and decoys
+
+**Attack.** Link an output to an address or a spend to its real input using
+ring/decoy heuristics (chain reactions, temporal/spent-output age, most-recent
+output selection), link subaddresses with the main address, or guess amounts.
+
+**Mitigation.**
+
+* Stealth addresses: one-time key `P_i = s_i G + B` or `+ D`; the shared secret
+  is `rA`, and the view key is required to recognize outputs. No recipient
+  address appears in a transaction.
+* Subaddresses: `ksub1` encodes `(C,D,A)`; the spend key is `b+m`; without the
+  view key, outputs to different subaddresses provide no public link to the
+  main address or to each other beyond their own spending behavior.
+* Decoys: weighted selection from mature outputs (age >= 10), without
+  replacement, excluding every real input; weights follow Gamma(19.28, 1.0)
+  over ages. This replaces the v0.2.0 "most recent outputs" policy and reduces
+  temporal/chain-reaction heuristics.
+* Output ordering is randomized; change goes to address index 0 and is not
+  labeled on chain. Amounts are Pedersen commitments and encrypted amounts;
+  fees are hidden except for the coarse public tier.
+* Chain RPCs and metrics never return plaintext amounts, addresses or keys
+  (`assert_no_private_keys` integration checks); view-key scanning is explicit.
+* Property tests verify ownership recognition, wrong index/key rejection, and
+  decoy maturity/exclusion/distribution (`docs/INVARIANTS.md` INV-6).
 
 **Residual risks.**
-* Ring member selection is deterministic from recent eligible outputs; an
-  analyst can apply chain-reaction / temporal heuristics, especially when rings
-  are small (8) or outputs are spent soon after receiving. There is no
-  decoy-selection wallet-redistribution or fixed-ring post-quantum scheme.
-* Fee tiers leak a coarse fee bracket; unusual amounts can be guessed by
-  matching commitments if the recipient address is known to the analyst.
-* Subaddress linkage requires the view key (or spending behavior), not the
-  public chain alone; however, the view key is stored in the wallet (view-only
-  disclosure reveals all incoming outputs for its addresses).
 
-### 4.4 Dandelion++: origin hiding and its attacks
+* Gamma decoy selection is a statistical heuristic, not an anonymity proof.
+  An analyst with global chain data, spending-time observations or a
+  non-uniform real-spend age distribution can still apply likelihood/temporal
+  attacks. The Monero-style gamma parameters may not match KoStacon's actual
+  output/spend distribution; calibration is future work.
+* Small rings (8) provide limited anonymity; a ring of 8 leaks more than a
+  larger ring. `setringsize` allows 8..=16, and 16 is recommended for
+  testnet measurements.
+* A 10-block minimum maturity delays decoys only modestly; young-chain and
+  low-activity periods have small anonymity sets. Coinbase-only chains reveal
+  that coinbase outputs are likely the spent inputs in early blocks.
+* Subaddresses are linked if the view key or spending patterns leak; view-only
+  disclosure reveals all incoming outputs for its addresses. There is no
+  fixed-ring/post-quantum or ZK scheme.
+* Fee tier leaks a coarse bracket; amount guessing remains possible when the
+  analyst knows candidate values.
+* The wallet file and RPC responses are only as protected as the endpoint;
+  a compromised host sees keys/amounts in memory.
 
-**Attack.** Learn which node originated a transaction; or exploit stem
-propagation (black-hole, timing correlation, spy peers) to deanonymise it.
+### 4.4 Dandelion++: origin hiding and deanonymization
+
+**Attack.** Learn which node originated a transaction; exploit stem
+propagation (black-hole/drop, timing, spy peers), correlate stem hops,
+observe a node's only outbound peer, or use repeated epochs/traffic patterns.
 
 **Mitigation.**
-* A locally submitted transaction is relayed as `StemTx{tx, hops: 0}` to one
-  outbound peer (`Network::relay_transaction`), unless Dandelion is disabled,
-  `fluff_probability_percent` triggers, or there is no outbound peer.
-* Each relay node increments `hops` and forwards to one outbound peer other
-  than the sender, until `hops >= stem_hops` (default 4, `--stem-hops`), then
-  calls `relay_fluff` to all peers except the sender. Each node is counted in
-  `stem_received`/`stem_forwarded`/`fluff_relayed` and P2P stats; a fluff is
-  relayed at most once per txid (`fluff_seen`).
-* A node that receives a `FluffTx` only learns of the transaction from a
-  diffuser; the 5-node end-to-end test shows the last node has
-  `stem_received = 0` while the origin never receives the stem back.
+
+* Stem peer order is redrawn at epochs (time 600 s or 300 observed blocks,
+  configurable), using a per-process random salt and epoch counter over current
+  outbound peers. The origin chooses one epoch stem peer.
+* Stem messages carry only the transaction and a hop counter; no source
+  identity/address fields. Relays exclude the peer that delivered the stem
+  and forward to one epoch stem peer; they fluff with probability `p_fluff`
+  (default 10%) or at `hops >= stem_hops` (default 4). Origin immediate fluff
+  probability is 10% by default.
+* Fluff broadcasts exclude the sender and are relayed once per txid per node.
+  The 5-node test checks that a node beyond the stem path learns only via
+  fluff and sees `stem_received = 0`; epoch and p_fluff unit tests check
+  rotation and boundary probabilities.
+* Network summaries log only aggregate counters/epoch/peer counts, never
+  addresses/IPs/txids/source identities. The node does not log transaction
+  origins (mempool logs truncated txid, not source).
+* Eclipse protection (`max_outbound`, per-IP cap, anchor seeds, bounded
+  discovered pool) reduces the chance that the origin's only/first outbound
+  peers are all attacker-controlled.
+* Optional cover traffic (§4.5) masks traffic volume/timing.
 
 **Residual risks.**
-* Hop-counted stem-then-fluff is a simplified Dandelion++: it lacks
-  per-epoch random stem graphs, stem relaying with periodic fluff timeouts,
-  and PoW/cover traffic. A black-hole stem relay (malicious outbound peer) can
-  drop the transaction; it remains in the origin's mempool and is not
-  automatically re-fluffed (the origin's peer slot may need to time out).
-* Timing analysis: StemTx forwarding is immediate (no random delay), so a
-  well-placed observer or the first-hop peer can correlate origin and timing.
-* An adversary controlling the origin's only outbound peer sees the stem
-  directly; with `--max-outbound 1` or a heavily eclipsed peer set this is
-  easy. Eclipse resistance (4.6) therefore directly supports Dandelion++.
-* P2P is plaintext TCP: an observer on the link sees every frame, including
-  `StemTx` and `FluffTx` (no transport encryption).
-* There is no cover traffic, and the mempool is public via RPC.
 
-### 4.5 Deep reorganisation / finality
+* Epoch graph rotation is a shuffled order of all outbound peers, not a
+  disjoint subgraph with authenticated links; a spy controlling enough
+  outbound peers sees stems directly. There is no anonymous routing for
+  clearnet TCP; use the Tor transport (§4.5).
+* No random per-hop delay or periodic fluff timeout is added to stems, so
+  timing correlation by well-placed peers remains. A black-hole stem peer can
+  drop the transaction; the origin keeps it in its mempool but does not
+  automatically re-fluff it beyond normal relay of a locally submitted tx, so
+  liveness may depend on peer selection.
+* `p_fluff` and origin fluff use the process RNG and are not verifiable; a
+  node can deviate. The origin still reveals the transaction to the first stem
+  peer; Dandelion++ is not sender anonymity against that peer.
+* P2P is plaintext TCP by default. Without Tor, a link observer sees every
+  frame and timing even though the message fields do not contain a source.
+* A node with a single outbound peer, or one eclipsed, cannot hide its stem
+  path. Defaults improve this only probabilistically.
+* Mempool contents are public via RPC to authorized callers; a global
+  observer of mempool timing can correlate. Cover traffic is opt-in and
+  timing/volume limited.
 
-**Attack.** Present a longer competing chain that replaces more than 12 blocks
-from the node's active tip (history rewrite, exchange double spend, chain split
-exploitation).
+### 4.5 Cover traffic (new)
+
+**Attack.** Distinguish cover self-transfers from real payments by amount,
+timing, output pattern, frequency, or detect that they come from the node's own
+wallet; correlate cover and real traffic; drain the wallet via fees.
 
 **Mitigation.**
-* Fork choice is cumulative work (LWMA difficulty, tie-break by lower hash).
-  When the best tip would reorg more than `FINALITY_DEPTH = 12` blocks, the node
-  refuses the switch, logs a `[chain] WARNING`, stores the reason in
-  `finality_halt` and returns `CoreError::Consensus("finality halt: ...")`.
-* While halted, `import_block`, `submit_transaction` and mining refuse to
-  proceed with an explicit "node is halted after a finality-depth reorganization
-  attempt" error.
-* Operators are alerted through `GET /health` (HTTP 503, `status: "halted"`,
-  `healthy: false`, `finality_halt` string), the
-  `kostacon_finality_halted 1` Prometheus gauge, `gethealth`,
-  `getdiagnostics.chain.finality_halt` and stderr warnings.
-* Reorgs of depth <= 12 proceed normally and are tested alongside the halt path.
+
+* Compile-time `cover_traffic` and explicit runtime opt-in; default off.
+* Emits a normal, consensus-valid self-transfer (CLSAG ring 8/configured,
+  Bulletproofs, stealth outputs, hidden fee tier, Dandelion++), of a fixed
+  1 KST amount back to the wallet's latest address; it uses the same wallet
+  builder and gamma decoys as a payment.
+* Never runs while finality-halted; skips when the spendable balance cannot
+  cover `COVER_TRAFFIC_RESERVE + fee + amount`, so it cannot drain the wallet.
+  Stats are aggregate counters (`sent`, `skipped`); logs have no amounts,
+  addresses or txids.
+* Tests cover compile-time absence (no emission, skip counter), enabled
+  emission, mempool admission, ring/output shape, mining and reserve.
+
+**Residual risks.** A self-transfer is a real transaction, not a cryptographic
+dummy; an analyst may identify its repeated amount/interval or link the
+recipient output back to the sender's address via the wallet's address reuse,
+fee/change heuristics or timing. The fixed 1 KST amount and 60 s default are
+observable patterns, and there is no padding of real traffic to cover. A
+compromised RPC caller can invoke or detect the emission counters. The
+mechanism is camouflage, not a proven anonymity system; operators should
+randomize intervals/turn it off if the pattern is worse than no cover.
+
+### 4.6 Deep reorganisation and persistent finality halt
+
+**Attack.** Present a longer competing chain replacing more than 12 blocks
+(history rewrite, exchange double spend, chain split exploitation); clear a
+halt by restarting the process; trigger a halt to censor liveness.
+
+**Mitigation.**
+
+* Fork choice is cumulative work with lower-hash tie-break. A best tip that
+  would replace more than `FINALITY_DEPTH = 12` active blocks is refused; the
+  active chain is not switched, the candidate block is rejected with a
+  consensus error, and a `FinalityHaltRecord` is persisted in SQLite.
+* While halted, block imports, transaction submission and mining refuse with
+  an explicit error. The flag is restored by `NodeService::open` before
+  service; `/health` (503, halted), `/ready` (503), `kostacon_finality_halted
+  1`, `getfinalityhalt`/diagnostics and stderr warnings expose it.
+* Only `resetfinalityhalt` with `RESET_FINALITY_HALT` clears storage and
+  memory; the node stays on its current active chain. Operator runbook is in
+  `docs/TESTNET.md`.
+* Tests cover a deep reorg/halt, shallow reorg success, halt persistence in
+  storage, restart restoring the halt, health/ready/metrics, refused mining/
+  imports, wrong confirmation leaving the halt, confirmed reset, and reset
+  persistence across restart.
+
+**Residual risks.** Depth 12 is a parameter, not a cryptographic finality
+guarantee; a majority-work attacker can mine a competing chain within the
+window. Restart/reload keeps the halt but an operator can delete the SQLite
+row or datadir; process/datadir trust is assumed. After a halt, liveness stops
+until intervention. A confirmed reset does not choose the safe branch
+automatically; the operator must verify an independent chain (see runbook).
+The side-branch block that triggered the halt may already be archived, though
+not active.
+
+### 4.7 Eclipse attacks, connectivity, and peer discovery
+
+**Attack.** Fill a victim's outbound/inbound slots with attacker nodes to
+isolate it, feed a false chain, or observe transactions that would otherwise
+be stem-hidden.
+
+**Mitigation.**
+
+* Connection caps (`max_outbound = 8`, `max_inbound = 64`, per-IP outbound
+  diversity `max_outbound_per_ip = 4`), slot reservations before handshake
+  (`pending_*`, RAII guards), and rejection counters.
+* Anchor seed peers always retried; gossiped candidates go to a deduplicated
+  bounded pool (64); invalid/empty/duplicate addresses ignored. `.onion`
+  addresses accepted only by a transport that supports onion peers.
+* Handshake requires `P2P_PROTOCOL_VERSION = 3` and identical `chain_id`
+  (genesis hash); wrong values are rejected. Non-zero `pouw_root` headers are
+  rejected by SHA-256 nodes and vice versa, so different consensus engine
+  networks cannot mix blocks even with the same genesis.
+* The Tor transport hides the node's IP from peers and allows `.onion`-only
+  bootstrap without clearnet seed exposure.
+
+**Residual risks.** No authenticated peer identities, prefix bucketing, proof-
+of-work handshake, reputation or ban list; a Sybil attacker with many IPs can
+still occupy slots. Clearnet P2P is plaintext and unauthenticated beyond
+protocol/chain-id; a MITM can drop/delay/modify frames. A stalled peer
+occupies a slot until timeout. Discovered-peer gossip is unauthenticated and
+can be poisoned (bounded). If started with no seeds and isolated, only
+`GetPeers`/`Peers` discovery remains.
+
+### 4.8 Network anonymity via Tor (feature `tor`)
+
+**Attack.** Correlate a node's IP with its transactions, eclipse it, observe
+the timing/volume of onion connections, or compromise the local SOCKS5 proxy.
+
+**Mitigation.**
+
+* Feature-gated `TorTransport` dials `.onion:port` through a local SOCKS5 proxy
+  (no-auth, RFC 1928 CONNECT with domain address); clearnet peers use direct
+  TCP. The v3 onion hostname format is validated (56 lowercase base32
+  characters + `.onion`). Bootstrap seeds may be `.onion`; clearnet seeds do
+  not reveal the onion peer's IP. `TcpTransport` rejects onion addresses
+  explicitly rather than silently leaking DNS.
+* Operators can publish a hidden service forwarding to the node's local
+  listen address and use `.onion` announce addresses. No Tor client is
+  embedded; the local proxy (system Tor/arti) is trusted for circuit privacy.
+* Tests use a mock SOCKS5 proxy and two real P2P Network instances; they assert
+  the `.onion` target/port reaches the proxy and peers handshake, plus explicit
+  failure behavior when the proxy is unavailable or wrong.
+
+**What Tor does not solve.** A global passive Tor-level observer or
+end-to-end traffic correlation, compromised guards/exit relays (onion
+services avoid exits but not correlation), traffic volume/timing analysis,
+malicious onion peers, application-level leaks (RPC txids, mempool timing,
+IP leaks from other processes), and local SOCKS5/OS compromise. The node does
+not hide that it runs a blockchain node from the local network or the hidden
+service operator. Tor is optional and off by default; mixing onion and
+clearnet peers is allowed by design, and a clearnet leak elsewhere can
+deanonymize.
+
+### 4.9 Wallet file, keys, passwords, exports and seed disclosure
+
+**Attack.** Steal `wallet.json` or a backup and spend funds; brute-force weak
+passwords; downgrade to plaintext; extract secrets via an unauthenticated RPC;
+recover old seed material from the file; tamper with the file.
+
+**Mitigation.**
+
+* Default daemon policy requires `KOSTACOND_WALLET_PASSWORD`; new wallets are
+  created encrypted with Argon2id (m=64 MiB, t=3, p=4) + AES-256-GCM v3
+  envelope. Only the explicit `--no-encryption` flag allows a plaintext
+  development wallet and prints a warning. Missing/wrong password fails
+  startup; the password is never a CLI argument.
+* Each envelope has a random 16-byte salt and 12-byte nonce; seed, mnemonic and
+  metadata exist only as AEAD ciphertext. Any tamper or wrong password fails
+  authentication. v1 files are rejected; v2 PBKDF2 envelopes are decrypted and
+  re-encrypted to Argon2id on open.
+* `getseed` requires the node wallet password with constant-time comparison
+  (or the explicit `SHOW_SEED` acknowledgement for a plaintext dev wallet);
+  `getseed`, `exportwallet`, `importwallet`, `encryptwallet`, `restorewallet`
+  and `setringsize` are admin methods, optionally requiring mTLS.
+* `exportwallet` encrypts the portable payload under a separate backup
+  password; `importwallet` authenticates before replacing the embedded wallet.
+  A wrong backup password does not overwrite the existing wallet.
+* Wallet history/ownership RPCs are local-owner surfaces; chain RPCs and
+  metrics expose no plaintext financial field.
+* Tests cover Argon2id defaults/tamper/wrong password/legacy v2 upgrade,
+  encrypted restart, default plaintext refusal, seed confirmation, export/
+  import and history.
+
+**Residual risks.** A weak user password is brute-forceable offline; Argon2id
+raises cost but does not fix weak entropy. Seeds/keys/passwords exist in
+process memory and swap; no secure element, zeroization, auto-lock or
+memory-scrubbing guarantee. Wallet files are written directly rather than via
+temp+fsync+rename, so a crash during save can corrupt the wallet; BIP39 phrase
+backup is essential. Backups, old plaintext copies, filesystem snapshots and
+crash dumps may retain secrets. `--no-encryption` and plaintext dev wallets are
+unsafe by definition. Import/export backup strings and `getseed` responses are
+bearer secrets; authorized RPC clients/operators can exfiltrate them. Argon2id
+derivation is memory-expensive and not benchmarked for constrained devices.
+
+### 4.10 RPC exposure: TLS, auth, mTLS, rate limiting, metrics
+
+**Attack.** Expose the RPC listener; steal a bearer token in transit; call
+admin methods from an unauthorized client; DoS via request floods or oversized
+bodies; leak balances/addresses through health/metrics/diagnostics; reuse
+stale API clients.
+
+**Mitigation.**
+
+* Default bind is loopback. `KOSTACOND_RPC_TOKEN` enables constant-time bearer
+  auth for `POST /`, `/metrics` and `/ready`; missing/wrong returns HTTP 401 /
+  JSON-RPC `-32001` with `WWW-Authenticate`. `/health` remains unauthenticated
+  and exposes only liveness/status counters.
+* TLS (feature `tls`, rustls/ring) uses PEM certificate/key and serves TLS
+  1.2/1.3 only; plaintext on a TLS listener is refused. Without the feature,
+  configuring TLS fails explicitly. Clients verify the CA via the HTTPS helper.
+* Optional mTLS (`client_ca_path`) plus `require_mtls_for_admin` requires a
+  verified client certificate for all `ADMIN_METHODS`, including in batch
+  requests. Tested with rcgen PKI at the RPC and node layers.
+* Per-IP token-bucket rate limiting (default 100 req/s, burst 200; configurable;
+  0 disables) applies to JSON-RPC and metrics; health/ready bypass. 429 includes
+  `Retry-After`; bucket map size is bounded/cleaned. Request bodies capped at
+  32 MiB and headers at 64 KiB.
+* API version 3 is required when a version is supplied; v2 is rejected with
+  HTTP 400 / `-32600`. New `/ready` reports finality halt or storage-integrity
+  not-ready; `/health` reports halted status. Prometheus metrics cover height,
+  mempool, peers, block time, rejected transactions, stem/fluff, epochs,
+  hop fluffs, finality halt, wallet encryption, storage schema and more.
+* RPC formatting omits plaintext chain amounts/addresses/keys; metrics has no
+  wallet balances/keys. Errors may reveal validation reasons but not secrets.
+
+**Residual risks.** Without TLS, bearer tokens and admin responses travel in
+clear text; use TLS whenever RPC is not strictly loopback/trusted. Even with
+TLS, a valid token-holder controls the wallet; per-method permissions beyond
+the admin set, CSRF/DNS-rebinding defenses, client-cert revocation and
+multi-tenant isolation are not implemented. Rate limiting is per-IP and
+in-memory (restarts reset it, distributed clients evade it); no global CPU/
+admission control for expensive methods (`generateblocks`/PoUW mining,
+Bulletproof scans). `/health`, `/ready` and CORS preflight bypass rate limits.
+Loopback services can still be reached by local malware. Logs and errors may
+contain truncated txids/addresses/peer addresses and timing; protect logs.
+TLS key file permissions and test PKI are operator responsibilities; the
+embedded TLS stack depends on rustls/ring.
+
+### 4.11 PoUW attacks (feature `pouw`)
+
+**Attack.** Mine invalid matmul results; grind headers/nonces to bias the
+challenge or target; exploit verification cost asymmetry for DoS; outsource or
+reuse work; centralize mining; manipulate difficulty across engines; or
+overstate the "useful" nature of the computation.
+
+**Mitigation.**
+
+* `PouwEngine::verify_pow` deterministically recomputes `A`, `B`, `C` from the
+  seed committing to all static header fields and nonce, checks `pouw_root`,
+  then checks the Blake3 target hash (which includes the encoded header and
+  its `pouw_root`). `validate_block` checks the expected cost-aware LWMA
+  difficulty and engine predicate; elaboration is in `docs/SPEC.md` §6.3.
+* The seed and matrices are derived from the header with domain-separated
+  Blake3; no external data or prover-chosen work is accepted. A miner cannot
+  claim a result other than the unique product for that header/nonce.
+* SHA-256 and PoUW predicates are mutually exclusive (`pouw_root == 0` vs
+  recomputed root), so a block from one engine cannot be replayed under the
+  other. Engine selection is explicit at node startup; unavailable engines
+  are startup errors; both share transaction/block validation and engine
+  contract tests.
+* Cost-aware LWMA uses `cost_unit = DIM^3` so changing dimension changes
+  work accounting; min/max clamp prevents runaway bits. Target 10 s/finality
+  depth 12 apply to the PoUW network.
+* Matrix/product tests compare the kernel to an independent wide reference
+  and verify tampering of each bound field. Two-node PoUW mining/sync test
+  covers end-to-end P2P acceptance.
 
 **Residual risks.**
-* The halt flag is in-memory: restarting the process clears the halt, after
-  which the node reloads its persisted active chain and side branches. There is
-  no signed checkpoint or hard finality; the operator must decide whether to
-  resync from trusted peers or investigate a split.
-* A halting node stops processing new blocks/transactions until intervention;
-  this is fail-safe for funds but a liveness risk under coalition mining or
-  partitions.
-* `FINALITY_DEPTH = 12` is a parameter, not a cryptographic guarantee; an
-  attacker with majority hash power can mine a competing chain within the
-  window.
 
-### 4.6 Eclipse attacks and network partitioning
+* **Verification cost asymmetry:** verification is one matmul (~0.05 ms
+  measured), mining averages `2^initial_bits` attempts; at testnet
+  parameters this is modest, but block/header validation still costs a fixed
+  matmul per header. An attacker can send many valid-difficulty headers/blocks
+  or SPV requests to consume CPU; there is no separate PoUW admission fee,
+  rate limit for P2P header batches, or parallel verification. ASICs/GPUs/
+  BLAS could make matmul mining far faster than the portable Rust benchmark;
+  that is expected for a PoW predicate and shifts security to difficulty
+  retargeting.
+* **Not Pearl and not ML-useful:** the product is not used for ML training or
+  inference; Pearl compatibility, NTT-based constructions and production
+  parameters are absent. Calling it "useful work" is only about deterministic
+  arithmetic. The testnet 32×32 degree is far below any meaningful compute
+  market; parameters may change in v0.4.0.
+* **Grinding/selfish mining:** like any PoW, a miner can withhold blocks and
+  execute selfish-mining/reorg strategies within the finality window. Header
+  nonce/seed grinding cannot forge a product for the wrong header due to
+  binding, but it can search nonces as intended. There is no checkpointing or
+  anti-selfish-mining rule.
+* **Outsourcing/replay/centralization:** matmul work is not bound to a useful
+  external dataset, so work can be outsourced/ASIC-accelerated and pooled;
+  no unique-work registry or proof-of-personhood exists. A single pool can
+  dominate a small testnet.
+* **Difficulty manipulation:** cost-aware LWMA is deterministic and clamped,
+  but timestamps are miner-controlled within the 120 s future bound; as with
+  any LWMA, manipulation within bounds can bias retargeting. No median-time
+  rule beyond monotonicity is enforced, and there are no checkpoints.
+* **Genesis:** the embedded genesis is a shared, engine-agnostic trust anchor
+  created with SHA-256 and zero `pouw_root`; PoUW nodes start from it without
+  validating a matmul proof for height 0. This is intentional but means the
+  genesis is not PoUW-mined and must be distributed/verified out of band.
+* **DoS through finality:** a PoUW header with valid root but insufficient
+  target is cheaply rejected after one matmul; a flood still consumes CPU.
 
-**Attack.** Fill the victim's peer slots with attacker-controlled nodes to
-isolate it, feed it a false chain, or see its transactions.
+### 4.12 SPV client attacks and limitations
+
+**Attack.** Serve a false header chain or malicious Merkle proof; hide/alter
+transactions; correlate txid requests to the wallet; eclipse the client;
+supply a well-formed transaction with nonexistent ring members/invalid CLSAG
+or reused key images; exploit view-only scanning to misreport amounts.
 
 **Mitigation.**
-* Connection caps: `max_outbound = 8`, `max_inbound = 64`, and per-IP outbound
-  diversity `max_outbound_per_ip = 4`, all configurable via CLI/`NetworkConfig`.
-* Slots are reserved *before* the handshake completes (`pending_outbound` /
-  `pending_inbound` + RAII `ConnGuard`), so a single dial pass or a burst of
-  inbound connects cannot exceed the caps; rejections are counted in
-  `NetworkStats` (`outbound_rejected_limit`, `outbound_rejected_per_ip`,
-  `inbound_rejected_limit`) and exposed via metrics/`getnetworkinfo`.
-* Handshake requires identical `P2P_PROTOCOL_VERSION = 2` and the same
-  `chain_id` (genesis hash); mismatches are rejected.
-* Anchor/seed peers (`--seed`) are always retried first and are never dropped
-  from the candidate list; gossiped candidates go to a deduplicated, bounded
-  pool (`MAX_DISCOVERED_PEERS = 64`), so inbound peer lists cannot flush anchors
-  or exhaust memory. Invalid/empty/duplicate addresses are ignored.
-* Tested with real loopback sockets: per-IP limit with three honest peers on
-  the same IP, global outbound cap, single-slot inbound cap, and handshake
-  rejection for wrong chain id and wrong protocol version.
+
+* The SPV client validates the supplied genesis under the configured engine,
+  checks handshake protocol/chain id, and validates every header for version,
+  sequential height, parent link, non-decreasing timestamp, expected
+  difficulty from its accepted chain, engine PoW/PoUW predicate, and non-zero
+  Merkle root before appending. It requests only headers first, then a
+  `TxProof`.
+* `verify_tx_proof` checks the requested txid matches the proof transaction,
+  the referenced height is within the accepted chain, the block hash and
+  Merkle root match the accepted header, the Merkle branch has the exact
+  depth for `tx_count` and verifies, and then checks transaction
+  validity without the UTXO set: coinbase subsidy proof for coinbases; for
+  regular txs version/shape, stealth/commitment/key-image points, duplicate
+  key images, all output Bulletproofs, fee commitment/tier proof, and
+  confidential balance.
+* View scanning uses the wallet's view secret to recognize the one-time key
+  and accepts an output only when the decrypted `(amount, blinding)` opens the
+  commitment and the output range proof verifies. Foreign keys/index tests
+  reject false positives.
+* The test against a real full node covers header sync, tx proof fetching,
+  output recognition, tampered tx/root rejection and `None` for unknown txids.
 
 **Residual risks.**
-* The per-IP cap keys on the attacker-observed IP, not a /16 prefix, and an
-  attacker with > `max_outbound_per_ip` distinct IPs can still occupy all
-  outbound slots (no authenticated peer identities, no bucketing, no
-  proof-of-work handshake).
-* Broadcast is plaintext TCP without authentication beyond protocol version and
-  chain id; a MITM can drop/delay/modify frames, including gossip and
-  Dandelion stems.
-* A peer that stalls after connecting occupies a slot until connection
-  timeouts/cleanup run; there is no reputation or ban system.
-* If the node is started with `--seed` empty (as in the isolated tests) there is
-  no discovery mechanism beyond `GetPeers`/`Peers`.
 
-### 4.7 Wallet file and key theft
+* Trust in the header chain and peer: header-only clients cannot verify full
+  block validity; ring membership/existence/maturity and CLSAG signatures are
+  not checked, and cross-transaction key-image reuse is invisible. A malicious
+  peer could feed headers whose transactions reference nonexistent/non-mature
+  inputs while individual proofs are well-formed. SPV is weaker than a full
+  node.
+* No fork following: the accepted header chain is append-only; a reorg or a
+  peer serving a better fork requires reconnecting with another peer/state
+  reset. A malicious peer can withhold or delay headers.
+* Eclipse/Sybil on the single SPV peer is unmitigated; no multi-peer header
+  comparison, checkpoints or authenticated peer identities. ZK proofs of
+  header validity are out of scope.
+* Privacy: each `GetTxProof` reveals which txid the client is interested in to
+  the queried peer. No bloom filters/PIR; Tor/reverse proxy is an operational
+  mitigation, not built into the SPV client (plain TCP only). `.onion` peers
+  are not dialled by this client.
+* View-only scanning reports no spent status/key images (without spend key)
+  and may report outputs that are already spent by another path; wallet
+  software must not treat it as a final balance. `tx_count` is informational;
+  the Merkle root/branch binds inclusion, and duplicated-last-node trees do
+  not cryptographically commit to a unique leaf count.
+* The SPV client currently has a single peer connection, no persistent header
+  store, no chainwork selection, and no rate limiting; production use would
+  need these plus hardened peer diversity.
 
-**Attack.** Steal `wallet.json` (or a backup/disk image/datadir copy) and use
-the seed/spend key.
+### 4.13 Storage corruption, migration and data loss
 
-**Mitigation.**
-* Wallet file v2 is plain JSON or AES-256-GCM encrypted. Encryption:
-  PBKDF2-HMAC-SHA512 (`DEFAULT_KDF_ITERATIONS = 210_000`) derives the key from
-  the password and a random salt; AES-256-GCM with a random nonce gives
-  confidentiality and tamper detection (any modification fails authentication).
-  The seed and mnemonic are not present in plaintext in an encrypted file.
-* When `KOSTACOND_WALLET_PASSWORD` is set on first start the wallet is created
-  encrypted; when the wallet is encrypted and the variable is missing, startup
-  returns an explicit error mentioning `KOSTACOND_WALLET_PASSWORD`; a wrong
-  password fails. `encryptwallet` re-saves an existing plaintext wallet
-  encrypted (empty password rejected). The password is never accepted as a CLI
-  argument.
-* Plaintext wallets print the `WALLET_PLAINTEXT_WARNING` and `getwalletinfo`
-  exposes `encrypted_at_rest: false` plus the warning, and `getdiagnostics`
-  reports `wallet.encrypted_at_rest`.
-* v0.1.0 (version 1) wallet files are rejected with `WALLET_V1_MIGRATION`
-  (restore from BIP39 phrase, never silently mix formats).
-
-**Residual risks.**
-* Weak user passwords are brute-forceable offline at PBKDF2-HMAC-SHA512 cost
-  (210 000 iterations is a modest 2020s baseline; no memory-hard KDF).
-* Secrets exist in process memory while running (`Wallet` struct, password in
-  `NodeService`); memory scraping or same-user malware defeats encryption at
-  rest. No secure element, no zeroisation guarantee, no auto-lock timeout.
-* The BIP39 passphrase is optional and empty by default; the seed phrase is the
-  single point of failure (12/24 words, 128/256-bit entropy).
-* Filesystem backups, swap and crash dumps may contain old plaintext versions
-  before `encryptwallet`.
-* The `NodeService::wallet_restore_from_mnemonic` API accepts the phrase in
-  process; there is no RPC method for secret export or import, by design.
-
-### 4.8 RPC exposure and metrics leakage
-
-**Attack.** Use the RPC port to steal funds, query the wallet's view keys, or
-learn balances/addresses from monitoring; or bypass API stability with a stale
-client.
+**Attack/accident.** Crash mid-write, truncated/corrupted DB, downgrade/upgrade
+attempts, manual tampering, partially migrated schema v2 data, wrong
+`pouw_root`/commitment rows.
 
 **Mitigation.**
-* Default bind is `127.0.0.1:18081`. `KOSTACOND_RPC_TOKEN` enables bearer auth
-  for `POST /` and `GET /metrics` using constant-time comparison; missing or
-  wrong token returns HTTP 401 with JSON-RPC error `-32001` and
-  `WWW-Authenticate: Bearer`. `GET /health` stays unauthenticated and exposes
-  only status/version/height/peer/mempool counters — no amounts, addresses or
-  keys.
-* `/metrics` is Prometheus text without balance, address or key series (only
-  `kostacon_wallet_encrypted`, `kostacon_wallet_addresses` counts, chain/P2P
-  counters, mempool sizes by tier).
-* API versioning: `RPC_API_VERSION = 2`. A wrong `X-KoStacon-API-Version`
-  header is rejected with HTTP 400 + JSON-RPC `-32600`; a wrong body
-  `api_version` is rejected with `-32600`; absent means current version.
-* Chain RPC formatting omits plaintext amounts, addresses and keys; output
-  amounts are only available to the local wallet owner via wallet RPCs
-  (`getbalance`, `getwalletoutputs`) or with view/spend keys via `scanoutputs`.
-* Request bodies are bounded (`MAX_REQUEST_BYTES`; oversized → HTTP 413); only
-  `POST /`, `GET /health`, `GET /metrics` and CORS preflight are served;
-  legacy v0.1.0 signature/range-proof encodings and wrong ring sizes/tiers are
-  rejected by the parameter parser.
-* There is no RPC that exports the mnemonic, seed, spend key or view key.
 
-**Residual risks.**
-* No TLS: a bearer token and RPC bodies are exposed to network observers if the
-  RPC port is bound beyond loopback. Anyone who reaches the RPC port with a
-  valid token (or without a token configured) controls the wallet (including
-  `sendtransaction`, `encryptwallet`, `generateblocks`).
-* No per-method permissions, rate limiting or CSRF defense beyond JSON-RPC
-  content-type; DNS rebinding/browser-based attacks are mitigated only by the
-  default loopback bind and CORS handling (verify before exposing).
-* Wallet RPCs reveal addresses/balances to any authorized caller; the local
-  datadir is trusted.
-* Error messages and logs may include txids, addresses allocated by
-  `getnewaddress`, or fee tiers; logs go to stderr (operators must protect
-  them).
+* `open` checks schema version before table use. v1 and unknown versions are
+  rejected. v2 is rejected with instructions to run the explicit
+  `migrate_v2_to_v3`; migration archives v2 chain tables, preserves operator
+  meta, clears chain state for a fresh v3 sync, records migration metadata,
+  and runs transactionally. v2 is never silently reinterpreted.
+* WAL mode, one SQLite transaction per canonical-chain update, atomic
+  blocks/outputs/key-images/canonical updates. `check_integrity` runs SQLite
+  integrity check plus block hash/height/parent/`pouw_root`, canonical chain,
+  commitment, range-proof and key-image checks; corruption is reported.
+* Extended tests cover v2 archive migration counts/columns/metadata, v1
+  rejection, reorg rebuild, persistence of `pouw_root`, decoy index semantics,
+  finality-halt persistence and injected corrupt commitment/proof/key-image
+  rows.
 
-### 4.9 P2P / parser DoS and malformed input
+**Residual risks.** No backup/automation or automatic repair; local disk
+compromise defeats integrity checks. SQLite WAL/SHM may retain deleted data.
+Chain data is unencrypted. A crash between block insert and canonical switch
+may leave unreferenced side data (it is re-read and integrity-checked);
+filesystem-level atomicity/durability depends on OS/SQLite settings
+(`synchronous=NORMAL`). Migration preserves only archived tables and operator
+meta, not chain continuity: v2 coins are not spendable on v3; a fresh v0.3
+genesis sync is required.
 
-**Attack.** Send huge or malformed frames, deeply nested JSON, invalid numbers,
-one million headers, zero-length or overlapping messages; exhaust memory/CPU;
-crash the node.
+### 4.14 P2P/parser DoS and malformed input
+
+**Attack.** Huge/malformed frames, invalid lengths, unknown messages, deeply
+nested/large JSON, malicious headers/blocks/proofs, thousands of peer
+addresses, simultaneous connections.
 
 **Mitigation.**
-* Framing: 4-byte big-endian length prefix; zero length and lengths >
-  `MAX_FRAME_BYTES` (64 MiB) are rejected before allocation; payload must be
-  valid JSON for a known `Message` variant (`FrameReader`/`read_frame`).
-* Consensus limits: `MAX_TX_INPUTS = 16`, `MAX_TX_OUTPUTS = 16`,
-  `MAX_BLOCK_TXS = 256`, ring 8..=16, fee tier 0..=4, coinbase maturity 5,
-  timestamps at most `MAX_FUTURE_DRIFT_SECS = 120` ahead of local time, LWMA
-  solvetimes clamped, difficulty in 4..=32 bits.
-* Headers-first: a header batch is checked for height/prev-hash continuity,
-  expected LWMA difficulty and PoW; only the validated prefix triggers
-  `GetBlocks`; unknown parents trigger a single `GetBlock`; invalid headers
-  never cause body downloads.
-* Mempool bounds: `DEFAULT_MEMPOOL_MAX_TXS = 1024`, `DEFAULT_MEMPOOL_MAX_BYTES =
-  16 MiB`, `DEFAULT_MEMPOOL_TTL_SECS = 3600`; lowest-fee entries are evicted
-  first, expired entries pruned lazily; duplicate txids/tier improvements are
-  handled without unbounded growth. Peer-identified blocking is not implemented;
-  mempool admission requires full consensus validation.
-* Bounded peer structures: connection caps, `pending_*` reservations,
-  `MAX_DISCOVERED_PEERS = 64`, `fluff_seen` cleared above 100 000 entries.
-* Robustness testing: deterministic fuzz-corpus replay and mutation (serde
-  decode, full validation via RPC, Bulletproofs/CLSAG parsing, `FrameReader`
-  with adversarial length prefixes 0 / MAX+1 / u32::MAX and split frames),
-  asserting errors instead of panics.
 
-**Residual risks.**
-* No per-peer rate limits, banscores or handshake timeouts tuned against slowloris
-  beyond socket timeouts; a dial-up attacker with many IPs can still cost CPU.
-* A valid-but-heavy `Headers`/`Blocks` message up to 64 MiB is parsed in memory;
-  64 MiB per frame is generous for a development network.
-* Proof verification cost per transaction/block is linear; there is no
-  dedicated DoS fee for mempool admission beyond the base fee and tier system.
-* Fuzzing is deterministic mutation from a fixed corpus, not coverage-guided
-  libFuzzer (external crates unavailable offline); optional cargo-fuzz targets
-  are provided for CI with network access.
+* 4-byte big-endian length; zero or >64 MiB rejected before allocation; JSON
+  decode failures are errors. `FrameReader` tolerates partial reads but caps
+  frames. Frame fuzzing/replay.
+* Consensus bounds: input/output counts, ring 8..=16, tx/block limits, fee
+  tiers, timestamp drift, future drift, ring resolution/maturity, max header
+  batch (node 512, SPV 64), sync batch limits. Headers are validated before
+  body requests; invalid prefix stops download.
+* Mempool bounds (1024 txs / 16 MiB / 3600 s by default), fee-tier eviction,
+  duplicate/key-image rejection, flush/bounds on seen sets.
+* Peer caps, pending slot reservations, bounded discovered pool, per-IP
+  outbound limit.
+* Deterministic corpus replay/mutation covers P2P frames (including
+  `GetHeaders`/`Headers`/`GetTxProof`/`TxProof`), transaction/block/RPC
+  parsing, proof verification and frame length edge cases; no-unsafe crates.
 
-### 4.10 Mempool manipulation and transaction spam
+**Residual risks.** No per-peer banscores or strict handshake/slowloris rate
+limits beyond socket timeouts; attacker with many IPs can still spend CPU.
+64 MiB frames are generous. Validation (Bulletproofs/CLSAG, SPV transaction,
+PoUW matmul) is CPU-heavy; mempool admission has a base fee only, no dynamic
+verification-cost pricing. Fuzzing in the offline suite is deterministic
+mutation, not coverage-guided; libFuzzer targets need external crates. No
+per-message authentication; MITM can drop/delay/supply valid-looking bogus
+data that validation then rejects.
 
-**Attack.** Flood the mempool with low-fee transactions to evict honest ones,
-or keep conflicting transactions to confuse relay.
+### 4.15 Mempool manipulation, spam, and transaction relay
+
+**Attack.** Flood mempool with low-fee transactions to evict honest ones; hold
+conflicting transactions; relay invalid txs; exploit TTL/seen caches.
 
 **Mitigation.**
-* Entry priority is fee tier descending, then arrival time; when
-  `max_txs`/`max_bytes` is exceeded, a new transaction is accepted only if its
-  fee tier is strictly higher than the worst retained entry (lowest tier, then
-  oldest), which is evicted; equal- or lower-tier newcomers are rejected, and a
-  re-submitted txid is rejected as already in the mempool. Entries expire after
-  TTL and are pruned before admission.
-* Key-image conflicts are rejected at admission against both chain state and
-  current mempool, so conflicting relay cannot occupy space for the same
-  output.
-* `getrawmempool` returns `{size, bytes, order, entries, txids}` where entries
-  expose txid, fee tier, size, arrival time and key images (no amounts).
-* Mining takes mempool transactions in priority order into the candidate block
-  and runs the normal block-validation/import path; if the tip changed while
-  hashing it retries on the new tip.
 
-**Residual risks.**
-* Fee tiers are the only fee signal (5 tiers); an attacker willing to pay the
-  top tier can crowd out lower-tier transactions. There is no dynamic
-  fee-estimation market, RBF policy beyond same-txid tier upgrade, or package
-  relay.
-* TTL is wall-clock and evaluated lazily; a node with no new transactions may
-  keep expired entries until the next access.
+* Admission requires full consensus validation against chain+mempool
+  key-image sets; duplicates/conflicting key images rejected. Fee-tier
+  priority and eviction: a newcomer is accepted only if its tier is strictly
+  higher than the worst retained entry when full; TTL expiry; bounded tx/byte
+  sizes. Entries carry no plaintext amounts.
+* Locally forwarded transactions are Dandelion++; fluff relay is bounded by
+  per-txid seen set. `getrawmempool` exposes txids/tier/size/arrival/key
+  images (public data), no amounts.
+* Mining takes mempool txs in priority order and validates each block.
 
-### 4.11 Consensus-engine swap (`pouw`)
+**Residual risks.** Fee tiers are coarse; a top-tier spammer can crowd out
+others. No RBF/package relay/fee estimation; TTL is wall-clock/lazy; a
+conflicting transaction held outside the mempool can still be mined later if
+it wins through a peer. Mempool is in-memory and lost on restart. Dandelion
+privacy depends on peers not being spies/eclipsed (§4.4).
 
-**Attack/misconfiguration.** Build with `--features pouw` and silently get
-weaker or fake consensus; partially wired engine lets invalid blocks through.
+### 4.16 Version downgrade, mixed-engine, and migration attacks
+
+**Attack.** Replay v0.2.0 blocks/txs/proofs, connect a v0.2 peer, use a v0.2
+wallet/DB, or mix PoW/PoUW nodes to bypass validation; exploit different
+interpretations of `/v2` crypto domains.
 
 **Mitigation.**
-* `ConsensusEngine::check_supported()` is called in `NodeService::open`,
-  `validate_block`, mining and (through validation) block import. The v0.2.0
-  `PouwEngine` returns `POUW_NOT_IMPLEMENTED` from `check_supported`/`mine`,
-  `verify_pow` returns `false`, and `kostacond` built with `pouw` prints the
-  explicit error and exits with status 1 (no fallback to PoW).
-* `pouw` is compile-time selected (`kostacon-node` features `pow` default /
-  `pouw`); the P2P, storage, wallet and RPC layers see only the trait.
-* Tests cover the explicit error at engine, service and daemon level.
 
-**Residual risk.** A future real PoUW engine must be reviewed like any new
-consensus code (difficulty/work accounting, grinding, verification cost); the
-trait boundary alone does not prove its soundness.
+* Block/tx version 3 checks reject old versions with explicit errors; `/v3`
+  domains for block hash/txid/sighash; new genesis; P2P protocol 3 rejects v2
+  handshakes; RPC API 3 rejects v2; storage v2 requires explicit migration;
+  wallet v1 rejected, v2 envelopes decrypted and upgraded. Header
+  `pouw_root` and engine-specific predicates prevent PoW/PoUW mixing.
+* The different domain versions are documented (§3) so reviewers do not
+  assume all primitives were re-domained.
 
-### 4.12 Storage corruption and data loss
+**Residual risks.** A user can deliberately restore a v0.2 mnemonic on v0.3
+(addresses unchanged) and expect old coins; the v0.3 chain is a new genesis,
+so old coins are not migrated. Operators must follow `docs/MIGRATION.md`.
+Compatibility of tools that hard-code `/v2` proof tags is by design, not a
+downgrade of chain versioning. No replay protection across independently
+deployed chains with the same genesis and transaction format (one-network
+assumption); cross-chain replay would need a chain-id commitment in the
+sighash (not present).
 
-**Attack/accident.** Crash mid-write, truncated DB, downgrade/upgrade attempts,
-disk corruption, manual tampering.
+## 5. Side channels and implementation notes
 
-**Mitigation.** SQLite schema version `"2"` checked before any table access;
-v1 databases rejected with explicit migration text; WAL mode and one
-transaction per imported block (blocks, outputs, key images, side branches);
-`check_integrity()` runs `PRAGMA integrity_check` (surfaced in
-`getdiagnostics.storage.integrity`); indexes for lookups; pruning of stale side
-branches.
+* Secret-dependent scalar multiplication uses `curve25519-dalek`, which aims
+  at constant-time group operations; hash-to-scalar uses wide reduction.
+  Application-level timing (Argon2id, decoy scanning, DB I/O, RPC responses)
+  is not audited for constant time.
+* Randomness comes from `OsRng` for keys, blinds, nonces, salts and wallet
+  encryption; Dandelion fluff decisions use `thread_rng` (process RNG).
+* RPC bearer-token comparison is constant-time; wallet password confirmation
+  is constant-time byte comparison. Passwords and seeds are not logged by the
+  node; wallet warnings mention the path only. Some logs include truncated
+  txids, heights, peer addresses/agents, RPC-wallet addresses from
+  `getnewaddress` and aggregate counters; protect stderr/operator logs.
+* No zeroization guarantee for in-memory secrets; Rust may copy them.
+* No `unsafe` code in workspace crates; dependencies are not audited here.
+* Timing/volume metadata (block arrival, RPC calls, Tor circuit traffic) is
+  outside the cryptographic privacy claims.
 
-**Residual risk.** No backup automation, no encrypted storage at rest (SQLite is
-plaintext, including key images/outputs; the wallet is separate), and local disk
-compromise defeats it. SQLite WAL/SHM files may contain deleted data. Wallet
-files are written directly (not via temp-file + rename), so a crash or power
-loss during a save can corrupt `wallet.json`; keep the BIP39 phrase backed up
-independently — it is the only recovery path.
+## 6. Explicitly out of scope / deferred
 
-## 5. Side-channel and implementation notes
-
-* Secret-dependent scalar multiplications use `curve25519-dalek` (which aims at
-  constant-time group operations); hash-to-scalar reduces wide hashes with
-  `from_bytes_mod_order_wide`. RPC bearer token comparison is constant-time.
-* Randomness comes from `rand::rngs::OsRng` (system CSPRNG) for keys, blinds,
-  nonces and wallet encryption salt/nonce.
-* Debug/display formatting does not print secret scalars in RPC; wallet
-  warnings mention the file path only. Logs never print seeds, view/spend keys
-  or password material (the RPC token is not logged).
-
-## 6. Explicitly out of scope for v0.2.0
-
-* Mainnet-grade Sybil resistance, checkpoint signing, or a Dandelion++ epoch
-  graph; Tor/I2P transport; P2P encryption or peer authentication.
-* ZK-SNARK/STARK proofs, ring sizes above 16, post-quantum primitives.
-* Full Monero wire or wallet compatibility (address encoding is hex-based
-  `kst1`/`ksub1`, not Base58).
-* Hardware wallets, secure enclaves, memory zeroisation, GUI/mobile wallets,
-  SPV/light clients.
-* A real Proof-of-Useful-Work / matmul PoUW implementation (the `pouw` feature
-  is an explicit placeholder).
-* Formal audit of the custom CLSAG/Bulletproofs code, Bulletproofs+
-  multi-exponentiation optimization, or batch verification.
+* ZK-SNARK/STARK or other new transparent/transparent-setup privacy systems
+  (not included; no claim of post-quantum/privacy against quantum adversaries).
+* GUI and mobile clients (deferred; no mobile threat model).
+* Hardware wallets, secure elements, HSM-backed RPC, memory zeroization,
+  auto-lock; secure boot/remote attestation.
+* Embedded Tor/arti or I2P transport (only SOCKS5-based Tor for `.onion` peers);
+  no mixnet/network-level anonymity for clearnet.
+* Full Monero wire/wallet compatibility; Base58 address format; full
+  Bulletproofs+ aggregation/batch verification; ring sizes above 16.
+* Mainnet-grade Sybil resistance, checkpoints, signed finality, a Dandelion++
+  authenticated stem graph, peer reputation/banning, or production fee market.
+* SPV multi-peer header selection, compact filters/PIR, persistent light
+  client storage, fork following, or trust-minimized SPV.
+* Full formal verification with Kani/Prusti/etc.; only manual proofs and
+  property/deterministic fuzz tests are included.
+* Production-scale performance/soak, multi-host network, GPU/ASIC/PoUW
+  parameter validation, Argon2id constrained-device benchmarks.
 
 ## 7. Mainnet-readiness caveats
 
-Before any real-value use, at minimum: independent security audit of the
-cryptography and consensus code; a mainnet genesis ceremony and difficulty
-schedule; hardened Dandelion++ and P2P transport; rate limiting/banning and
-authenticated peering; TLS and per-method authorization for RPC; a memory-hard
-KDF and secure key storage; checkpointing/finality that survives restart;
-coverage-guided fuzzing in CI; and a fee market rather than five fixed tiers.
+Before any real-value use, at minimum: independent audit of crypto (CLSAG,
+Bulletproofs, Pedersen, stealth, coinbase), consensus/PoUW, wallet KDF/AEAD and
+all networking/parsing code; resolve all critical/high audit findings; a
+mainnet genesis ceremony and trusted distribution of the genesis hash; a
+calibrated decoy distribution and larger ring size/anonymity analysis;
+authenticated/encrypted P2P or mandatory Tor for anonymity claims; hardened
+peer reputation/DoS controls and per-peer rate limits; mature fee market and
+block-weight policy; checkpoint/finality design that survives an operator
+restart but resists forgery; atomic wallet saves; per-method authorization and
+secret isolation for RPC; secure key storage; memory-hard KDF benchmarking;
+coverage-guided fuzzing in CI; multi-host load/soak testing; and a complete
+external audit of the audit package and implementation. None of these is
+claimed complete in v0.3.0.

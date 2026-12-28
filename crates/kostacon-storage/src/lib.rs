@@ -1,4 +1,4 @@
-﻿//! SQLite-backed storage, schema version 3 (KoStacon v0.3.0, bundled SQLite).
+//! SQLite-backed storage, schema version 3 (KoStacon v0.3.0, bundled SQLite).
 //!
 //! Tables:
 //! * `blocks` вЂ” every known block (canonical and side branches), JSON encoded,
@@ -33,6 +33,8 @@
 //!
 //! `set_canonical_chain` runs in one SQLite transaction, so a crash during a
 //! reorg leaves either the old or the new active state, never a partial one.
+
+#![forbid(unsafe_code)]
 
 use kostacon_core::params::{COINBASE_MATURITY, DECOY_MIN_AGE_BLOCKS};
 use kostacon_core::storage::{FinalityHaltRecord, Storage};
@@ -247,12 +249,13 @@ impl SqliteStorage {
                 )));
             }
             Some(SCHEMA_VERSION_V0_1) => {
-                return Err(CoreError::Storage(format!(
+                return Err(CoreError::Storage(
                     "storage schema version 1 belongs to KoStacon v0.1.0 and is incompatible with v0.3.0 \
                      (commitments, CLSAG signatures, Bulletproofs, header hashes and genesis changed); \
                      there is no in-place migration: remove the old database, resync from the v0.3.0 genesis \
                      and restore wallets from their BIP39 seed phrase"
-                )));
+                        .to_string(),
+                ));
             }
             Some(other) => {
                 return Err(CoreError::Storage(format!(
@@ -394,7 +397,9 @@ impl SqliteStorage {
             .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         // 1. SQLite structural integrity.
         let pragma: Vec<String> = {
-            let mut stmt = conn.prepare("PRAGMA integrity_check").map_err(storage_err)?;
+            let mut stmt = conn
+                .prepare("PRAGMA integrity_check")
+                .map_err(storage_err)?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(storage_err)?;
@@ -478,11 +483,10 @@ impl SqliteStorage {
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
                 .map_err(storage_err)?;
-            let mut expected = 0i64;
             let mut count = 0i64;
-            for row in rows {
+            for (expected, row) in rows.enumerate() {
                 let (height, hash) = row.map_err(storage_err)?;
-                if height != expected {
+                if height != expected as i64 {
                     return Err(CoreError::Storage(format!(
                         "canonical table is not contiguous: expected height {expected}, found {height}"
                     )));
@@ -499,7 +503,6 @@ impl SqliteStorage {
                         "canonical height {height} references missing block {hash}"
                     )));
                 }
-                expected += 1;
                 count += 1;
             }
             let tip_height: Option<String> = conn
@@ -592,9 +595,7 @@ impl SqliteStorage {
                     CoreError::Storage(format!("{label}: invalid commitment point: {e}"))
                 })?;
                 let Some(rp_bytes) = range_proof else {
-                    return Err(CoreError::Storage(format!(
-                        "{label}: missing range proof"
-                    )));
+                    return Err(CoreError::Storage(format!("{label}: missing range proof")));
                 };
                 let proof: RangeProof = serde_json::from_slice(&rp_bytes).map_err(|e| {
                     CoreError::Storage(format!("{label}: undecodable range proof: {e}"))
@@ -652,8 +653,8 @@ impl SqliteStorage {
                         hex_encode(&kbytes)
                     )));
                 };
-                let tx_obj: kostacon_core::types::Transaction =
-                    serde_json::from_slice(&tx_data).map_err(|e| {
+                let tx_obj: kostacon_core::types::Transaction = serde_json::from_slice(&tx_data)
+                    .map_err(|e| {
                         CoreError::Storage(format!(
                             "key image {}: transaction {txid} undecodable: {e}",
                             hex_encode(&kbytes)
@@ -1051,9 +1052,11 @@ impl Storage for SqliteStorage {
             .lock()
             .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         let value: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key='finality_halt'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT value FROM meta WHERE key='finality_halt'",
+                [],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(storage_err)?;
         match value {

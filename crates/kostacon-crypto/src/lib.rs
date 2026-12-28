@@ -1,4 +1,4 @@
-//! KoStacon privacy cryptography (v0.2.0).
+//! KoStacon privacy cryptography (v0.3.0).
 //!
 //! Everything on chain is public; privacy comes from five primitives:
 //!
@@ -10,10 +10,13 @@
 //! | Bound amounts | logarithmic Bulletproofs range proof (672 bytes, 64-bit) | [`range`] |
 //! | Hidden coinbase | Schnorr subsidy-equality proof for confidential coinbase | [`coinbase`] |
 //!
-//! v0.2.0 changes the commitment convention to `value*H + blind*G` so that the
-//! CLSAG commitment-difference term lives on `G`, the same generator as
-//! one-time spend keys. All domains were bumped to `/v2`; proofs and signatures
-//! from v0.1.0 are intentionally rejected rather than silently mixed.
+//! The commitment convention is `value*H + blind*G` so that the CLSAG
+//! commitment-difference term lives on `G`, the same generator as one-time
+//! spend keys. Primitive hash-to-point/scalar domains in this crate remain at
+//! their `/v2` values in v0.3.0 (see `docs/SPEC.md` §4.8); chain-visible
+//! block/transaction domains are `/v3` in `kostacon-core`.
+
+#![forbid(unsafe_code)]
 
 pub mod coinbase;
 pub mod commitment;

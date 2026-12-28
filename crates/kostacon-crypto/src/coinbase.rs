@@ -1,6 +1,6 @@
 //! Proof that a coinbase commitment hides exactly the protocol subsidy.
 //!
-//! With the v0.2.0 Pedersen convention `C = blind * G + value * H`, a coinbase
+//! With the Pedersen convention `C = blind * G + value * H`, a coinbase
 //! publishes `C = y * G + subsidy * H` and a Schnorr proof of knowledge of `y`
 //! for the point `C - subsidy * H` with base `G`. If the proof verifies, the
 //! committed value is exactly `subsidy` (in the prime-order group with `subsidy`

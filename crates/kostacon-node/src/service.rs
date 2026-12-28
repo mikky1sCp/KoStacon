@@ -1,5 +1,5 @@
-//! Node service (v0.3.0): chain tree + fork choice + finality guard + mempool
-//! + wallet + mining + P2P callbacks (headers-first sync, Dandelion++ with
+//! Node service (v0.3.0): chain tree, fork choice, finality guard, mempool,
+//! wallet, mining and P2P callbacks (headers-first sync, Dandelion++ with
 //! epochs, SPV proofs, optional cover traffic).
 //!
 //! ## Chain selection and finality
@@ -41,8 +41,6 @@
 
 use kostacon_core::builder::build_coinbase;
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
-#[cfg(feature = "pouw")]
-use kostacon_core::consensus::PouwEngine;
 use kostacon_core::encode::header_hash;
 use kostacon_core::error::CoreError;
 use kostacon_core::mempool::{Mempool, MempoolEntryInfo};
@@ -83,6 +81,15 @@ pub const GETSEED_PLAINTEXT_CONFIRM: &str = "SHOW_SEED";
 /// self-transfer; when compiled with `cover_traffic` the emitter skips its
 /// tick instead of draining the wallet.
 pub const COVER_TRAFFIC_RESERVE: u64 = 10 * MIN_FEE;
+/// Value moved by one cover-traffic self-transfer (1 KST). The value returns
+/// to the wallet (minus the burned minimum fee); it is deliberately a fixed
+/// modest payment rather than the whole balance. Spending the whole mature
+/// balance would consume every candidate that could serve as a ring decoy
+/// (the real inputs are excluded from decoy selection), so a cover
+/// transaction with `amount = available - reserve - fee` cannot be built on
+/// a young chain. A fixed 1 KST payment leaves the rest of the wallet as
+/// decoys and looks like an ordinary payment.
+pub const COVER_TRAFFIC_AMOUNT: u64 = 100_000_000;
 /// Maximum number of header hashes requested per `Headers` batch when the batch
 /// does not extend our active tip.
 const MAX_SIDE_BRANCH_FETCH: usize = 64;
@@ -303,6 +310,7 @@ pub struct NodeService {
     peer_addrs_learned: AtomicU64,
     cover_tx_sent: AtomicU64,
     cover_tx_skipped: AtomicU64,
+    tx_rejected: AtomicU64,
 }
 
 impl NodeService {
@@ -448,6 +456,7 @@ impl NodeService {
             peer_addrs_learned: AtomicU64::new(0),
             cover_tx_sent: AtomicU64::new(0),
             cover_tx_skipped: AtomicU64::new(0),
+            tx_rejected: AtomicU64::new(0),
         }))
     }
 
@@ -604,9 +613,7 @@ impl NodeService {
     /// Full persisted finality-halt record (reason, candidate tip hash/height,
     /// detection time), if the node is halted.
     pub fn finality_halt_record(&self) -> Option<FinalityHaltRecord> {
-        if self.finality_halt().is_none() {
-            return None;
-        }
+        let _ = self.finality_halt()?;
         self.storage
             .load_finality_halt()
             .ok()
@@ -712,6 +719,58 @@ impl NodeService {
             peers_gossiped: self.peers_gossiped.load(Ordering::Relaxed),
             peer_addrs_learned: self.peer_addrs_learned.load(Ordering::Relaxed),
         }
+    }
+
+    /// Number of transaction submissions rejected by the service (mempool
+    /// validation, duplicate/spent key image, finality halt, malformed proof,
+    /// or a stem/fluff transaction rejected on relay). Parse errors before the
+    /// service layer are not counted.
+    pub fn tx_rejected_count(&self) -> u64 {
+        self.tx_rejected.load(Ordering::Relaxed)
+    }
+
+    /// Average wall interval between consecutive active-chain blocks over the
+    /// most recent up to 20 intervals. Returns 0.0 if fewer than two blocks
+    /// exist. This is a chain-timestamp gauge; it is not used for consensus.
+    pub fn average_block_time_secs(&self) -> f64 {
+        let Ok(inner) = self.inner.lock() else {
+            return 0.0;
+        };
+        let chain = &inner.active_chain;
+        if chain.len() < 2 {
+            return 0.0;
+        }
+        let total = chain.len();
+        let intervals = (total - 1).min(20);
+        let first = total - 1 - intervals;
+        let mut sum = 0u64;
+        for pair in chain[first..].windows(2) {
+            let (Some(a), Some(b)) = (inner.blocks.get(&pair[0]), inner.blocks.get(&pair[1]))
+            else {
+                continue;
+            };
+            sum = sum.saturating_add(b.header.timestamp.saturating_sub(a.header.timestamp));
+        }
+        sum as f64 / intervals as f64
+    }
+
+    /// Interval between the tip and its parent in chain timestamps, or 0.0 if
+    /// the chain has only genesis.
+    pub fn last_block_time_secs(&self) -> f64 {
+        let Ok(inner) = self.inner.lock() else {
+            return 0.0;
+        };
+        let chain = &inner.active_chain;
+        if chain.len() < 2 {
+            return 0.0;
+        }
+        let (Some(parent), Some(tip)) = (
+            inner.blocks.get(&chain[chain.len() - 2]),
+            inner.blocks.get(&chain[chain.len() - 1]),
+        ) else {
+            return 0.0;
+        };
+        tip.header.timestamp.saturating_sub(parent.header.timestamp) as f64
     }
 
     pub fn next_difficulty_bits(&self) -> u32 {
@@ -1146,6 +1205,18 @@ impl NodeService {
         tx: Transaction,
         broadcast: bool,
     ) -> Result<Hash32, CoreError> {
+        let result = self.submit_transaction_inner(tx, broadcast);
+        if result.is_err() {
+            self.tx_rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn submit_transaction_inner(
+        &self,
+        tx: Transaction,
+        broadcast: bool,
+    ) -> Result<Hash32, CoreError> {
         let txid = tx.txid();
         {
             let mut inner = self
@@ -1444,7 +1515,11 @@ impl NodeService {
     /// persisted using the node's current wallet persistence mode. Existing
     /// wallet files are overwritten only after successful decryption and
     /// validation of the backup, so keep an export of the old wallet first.
-    pub fn wallet_import(&self, backup: &str, password: &str) -> Result<WalletImportInfo, CoreError> {
+    pub fn wallet_import(
+        &self,
+        backup: &str,
+        password: &str,
+    ) -> Result<WalletImportInfo, CoreError> {
         let restored = Wallet::decrypt_json(backup, password)?;
         let info = WalletImportInfo {
             address_count: restored.next_index(),
@@ -1685,13 +1760,11 @@ impl NodeService {
                     return Ok(None);
                 }
             };
-            let minimum = COVER_TRAFFIC_RESERVE.saturating_add(fee);
-            if scan.balance.available < minimum.saturating_add(1) {
-                self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-            let amount = scan.balance.available - minimum;
-            if amount == 0 {
+            let amount = COVER_TRAFFIC_AMOUNT;
+            let minimum = COVER_TRAFFIC_RESERVE
+                .saturating_add(fee)
+                .saturating_add(amount);
+            if scan.balance.available < minimum {
                 self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -2263,13 +2336,11 @@ impl NodeApi for NodeService {
     fn on_peer_disconnected(&self) {}
 }
 
-/// Compile-time guard module documenting that the node-level stats types live
-/// in this file (kept separate so public exports stay tidy).
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use kostacon_core::params::{FINALITY_DEPTH, INITIAL_DIFFICULTY_BITS};
+    use std::path::Path;
 
     /// Test engine: accepts any PoW (nonce ignored) with a fixed difficulty so
     /// fork-choice/finality logic can be exercised without hashing cost.
@@ -2311,7 +2382,7 @@ mod tests {
         p
     }
 
-    fn fixed_node(dir: &PathBuf) -> Arc<NodeService> {
+    fn fixed_node(dir: &Path) -> Arc<NodeService> {
         let storage =
             Arc::new(kostacon_storage::SqliteStorage::open(dir.join("chain.sqlite")).unwrap());
         let engine: Arc<dyn ConsensusEngine> = Arc::new(FixedBitsEngine);
@@ -2319,7 +2390,7 @@ mod tests {
             storage,
             engine,
             kostacon_node_genesis(),
-            dir.clone(),
+            dir.to_path_buf(),
             dir.join("wallet.json"),
             "127.0.0.1:0".into(),
         )
@@ -2415,5 +2486,140 @@ mod tests {
         drop((c, d));
         let _ = std::fs::remove_dir_all(&dir_c);
         let _ = std::fs::remove_dir_all(&dir_d);
+    }
+
+    /// INV-FINALITY-HALT persistence: a deep-reorg halt is stored in SQLite,
+    /// restored by a fresh `NodeService::open`, keeps health/ready not-ready
+    /// and continues rejecting blocks until the explicit RPC confirmation.
+    #[test]
+    fn finality_halt_survives_restart_and_needs_confirmed_reset() {
+        use kostacon_rpc::RpcBackend;
+        use serde_json::json;
+
+        let dir_a = tmp_dir("halt_restart_a");
+        let dir_b = tmp_dir("halt_restart_b");
+        let a = fixed_node(&dir_a);
+        let b = fixed_node(&dir_b);
+        let addr = Address::from_secret(
+            &kostacon_crypto::hash::random_scalar(),
+            &kostacon_crypto::hash::random_scalar(),
+        );
+        let depth = FINALITY_DEPTH as usize + 1;
+        let _ = a.mine_blocks(&addr, depth as u64).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let b_blocks = b.mine_blocks(&addr, depth as u64 + 2).unwrap();
+        let mut halted = false;
+        for h in 1..=b_blocks.len() {
+            match a.import_block(b.get_block_by_height(h as u64).unwrap()) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert!(e.to_string().contains("finality"), "{e}");
+                    halted = true;
+                    break;
+                }
+            }
+        }
+        assert!(halted, "deep fork must halt the node");
+        assert!(a.finality_halt().is_some());
+        drop(b);
+        drop(a);
+
+        // A fresh process/service sees the persisted halt and cannot mine or
+        // import its way out of it.
+        let restarted = fixed_node(&dir_a);
+        let reason = restarted
+            .finality_halt()
+            .expect("halt must be restored from SQLite after restart");
+        assert!(reason.contains("exceeds FINALITY_DEPTH"), "{reason}");
+        let record = restarted
+            .finality_halt_record()
+            .expect("persisted halt record");
+        assert!(record.detected_at > 0);
+        let backend = crate::rpc_backend::NodeRpcBackend::new(restarted.clone());
+        let (healthy, body) = backend.health();
+        assert!(!healthy, "halted node must fail liveness: {body}");
+        assert_eq!(body["finality_halt"], json!(reason));
+        let (ready, ready_body) = backend.ready();
+        assert!(!ready, "halted node must fail readiness: {ready_body}");
+        let metrics = backend.metrics();
+        assert!(metrics.contains("kostacon_finality_halted 1"), "{metrics}");
+        let status = backend
+            .call("getfinalityhalt", serde_json::json!([]))
+            .unwrap();
+        assert_eq!(status["halted"], true);
+        assert_eq!(status["finality_halt"], json!(reason));
+        assert!(status["record"]["detected_at"].is_u64());
+        let before = restarted.height();
+        assert!(restarted.mine_one(&addr).is_err());
+        let extra = restarted.get_block_by_height(before).unwrap();
+        assert!(restarted.import_block(extra).is_err());
+        assert_eq!(restarted.height(), before);
+
+        // resetfinalityhalt requires the exact phrase; wrong input is safer
+        // than a partial reset and leaves the persisted flag intact.
+        let err = backend
+            .call("resetfinalityhalt", json!(["WRONG"]))
+            .unwrap_err();
+        assert!(err.message.contains("RESET_FINALITY_HALT"), "{err:?}");
+        assert!(restarted.finality_halt().is_some());
+        let reset = backend
+            .call("resetfinalityhalt", json!([FINALITY_HALT_RESET_PHRASE]))
+            .unwrap();
+        assert_eq!(reset["reset"], true);
+        assert_eq!(reset["was_halted"], true);
+        assert!(restarted.finality_halt().is_none());
+        let cleared = backend
+            .call("getfinalityhalt", serde_json::json!([]))
+            .unwrap();
+        assert_eq!(cleared["halted"], false);
+        assert!(cleared["record"].is_null());
+        // With the halt cleared and no new invalid block, the node reports
+        // healthy and ready again.
+        assert!(backend.health().0);
+        assert!(backend.ready().0);
+        drop(backend);
+        assert!(restarted.finality_halt_record().is_none());
+        drop(restarted);
+
+        // The cleared flag also stays cleared across another restart.
+        let again = fixed_node(&dir_a);
+        assert!(
+            again.finality_halt().is_none(),
+            "confirmed reset must persist across restart"
+        );
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn rejected_transaction_counter_is_exposed_in_metrics() {
+        use kostacon_rpc::RpcBackend;
+
+        let dir = tmp_dir("tx_rejected_metric");
+        let node = fixed_node(&dir);
+        assert_eq!(node.tx_rejected_count(), 0);
+        let invalid = Transaction {
+            version: 3,
+            coinbase_height: None,
+            fee_tier: 0,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            fee_commitment: None,
+            fee_range_proof: None,
+            tx_pub_key: [0u8; 32],
+            coinbase_proof: None,
+        };
+        assert!(node.submit_transaction(invalid, false).is_err());
+        assert_eq!(node.tx_rejected_count(), 1);
+        let backend = crate::rpc_backend::NodeRpcBackend::new(node.clone());
+        let metrics = backend.metrics();
+        assert!(
+            metrics.contains("kostacon_transactions_rejected_total 1"),
+            "{metrics}"
+        );
+        assert!(metrics.contains("kostacon_block_time_seconds"));
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -32,6 +32,8 @@
 //! * `--no-encryption` explicitly opts into a plaintext development wallet
 //!   and prints a warning. Not for production or real value.
 
+#![forbid(unsafe_code)]
+
 use kostacon_core::consensus::ConsensusEngine;
 use kostacon_net::network::{NetworkConfig, NodeApi};
 use kostacon_net::transport::TransportChoice;
@@ -296,8 +298,7 @@ fn apply_setting(cli: &mut Cli, key: &str, value: &str) -> Result<(), String> {
             cli.network.dandelion.fluff_probability_percent = parse_percent_arg(key, value)?
         }
         "per_hop_fluff_probability_percent" => {
-            cli.network.dandelion.per_hop_fluff_probability_percent =
-                parse_percent_arg(key, value)?
+            cli.network.dandelion.per_hop_fluff_probability_percent = parse_percent_arg(key, value)?
         }
         "epoch_secs" => {
             let n = parse_u64_arg(key, value)?;
@@ -354,9 +355,8 @@ fn load_config_file(path: &std::path::Path, cli: &mut Cli) -> Result<(), String>
             )
         })?;
         let key = key.trim().to_ascii_lowercase().replace('-', "_");
-        apply_setting(cli, &key, value.trim()).map_err(|e| {
-            format!("config {}:{}: {e}", path.display(), idx + 1)
-        })?;
+        apply_setting(cli, &key, value.trim())
+            .map_err(|e| format!("config {}:{}: {e}", path.display(), idx + 1))?;
     }
     Ok(())
 }
@@ -403,7 +403,8 @@ fn canonical_flag(flag: &str) -> &str {
 
 fn apply_flag(cli: &mut Cli, flag: &str, value: Option<&str>) -> Result<(), String> {
     let flag = canonical_flag(flag);
-    let val = || -> Result<&str, String> { value.ok_or_else(|| format!("{flag} requires a value")) };
+    let val =
+        || -> Result<&str, String> { value.ok_or_else(|| format!("{flag} requires a value")) };
     match flag {
         "--datadir" => cli.datadir = PathBuf::from(val()?),
         "--config" => cli.config_path = Some(PathBuf::from(val()?)),
@@ -468,10 +469,8 @@ fn parse_args() -> Result<Option<Cli>, String> {
         let a = &raw[i];
         let cfg_path = if a == "--config" || a == "-c" {
             Some(raw.get(i + 1).cloned().ok_or("--config requires a value")?)
-        } else if let Some(v) = a.strip_prefix("--config=") {
-            Some(v.to_string())
         } else {
-            None
+            a.strip_prefix("--config=").map(|v| v.to_string())
         };
         if let Some(p) = cfg_path {
             let path = PathBuf::from(p);
@@ -493,7 +492,9 @@ fn parse_args() -> Result<Option<Cli>, String> {
             i += 1;
             continue;
         }
-        if VALUE_FLAGS.contains(&a.as_str()) || matches!(a.as_str(), "-d" | "-l" | "-r" | "-s" | "-a") {
+        if VALUE_FLAGS.contains(&a.as_str())
+            || matches!(a.as_str(), "-d" | "-l" | "-r" | "-s" | "-a")
+        {
             let v = raw
                 .get(i + 1)
                 .ok_or_else(|| format!("{a} requires a value"))?;
@@ -537,11 +538,17 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("migrate storage {}: {e}", db_path.display()))?;
         println!("storage migration complete: {}", db_path.display());
         println!("  archived blocks:          {}", report.archived_blocks);
-        println!("  archived transactions:    {}", report.archived_transactions);
+        println!(
+            "  archived transactions:    {}",
+            report.archived_transactions
+        );
         println!("  archived canonical rows:  {}", report.archived_canonical);
         println!("  archived outputs:         {}", report.archived_outputs);
         println!("  archived key images:      {}", report.archived_key_images);
-        println!("  archived finality halt:   {}", report.archived_finality_halt);
+        println!(
+            "  archived finality halt:   {}",
+            report.archived_finality_halt
+        );
         println!(
             "  preserved operator keys:  {}",
             if report.preserved_meta_keys.is_empty() {
@@ -588,9 +595,7 @@ fn run() -> Result<(), String> {
         );
     }
     if cli.require_mtls_admin && (cli.tls_cert.is_none() || cli.tls_client_ca.is_none()) {
-        return Err(
-            "--require-mtls-admin needs --tls-cert, --tls-key and --tls-client-ca".into(),
-        );
+        return Err("--require-mtls-admin needs --tls-cert, --tls-key and --tls-client-ca".into());
     }
     match (&cli.tls_cert, &cli.tls_key) {
         (Some(_), Some(_)) | (None, None) => {}
@@ -652,8 +657,8 @@ fn run() -> Result<(), String> {
     network_config.listen_addr = cli.listen.clone();
     network_config.seed_peers = cli.seeds.clone();
     let api: Arc<dyn NodeApi> = service.clone();
-    let network = Network::start(network_config.clone(), api)
-        .map_err(|e| format!("start P2P: {e}"))?;
+    let network =
+        Network::start(network_config.clone(), api).map_err(|e| format!("start P2P: {e}"))?;
     let p2p_addr = network.local_addr();
     service.set_network(&network);
     service.set_listen_addr(&p2p_addr.to_string());
@@ -711,7 +716,10 @@ fn run() -> Result<(), String> {
         if cli.rpc_rate_limit == 0 {
             "disabled".to_string()
         } else {
-            format!("{} req/s per IP, burst {}", cli.rpc_rate_limit, cli.rpc_burst)
+            format!(
+                "{} req/s per IP, burst {}",
+                cli.rpc_rate_limit, cli.rpc_burst
+            )
         }
     );
     println!(

@@ -1,4 +1,4 @@
-//! CLSAG linkable ring signatures (v0.2.0).
+//! CLSAG linkable ring signatures (v0.3.0; primitive domains `/v2`).
 //!
 //! Implements the Compact Linkable Spontaneous Anonymous Group signature of
 //! Goodell, Noether, RandomRun and Blue (IACR ePrint 2019/654), following the
@@ -6,7 +6,7 @@
 //!
 //! ## Relation proved
 //! Ring members are one-time output keys `P_i = x_i G` with Pedersen
-//! commitments `C_i = v_i H + y_i G` (v0.2.0 convention: value on `H`, blinding
+//! commitments `C_i = v_i H + y_i G` (value on `H`, blinding
 //! on `G`). The input publishes a re-randomized commitment
 //! `C_in = C_real + z_in G` (the wallet calls `z_in` [`sign`]'s
 //! `commitment_delta`) and key image `I = x Hp(P)`. The signer proves knowledge
@@ -30,7 +30,7 @@
 //! Signature size is `(n + 2) * 32` bytes (`c1`, `D`, one scalar `s_i` per ring
 //! member): 320 bytes for the default ring of 8, versus ~1 KB for v0.1.0 bLSAG.
 //!
-//! Ring size policy lives in consensus validation: v0.2.0 requires
+//! Ring size policy lives in consensus validation: v0.3.0 requires
 //! [`MIN_RING_SIZE`] (8) through [`MAX_RING_SIZE`] (16) members, configurable
 //! per wallet/transaction. This module accepts any ring of 2..=MAX_RING_SIZE so
 //! crypto-level tests and future policy changes do not need a new primitive.
@@ -152,7 +152,7 @@ fn round_challenge(
 }
 
 fn check_ring_size(n: usize) -> Result<(), CryptoError> {
-    if n < 2 || n > MAX_RING_SIZE {
+    if !(2..=MAX_RING_SIZE).contains(&n) {
         return Err(CryptoError::InvalidRing(format!(
             "ring size {n} outside 2..={MAX_RING_SIZE}"
         )));

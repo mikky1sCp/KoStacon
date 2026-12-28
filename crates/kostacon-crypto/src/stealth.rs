@@ -13,8 +13,8 @@
 //! spend_i    = s_i + b mod l           (only recipient can compute)
 //! blind_i    = Hs("KoStacon/blind/v2"   || shared_i || i)
 //! mask_i     = H256("KoStacon/amount/v2" || shared_i || i)[0..8]
-//! enc_amount = amount XOR mask_i       (published, 8 bytes)
-//! C_i        = amount * G + blind_i * H (published)
+//! enc_amount = amount XOR mask_i        (published, 8 bytes)
+//! C_i        = amount * H + blind_i * G (published)
 //! ```
 //!
 //! The recipient scans every output with `aR` (view key only) to recognize
@@ -139,6 +139,7 @@ fn recover_inner(
 
 /// View-key-only recognition: identifies owned outputs and decrypts amounts and
 /// blindings, but cannot derive the one-time spend key.
+#[allow(clippy::too_many_arguments)]
 pub fn recover_output_view(
     view_secret: &Scalar,
     address: &Address,
@@ -170,6 +171,7 @@ pub fn recover_output_view(
 }
 
 /// Full wallet scan: view key recognizes the output, spend key derives `x = s + b`.
+#[allow(clippy::too_many_arguments)]
 pub fn recover_output_with_spend(
     view_secret: &Scalar,
     spend_secret: &Scalar,

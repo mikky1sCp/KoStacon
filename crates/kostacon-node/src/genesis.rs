@@ -27,9 +27,9 @@ pub fn genesis_block() -> Block {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kostacon_core::consensus::Sha256Pow;
     #[cfg(feature = "pouw")]
     use kostacon_core::consensus::PouwEngine;
+    use kostacon_core::consensus::Sha256Pow;
     use kostacon_core::validation::validate_genesis;
 
     #[test]

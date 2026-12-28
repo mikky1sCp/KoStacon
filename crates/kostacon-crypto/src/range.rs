@@ -1,7 +1,8 @@
-//! Logarithmic Bulletproofs range proofs (KoStacon v0.2.0 "Bulletproofs+").
+//! Single-value Bulletproofs range proofs (KoStacon v0.3.0).
 //!
 //! Proves that a Pedersen commitment `V = v*H + gamma*G` opens to a 64-bit
 //! value `0 <= v < 2^64` without revealing `v` or `gamma`.
+//! This is one proof per commitment (not aggregated, and not Bulletproofs+).
 //!
 //! This is a real single-value Bulletproofs proof over Ristretto255:
 //! * bit commitments are compressed with a vector Pedersen commitment
@@ -22,7 +23,7 @@
 //! changing any field, commitment, or proof byte invalidates it.
 //!
 //! ## Generators and convention
-//! v0.2.0 commitments are `V = value*H + blind*G`:
+//! Commitments are `V = value*H + blind*G`:
 //! * `value_generator() = H = hash_to_point("KoStacon/generator/H/v1")`
 //! * `blind_generator() = G = RISTRETTO_BASEPOINT_POINT`
 //! * `G_i`, `H_i` are independent hash-to-point generators (`i = 0..63`).
@@ -215,7 +216,7 @@ impl RangeProofScheme for BulletproofRangeProof {
         let mut a_l = Vec::with_capacity(n);
         let mut a_r = Vec::with_capacity(n);
         for i in 0..n {
-            let bit = Scalar::from(((value >> i) & 1) as u64);
+            let bit = Scalar::from((value >> i) & 1);
             a_l.push(bit);
             a_r.push(bit - Scalar::ONE);
         }

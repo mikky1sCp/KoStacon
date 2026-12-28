@@ -1,4 +1,4 @@
-﻿//! SQLite storage contract tests (schema v3): persistence across reopen,
+//! SQLite storage contract tests (schema v3): persistence across reopen,
 //! canonical state rebuilds, reorg switching, atomic rollback of an invalid
 //! chain, explicit v2 -> v3 migration, persistent finality halt, decoy index
 //! and the extended semantic integrity check.
@@ -197,7 +197,10 @@ fn persists_blocks_canonical_outputs_key_images_and_pouw_root_across_reopen() {
     let block3 = &all[3];
     assert_eq!(block3.transactions.len(), 2);
     assert!(block3.transactions[0].is_coinbase());
-    assert_eq!(block3.transactions[1].inputs[0].key_image, point_bytes(0xAA));
+    assert_eq!(
+        block3.transactions[1].inputs[0].key_image,
+        point_bytes(0xAA)
+    );
     assert_eq!(block3.transactions[1].fee_tier, 1);
     // PoUW header field is persisted in the header JSON and the SQL column.
     assert_eq!(all[4].header.pouw_root, [0xAB; 32]);
@@ -260,7 +263,10 @@ fn schema_v1_database_is_rejected_with_explicit_migration_error() {
         Ok(_) => panic!("v0.1.0 database has no in-place migration"),
         Err(e) => e.to_string(),
     };
-    assert!(err2.contains("schema version 1"), "unexpected error: {err2}");
+    assert!(
+        err2.contains("schema version 1"),
+        "unexpected error: {err2}"
+    );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -366,10 +372,7 @@ fn schema_v2_database_requires_explicit_migration_which_archives_and_resets_chai
         err.contains("storage schema version 2"),
         "unexpected error: {err}"
     );
-    assert!(
-        err.contains("migrate_v2_to_v3"),
-        "unexpected error: {err}"
-    );
+    assert!(err.contains("migrate_v2_to_v3"), "unexpected error: {err}");
     assert!(err.contains("archive"), "unexpected error: {err}");
 
     // Explicit migration: archives v2 tables and resets chain state.
@@ -380,7 +383,9 @@ fn schema_v2_database_requires_explicit_migration_which_archives_and_resets_chai
     assert_eq!(report.archived_outputs, 1);
     assert_eq!(report.archived_key_images, 1);
     assert!(report.archived_finality_halt);
-    assert!(report.preserved_meta_keys.contains(&"operator_note".to_string()));
+    assert!(report
+        .preserved_meta_keys
+        .contains(&"operator_note".to_string()));
     assert!(!report.preserved_meta_keys.contains(&"tip_hash".to_string()));
     assert!(!report.preserved_meta_keys.contains(&"chain_id".to_string()));
 
@@ -455,14 +460,14 @@ fn schema_v2_database_requires_explicit_migration_which_archives_and_resets_chai
         .get_meta("finality_halt_v2_archive")
         .unwrap()
         .expect("archived halt record");
-    assert_eq!(serde_json::from_str::<FinalityHaltRecord>(&archived).unwrap(), halt);
+    assert_eq!(
+        serde_json::from_str::<FinalityHaltRecord>(&archived).unwrap(),
+        halt
+    );
     assert_eq!(store.check_integrity().unwrap(), "ok");
 
     // A migrated DB is a normal v3 database: it accepts a new chain.
-    let chain = branch(
-        vec![coinbase_tx(0, 40)],
-        &[(5, vec![coinbase_tx(1, 41)])],
-    );
+    let chain = branch(vec![coinbase_tx(0, 40)], &[(5, vec![coinbase_tx(1, 41)])]);
     for b in &chain {
         store.save_block(b).unwrap();
     }
@@ -471,7 +476,9 @@ fn schema_v2_database_requires_explicit_migration_which_archives_and_resets_chai
     assert_eq!(store.check_integrity().unwrap(), "ok");
 
     // Migrating twice is refused (already schema 3).
-    let err = SqliteStorage::migrate_v2_to_v3(&path).unwrap_err().to_string();
+    let err = SqliteStorage::migrate_v2_to_v3(&path)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("already at storage schema version 3"), "{err}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
@@ -493,7 +500,10 @@ fn finality_halt_is_persisted_in_its_table_and_survives_reopen() {
         assert_eq!(store.finality_halt_record().unwrap(), Some(record.clone()));
         // Mirror meta key exists for operator inspection.
         let mirror = store.get_meta("finality_halt").unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<FinalityHaltRecord>(&mirror).unwrap(), record);
+        assert_eq!(
+            serde_json::from_str::<FinalityHaltRecord>(&mirror).unwrap(),
+            record
+        );
         // Integrity check accepts a well-formed halt row.
         assert_eq!(store.check_integrity().unwrap(), "ok");
     }
@@ -849,7 +859,10 @@ fn decoy_candidates_respect_min_age_and_unlock_rules_using_the_v3_index() {
     // Total = 36 heights + 1 extra = 37.
     assert_eq!(cands.len(), 37);
     for (_, _, h) in &cands {
-        assert!(*h <= tip - DECOY_MIN_AGE_BLOCKS, "immature candidate at {h}");
+        assert!(
+            *h <= tip - DECOY_MIN_AGE_BLOCKS,
+            "immature candidate at {h}"
+        );
         assert!(tip - *h >= DECOY_MIN_AGE_BLOCKS);
     }
     assert!(cands.iter().any(|(_, _, h)| *h == 35));

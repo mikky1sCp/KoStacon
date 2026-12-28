@@ -12,8 +12,8 @@
 //! * wallet: `exportwallet`, `importwallet`, `getseed` (password-confirmed),
 //!   `getsubaddresses`, `gethistory` (JSON or CSV), `restorewallet`
 //!   (mnemonic + optional `start_height`);
-//! * finality: `resetfinalityhalt` (requires confirmation phrase
-//!   [`crate::service::FINALITY_HALT_RESET_PHRASE`]).
+//! * finality: `getfinalityhalt`, and `resetfinalityhalt` (requires the
+//!   confirmation phrase [`crate::service::FINALITY_HALT_RESET_PHRASE`]).
 //!
 //! All chain-facing responses go through [`crate::rpc_format`] which only
 //! serializes public chain data. Plaintext amounts/addresses/blindings leave
@@ -715,10 +715,11 @@ impl NodeRpcBackend {
             .service
             .wallet_reveal_seed(password.as_deref(), confirmation.as_deref())
             .map_err(map_core_error)?;
-        let mut obj = match serde_json::to_value(&reveal).map_err(|e| RpcError::server(e.to_string()))? {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
+        let mut obj =
+            match serde_json::to_value(&reveal).map_err(|e| RpcError::server(e.to_string()))? {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
         obj.insert(
             "warning".into(),
             json!("the seed/mnemonic is a bearer secret: anyone who obtains it can spend all funds; never share or log it"),
@@ -769,8 +770,13 @@ impl NodeRpcBackend {
             _ => None,
         }
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| RpcError::invalid_params("exportwallet requires a backup password string"))?;
-        let backup = self.service.wallet_export(password).map_err(map_core_error)?;
+        .ok_or_else(|| {
+            RpcError::invalid_params("exportwallet requires a backup password string")
+        })?;
+        let backup = self
+            .service
+            .wallet_export(password)
+            .map_err(map_core_error)?;
         let p = kostacon_wallet::Argon2Params::default_v3();
         Ok(json!({
             "format": "kostacon-wallet-encrypted-v3",
@@ -795,9 +801,9 @@ impl NodeRpcBackend {
             ),
             _ => (None, None),
         };
-        let backup = backup
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| RpcError::invalid_params("importwallet requires the encrypted backup string"))?;
+        let backup = backup.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            RpcError::invalid_params("importwallet requires the encrypted backup string")
+        })?;
         let password = password
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("importwallet requires the backup password"))?;
@@ -838,9 +844,9 @@ impl NodeRpcBackend {
             Value::String(s) => (Some(s.as_str()), "", 0u64),
             _ => (None, "", 0u64),
         };
-        let mnemonic = mnemonic
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| RpcError::invalid_params("restorewallet requires a BIP39 mnemonic string"))?;
+        let mnemonic = mnemonic.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            RpcError::invalid_params("restorewallet requires a BIP39 mnemonic string")
+        })?;
         let fingerprint = self
             .service
             .wallet_restore_from_mnemonic_at(mnemonic, passphrase, start_height)
@@ -1182,6 +1188,21 @@ impl NodeRpcBackend {
             "kostacon_finality_halted {}\n",
             if health.is_some() { 1 } else { 0 }
         ));
+        out.push_str("# HELP kostacon_block_time_seconds Average inter-block timestamp interval over the last up to 20 active-chain intervals (0 when unknown; not a consensus input).\n# TYPE kostacon_block_time_seconds gauge\n");
+        out.push_str(&format!(
+            "kostacon_block_time_seconds {:.3}\n",
+            self.service.average_block_time_secs()
+        ));
+        out.push_str("# HELP kostacon_last_block_time_seconds Timestamp interval between the active tip and its parent (0 when unknown).\n# TYPE kostacon_last_block_time_seconds gauge\n");
+        out.push_str(&format!(
+            "kostacon_last_block_time_seconds {:.3}\n",
+            self.service.last_block_time_secs()
+        ));
+        out.push_str("# HELP kostacon_transactions_rejected_total Transaction submissions rejected by service validation or relay admission.\n# TYPE kostacon_transactions_rejected_total counter\n");
+        out.push_str(&format!(
+            "kostacon_transactions_rejected_total {}\n",
+            self.service.tx_rejected_count()
+        ));
         out.push_str("# HELP kostacon_uptime_seconds Node process uptime.\n# TYPE kostacon_uptime_seconds gauge\n");
         out.push_str(&format!(
             "kostacon_uptime_seconds {}\n",
@@ -1391,9 +1412,7 @@ impl NodeRpcBackend {
             }
         ));
         out.push_str("# HELP kostacon_cover_traffic_sent_total Cover-traffic self-transfer transactions emitted.\n# TYPE kostacon_cover_traffic_sent_total counter\n");
-        out.push_str(&format!(
-            "kostacon_cover_traffic_sent_total {cover_sent}\n"
-        ));
+        out.push_str(&format!("kostacon_cover_traffic_sent_total {cover_sent}\n"));
         out.push_str("# HELP kostacon_cover_traffic_skipped_total Cover-traffic ticks skipped (disabled, reserve, immature outputs, halted).\n# TYPE kostacon_cover_traffic_skipped_total counter\n");
         out.push_str(&format!(
             "kostacon_cover_traffic_skipped_total {cover_skipped}\n"
@@ -1432,7 +1451,7 @@ impl NodeRpcBackend {
             ],
             "v3_additions": [
                 "exportwallet", "importwallet", "getseed", "getsubaddresses",
-                "gethistory", "restorewallet", "resetfinalityhalt"
+                "gethistory", "restorewallet", "getfinalityhalt", "resetfinalityhalt"
             ],
             "units": "amounts are atomic u64; 1 KST = 100000000 atomic",
             "privacy": "on-chain RPC responses never include plaintext amounts, addresses, or keys",
@@ -1668,6 +1687,14 @@ impl RpcBackend for NodeRpcBackend {
             "getready" => Ok(self.ready_body().1),
             "getmetrics" => {
                 Ok(json!({"format": "prometheus_text", "content": self.metrics_text()}))
+            }
+            "getfinalityhalt" => {
+                let reason = self.service.finality_halt();
+                Ok(json!({
+                    "halted": reason.is_some(),
+                    "finality_halt": reason,
+                    "record": self.service.finality_halt_record(),
+                }))
             }
             "resetfinalityhalt" => self.handle_resetfinalityhalt(&params),
             "getseed" => self.handle_getseed(&params),

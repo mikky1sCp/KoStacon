@@ -1,4 +1,4 @@
-﻿//! Pluggable P2P transport (v0.3.0).
+//! Pluggable P2P transport (v0.3.0).
 //!
 //! The network layer never touches `TcpStream` directly; it talks to a
 //! [`Transport`], which binds a listening endpoint and dials peers. Two
@@ -176,7 +176,9 @@ impl TcpTransport {
     fn dial_tcp(addr: &str, timeout: Duration) -> io::Result<Box<dyn Connection>> {
         let addrs: Vec<SocketAddr> = addr
             .to_socket_addrs()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("resolve {addr}: {e}")))?
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("resolve {addr}: {e}"))
+            })?
             .collect();
         if addrs.is_empty() {
             return Err(io::Error::new(
@@ -591,7 +593,10 @@ mod tests {
             .err()
             .expect("tcp transport must refuse onion addresses")
             .to_string();
-        assert!(err.contains("onion peer addresses require the `tor` transport"), "{err}");
+        assert!(
+            err.contains("onion peer addresses require the `tor` transport"),
+            "{err}"
+        );
         assert_eq!(TcpTransport.name(), "tcp");
         assert!(!TcpTransport.supports_onion());
     }
@@ -615,16 +620,13 @@ mod tests {
                 }
             }
         });
-        let mut client = TcpTransport
-            .dial(&addr, Duration::from_secs(5))
-            .unwrap();
+        let mut client = TcpTransport.dial(&addr, Duration::from_secs(5)).unwrap();
         client.write_all(b"ping").unwrap();
         let mut buf = [0u8; 4];
         client.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ping");
         handle.join().unwrap();
     }
-
 
     #[cfg(feature = "tor")]
     #[test]
