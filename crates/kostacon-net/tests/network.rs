@@ -24,7 +24,7 @@ impl NodeApi for MockApi {
             height: 0,
             tip: [0u8; 32],
             listen_addr: None,
-            agent: "mock-node/0.2.0".into(),
+            agent: "mock-node/0.3.0".into(),
         }
     }
 
@@ -263,4 +263,230 @@ fn discovered_peer_pool_is_bounded_and_deduplicated() {
         "pool stays full and deduplicated"
     );
     net.shutdown();
+}
+
+#[test]
+fn dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers() {
+    // Two honest peers so the client has outbound connections.
+    let (p1, p1_seen) = start(CHAIN, cfg(vec![]));
+    let (p2, p2_seen) = start(CHAIN, cfg(vec![]));
+    let mut c = cfg(vec![p1.local_addr().to_string(), p2.local_addr().to_string()]);
+    c.dandelion.stem_hops = 2;
+    c.dandelion.fluff_probability_percent = 0; // always originate on the stem
+    c.dandelion.per_hop_fluff_probability_percent = 0;
+    c.dandelion.epoch_blocks = 5;
+    let (client, _seen) = start(CHAIN, c);
+    assert!(wait_for(
+        || client.stats().outbound_peers == 2,
+        Duration::from_secs(5)
+    ));
+    let stats = client.stats();
+    assert_eq!(stats.dandelion_epoch, 0);
+    assert_eq!(stats.epoch_blocks, 5);
+    assert_eq!(stats.per_hop_fluff_probability_percent, 0);
+
+    // Observing 4 new blocks does not rotate; the 5th does.
+    client.note_block_height(4);
+    assert_eq!(client.current_epoch(), 0);
+    client.note_block_height(5);
+    assert_eq!(client.current_epoch(), 1);
+    assert_eq!(client.stats().epoch_rotations, 1);
+    let stem_peers = client.epoch_stem_peers();
+    assert_eq!(stem_peers.len(), 2, "epoch snapshot must hold both outbound peers");
+    // Without new blocks, re-noting the same height does not rotate again.
+    client.note_block_height(5);
+    assert_eq!(client.current_epoch(), 1);
+    // Observing 5 more blocks rotates to epoch 2.
+    client.note_block_height(10);
+    assert_eq!(client.current_epoch(), 2);
+    assert_eq!(client.stats().epoch_rotations, 2);
+
+    // Force rotation is deterministic in epoch number.
+    client.force_epoch_rotation(11);
+    assert_eq!(client.current_epoch(), 3);
+
+    // A locally originated tx goes to exactly one stem peer as StemTx, and the
+    // chosen peer is part of the epoch stem set.
+    let tx = dummy_tx(1);
+    let fluffed = client.relay_transaction(&tx, true);
+    assert!(!fluffed, "p_fluff/origin-fluff are 0 and peers exist -> stem phase");
+    let target = client
+        .pick_stem_forward(&tx.txid(), None)
+        .expect("a stem peer must be selected");
+    assert!(client.epoch_stem_peers().contains(&target));
+    let seen_stem = |seen: &Arc<Mutex<Vec<(u64, Message)>>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| matches!(m, Message::StemTx { hops: 0, tx: t } if t.txid() == tx.txid()))
+    };
+    assert!(
+        wait_for(
+            || seen_stem(&p1_seen) ^ seen_stem(&p2_seen),
+            Duration::from_secs(5)
+        ),
+        "exactly one peer must receive StemTx(hops=0)"
+    );
+    assert_eq!(client.stats().stem_sent, 1);
+    assert_eq!(client.stats().fluff_sent, 0);
+    for n in [client, p1, p2] {
+        n.shutdown();
+    }
+}
+
+#[test]
+fn per_hop_fluff_probability_one_hundred_always_fluffs_and_zero_never_does() {
+    let p1 = start(CHAIN, cfg(vec![])).0;
+    let mut c = cfg(vec![p1.local_addr().to_string()]);
+    c.dandelion.per_hop_fluff_probability_percent = 100;
+    let (client, _seen) = start(CHAIN, c);
+    assert!(wait_for(
+        || client.stats().outbound_peers == 1,
+        Duration::from_secs(5)
+    ));
+    let before = client.stats().hop_fluffs;
+    for _ in 0..8 {
+        // 100% per-hop fluff always returns true and increments hop_fluffs.
+        assert!(client.should_fluff_at_hop());
+    }
+    assert_eq!(client.stats().hop_fluffs, before + 8);
+    // Non-local relay respects per-hop fluff (100%) and broadcasts as fluff.
+    let tx = dummy_tx(2);
+    assert!(client.relay_transaction(&tx, false));
+    assert_eq!(client.stats().fluff_sent, 1);
+
+    let mut c2 = cfg(vec![p1.local_addr().to_string()]);
+    c2.dandelion.per_hop_fluff_probability_percent = 0;
+    let (client2, _seen2) = start(CHAIN, c2);
+    assert!(wait_for(
+        || client2.stats().outbound_peers == 1,
+        Duration::from_secs(5)
+    ));
+    for _ in 0..8 {
+        assert!(!client2.should_fluff_at_hop());
+    }
+    assert_eq!(client2.stats().hop_fluffs, 0);
+    for n in [client2, client, p1] {
+        n.shutdown();
+    }
+}
+
+#[test]
+fn default_config_disables_cover_traffic_and_uses_tcp() {
+    let c = NetworkConfig::default();
+    assert_eq!(c.transport, kostacon_net::TransportChoice::Tcp);
+    assert_eq!(c.dandelion.epoch_secs, 600);
+    assert_eq!(c.dandelion.epoch_blocks, 300);
+    assert_eq!(c.dandelion.per_hop_fluff_probability_percent, 10);
+    let (net, _seen) = start(CHAIN, cfg(vec![]));
+    assert_eq!(net.transport_name(), "tcp");
+    assert_eq!(net.stats().transport, "tcp");
+    // Onion gossip is rejected on plain TCP.
+    let onion = format!("{}.onion:18080", "a".repeat(56));
+    assert_eq!(net.add_peer_candidates(vec![onion]), 0);
+    // Requesting Tor without the feature fails explicitly at start.
+    let mut t = cfg(vec![]);
+    t.transport = kostacon_net::TransportChoice::Tor {
+        proxy_addr: "127.0.0.1:9050".into(),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let api: Arc<dyn NodeApi> = Arc::new(MockApi {
+        chain_id: CHAIN,
+        protocol: P2P_PROTOCOL_VERSION,
+        seen,
+    });
+    let res = Network::start(t, api);
+    #[cfg(not(feature = "tor"))]
+    assert!(res.is_err(), "tor transport must be refused without the feature");
+    #[cfg(feature = "tor")]
+    {
+        // With the feature it starts (the proxy is dialled lazily).
+        assert!(res.is_ok());
+        res.unwrap().shutdown();
+    }
+    net.shutdown();
+}
+
+fn dummy_tx(nonce: u8) -> kostacon_core::types::Transaction {
+    use kostacon_core::types::Transaction;
+    Transaction {
+        version: kostacon_core::params::TX_VERSION,
+        coinbase_height: None,
+        fee_tier: nonce,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        fee_commitment: None,
+        fee_range_proof: None,
+        tx_pub_key: [nonce; 32],
+        coinbase_proof: None,
+    }
+}
+
+#[cfg(feature = "tor")]
+#[test]
+fn tor_transport_bootstraps_and_connects_to_onion_seed_through_mock_socks5() {
+    use kostacon_net::transport::testing::MockSocks5;
+    use kostacon_net::{TorTransport, Transport, TransportChoice};
+
+    // Server listens on loopback TCP; the mock SOCKS5 proxy maps an .onion
+    // address to that listener, mimicking a Tor hidden service.
+    let server = start(CHAIN, cfg(vec![])).0;
+    let server_addr = server.local_addr();
+    let mock = MockSocks5::start(Some(server_addr));
+    let tor = Arc::new(TorTransport::new(&mock.addr.to_string()).unwrap());
+    assert!(tor.supports_onion());
+    assert_eq!(tor.name(), "tor");
+
+    let onion_host = format!("{}.onion", "d".repeat(56));
+    let onion_addr = format!("{onion_host}:18080");
+    let mut c = cfg(vec![onion_addr.clone()]);
+    c.transport = TransportChoice::Tor {
+        proxy_addr: mock.addr.to_string(),
+    };
+    // start_with_transport with the real TorTransport (same code path as
+    // `Network::start` with TransportChoice::Tor).
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let api: Arc<dyn NodeApi> = Arc::new(MockApi {
+        chain_id: CHAIN,
+        protocol: P2P_PROTOCOL_VERSION,
+        seen,
+    });
+    let client = Network::start_with_transport(c.clone(), api, tor.clone()).unwrap();
+    assert_eq!(client.transport_name(), "tor");
+    assert!(
+        wait_for(
+            || client.peer_count() == 1 && server.peer_count() == 1,
+            Duration::from_secs(8)
+        ),
+        "client did not connect to onion seed through mock SOCKS5: client={:?} server={:?}",
+        client.stats(),
+        server.stats()
+    );
+    let reqs = mock.requests.lock().unwrap().clone();
+    assert!(
+        reqs.iter().any(|(h, p)| h == &onion_host && *p == 18080),
+        "SOCKS5 CONNECT must carry the .onion host and port: {reqs:?}"
+    );
+    // Gossiped .onion peers are accepted by the Tor transport...
+    let other_onion = format!("{}.onion:18081", "e".repeat(56));
+    assert_eq!(client.add_peer_candidates(vec![other_onion]), 1);
+
+    // ...and `Network::start` with TransportChoice::Tor uses the same TorTransport.
+    let api2: Arc<dyn NodeApi> = Arc::new(MockApi {
+        chain_id: CHAIN,
+        protocol: P2P_PROTOCOL_VERSION,
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    c.seed_peers = vec![onion_addr];
+    c.max_outbound = 2;
+    let client2 = Network::start(c, api2).expect("tor transport via config");
+    assert_eq!(client2.transport_name(), "tor");
+    assert!(wait_for(
+        || client2.peer_count() == 1,
+        Duration::from_secs(8)
+    ));
+
+    client2.shutdown();
+    client.shutdown();
+    server.shutdown();
 }

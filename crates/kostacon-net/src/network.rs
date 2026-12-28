@@ -1,51 +1,69 @@
-//! TCP P2P network (v0.2.0): handshake, peer registry, headers-first sync
-//! support, Dandelion++ relay, peer discovery and eclipse protections.
+﻿//! P2P network (v0.3.0): pluggable transport (TCP default, Tor via local
+//! SOCKS5 proxy behind the `tor` feature), handshake, peer registry,
+//! headers-first sync support, epoch-based Dandelion++ relay with per-hop
+//! fluffing, SPV proof serving hook and eclipse protections.
 //!
-//! Transport is standard library TCP with length-prefixed JSON frames from
-//! [`crate::protocol`]. The node supplies a [`NodeApi`] callback implementation;
-//! the network never touches chain state directly.
+//! The node supplies a [`NodeApi`] callback implementation; the network never
+//! touches chain state directly. Onion addresses, when the transport supports
+//! them, are handled by [`crate::transport`].
 //!
 //! ## Sync model (headers-first)
 //! 1. Peers exchange `Version` (protocol, chain id, height, tip). A mismatched
 //!    chain id or protocol version disconnects immediately.
 //! 2. A node behind its peer requests `GetHeaders(from_height)` and receives up
-//!    to `limit` headers. The node validates continuity, PoW and expected
-//!    difficulty over the header chain *before* asking for bodies, then fetches
-//!    the missing blocks (`GetBlocks` for an extension of its active tip, or
-//!    `GetBlock` by hash for side branches/forks).
+//!    to `limit` headers. The node service validates continuity, PoW/PoUW and
+//!    expected difficulty over the header chain *before* asking for bodies,
+//!    then fetches the missing blocks (`GetBlocks` for an extension of its
+//!    active tip, or `GetBlock` by hash for side branches/forks).
 //! 3. Unknown parents are requested by hash (`GetBlock`); orphan blocks are
 //!    queued by the node service until their parent connects.
 //! 4. New blocks are announced/broadcast with `NewBlock`.
 //!
-//! ## Dandelion++ transaction relay
-//! * Origin: with probability `fluff_probability_percent` (or when no outbound
-//!   peer exists, or when disabled) the transaction is sent directly to every
-//!   peer as `FluffTx`. Otherwise a single random outbound peer receives
-//!   `StemTx { tx, hops: 0 }`.
-//! * Stem: the node service forwards `StemTx` to another random outbound peer
-//!   (excluding the peer it came from) increasing `hops`, until `hops` reaches
-//!   `stem_hops` or no other stem peer exists. Then the transaction is
-//!   broadcast as `FluffTx`.
-//! * Fluff: ordinary diffusion; nodes relay each fluffed transaction id once.
+//! ## Dandelion++ with epochs (v0.3.0)
+//! * Every node rotates its stem epoch when `epoch_secs` (default 600 s) have
+//!   elapsed or `epoch_blocks` (default 300) blocks were observed since the
+//!   previous rotation (the node calls [`Network::note_block_height`] whenever
+//!   its active tip advances). At rotation a fresh stem peer set is drawn from
+//!   the current outbound peers with a per-process random salt.
+//! * Origin: a local transaction is fluffed immediately with probability
+//!   `fluff_probability_percent` (default 10%); otherwise it is sent as
+//!   `StemTx { tx, hops: 0 }` to one peer from the epoch stem set (selected
+//!   deterministically from the txid and epoch).
+//! * Stem: the node service examines each hop. With per-hop probability
+//!   `per_hop_fluff_probability_percent` (p_fluff, default 10% = 0.1) or when
+//!   `hops >= stem_hops` or no other stem peer exists, the transaction is
+//!   fluffed (`FluffTx` broadcast). Otherwise it is forwarded to another peer
+//!   from the epoch stem set, excluding the peer it came from.
+//! * Fluff: ordinary diffusion; nodes relay each fluffed txid once.
+//!
+//! ## Privacy-preserving logging
+//! The network emits only rate-limited aggregate summaries (peer counts,
+//! epoch, stem/fluff counters, rejection counts). Peer addresses, IPs and txids
+//! are never written to logs.
 //!
 //! ## Eclipse protections
 //! * `max_outbound` / `max_inbound` connection caps;
 //! * `max_outbound_per_ip`: outbound slots per remote IP address, so one host
-//!   cannot fill the entire outbound peer table;
-//! * configured `seed_peers` are anchor peers retried forever, while discovered
-//!   peers are kept in a bounded candidate pool that is only used for extra
-//!   outbound slots;
+//!   cannot fill the entire outbound peer table (`.onion` peers are distinct
+//!   identities and are deduplicated by full address);
+//! * configured `seed_peers` are anchor peers retried forever (may be
+//!   `.onion:port` when the Tor transport is active), while discovered peers
+//!   are kept in a bounded candidate pool that is only used for extra outbound
+//!   slots;
 //! * peer addresses are only ever dialled after they pass the same per-IP and
 //!   outbound socket limits (no unsolicited inbound slot guarantees).
 
 use crate::protocol::{encode_frame, FrameReader, Message, VersionMessage};
+use crate::transport::{
+    is_onion_host, is_valid_peer_addr, split_host_port, TcpTransport, Transport, TransportChoice,
+};
 use kostacon_core::params::P2P_PROTOCOL_VERSION;
 use kostacon_core::types::Transaction;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -54,7 +72,7 @@ use std::time::{Duration, Instant};
 /// Maximum number of discovered (gossiped) peer candidates kept in memory.
 pub const MAX_DISCOVERED_PEERS: usize = 64;
 
-/// Dandelion++ relay configuration.
+/// Dandelion++ relay configuration (v0.3.0: epochs + per-hop p_fluff).
 #[derive(Clone, Debug)]
 pub struct DandelionConfig {
     /// Master switch. Even when disabled, `StemTx`/`FluffTx` messages are
@@ -65,6 +83,13 @@ pub struct DandelionConfig {
     /// Probability (0..=100) that a locally originated transaction skips the
     /// stem phase and is fluffed immediately.
     pub fluff_probability_percent: u8,
+    /// Per-hop fluff probability `p_fluff` (0..=100). Default 10 = 0.1.
+    pub per_hop_fluff_probability_percent: u8,
+    /// Maximum length of a Dandelion++ epoch in seconds (default 600 = 10 min).
+    pub epoch_secs: u64,
+    /// Maximum number of observed blocks in a Dandelion++ epoch (default 300).
+    /// A value of 0 disables height-based rotation.
+    pub epoch_blocks: u64,
 }
 
 impl Default for DandelionConfig {
@@ -73,6 +98,9 @@ impl Default for DandelionConfig {
             enabled: true,
             stem_hops: 4,
             fluff_probability_percent: 10,
+            per_hop_fluff_probability_percent: 10,
+            epoch_secs: 600,
+            epoch_blocks: 300,
         }
     }
 }
@@ -92,6 +120,8 @@ pub struct NetworkConfig {
     /// Maximum outbound connections to one remote IP address.
     pub max_outbound_per_ip: usize,
     pub dandelion: DandelionConfig,
+    /// `Tcp` (default) or `Tor { proxy_addr }` (requires the `tor` feature).
+    pub transport: TransportChoice,
 }
 
 impl Default for NetworkConfig {
@@ -103,6 +133,7 @@ impl Default for NetworkConfig {
             max_inbound: 64,
             max_outbound_per_ip: 4,
             dandelion: DandelionConfig::default(),
+            transport: TransportChoice::Tcp,
         }
     }
 }
@@ -123,6 +154,22 @@ pub struct NetworkStats {
     pub max_inbound: usize,
     pub max_outbound_per_ip: usize,
     pub stem_hops: u8,
+    /// Active transport name (`"tcp"` or `"tor"`).
+    pub transport: String,
+    /// Current Dandelion++ epoch number.
+    pub dandelion_epoch: u64,
+    /// Total number of epoch rotations performed by this node.
+    pub epoch_rotations: u64,
+    /// Configured epoch length in seconds.
+    pub epoch_secs: u64,
+    /// Configured epoch length in blocks.
+    pub epoch_blocks: u64,
+    /// Per-hop fluff probability (percent).
+    pub per_hop_fluff_probability_percent: u8,
+    /// Times a stem transaction was fluffed at an intermediate hop.
+    pub hop_fluffs: u64,
+    /// Handshake failures observed by this node (aggregate counter).
+    pub handshake_failures: u64,
 }
 
 /// Callback interface implemented by the node service.
@@ -139,7 +186,7 @@ pub trait NodeApi: Send + Sync {
     fn on_message(&self, message: Message) -> Vec<Message>;
 
     /// Peer-aware message callback. `peer_id` can be passed to
-    /// [`Network::send_to`], [`Network::pick_outbound_except`] and
+    /// [`Network::send_to`], [`Network::pick_stem_forward`] and
     /// [`Network::broadcast_except`] for Dandelion++ stem forwarding. The
     /// default delegates to [`NodeApi::on_message`], so simple implementations
     /// remain source-compatible.
@@ -167,7 +214,7 @@ struct PeerHandle {
     height: AtomicU64,
     tip: Mutex<[u8; 32]>,
     outbound: bool,
-    writer: Mutex<TcpStream>,
+    writer: Mutex<Box<dyn crate::transport::Connection>>,
 }
 
 impl PeerHandle {
@@ -175,7 +222,8 @@ impl PeerHandle {
         let Ok(mut w) = self.writer.lock() else {
             return false;
         };
-        write_frame_nb(&mut *w, msg, Instant::now() + WRITE_TIMEOUT).is_ok()
+        let conn: &mut dyn crate::transport::Connection = &mut **w;
+        write_frame_nb(conn, msg, Instant::now() + WRITE_TIMEOUT).is_ok()
     }
 
     fn info(&self) -> PeerInfo {
@@ -228,16 +276,51 @@ fn hex32(bytes: &[u8; 32]) -> String {
     s
 }
 
-/// Resolve `addr` to the first IP address, if possible.
+/// Resolve `addr` to the first IP address, if possible. `.onion` hosts have no
+/// IP identity (returns `None`).
 fn ip_of(addr: &str) -> Option<IpAddr> {
+    if let Some((host, _)) = split_host_port(addr) {
+        if is_onion_host(&host) {
+            return None;
+        }
+    }
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return Some(sa.ip());
     }
     addr.to_socket_addrs().ok()?.next().map(|sa| sa.ip())
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn shuffle_ids(ids: &mut [u64], seed: u64) {
+    let mut s = seed;
+    for i in (1..ids.len()).rev() {
+        s = splitmix64(s);
+        let j = (s % (i as u64 + 1)) as usize;
+        ids.swap(i, j);
+    }
+}
+
+/// Mutable Dandelion++ epoch state, guarded by a mutex on `Network`.
+struct EpochState {
+    epoch: u64,
+    started: Instant,
+    anchor_height: u64,
+    /// Outbound peer ids selected for this epoch, in preference order.
+    stem_peers: Vec<u64>,
+    /// Per-process random salt so epoch peer selection is unpredictable.
+    salt: u64,
+}
+
 pub struct Network {
     handler: Arc<dyn NodeApi>,
+    transport: Arc<dyn Transport>,
     local_addr: SocketAddr,
     seed_peers: Vec<String>,
     discovered: Mutex<Vec<String>>,
@@ -245,10 +328,12 @@ pub struct Network {
     max_inbound: usize,
     max_outbound_per_ip: usize,
     dandelion: DandelionConfig,
+    epoch: Mutex<EpochState>,
+    blocks_observed: AtomicU64,
     peers: Mutex<HashMap<u64, Arc<PeerHandle>>>,
-    /// Outbound dials whose TCP connection is open but whose handshake has not
-    /// completed yet. They consume a slot (and a per-IP slot) immediately so a
-    /// single dial pass cannot exceed `max_outbound` / `max_outbound_per_ip`.
+    /// Outbound dials whose transport connection is open but whose handshake
+    /// has not completed yet. They consume a slot (and a per-IP slot)
+    /// immediately so a single dial pass cannot exceed the limits.
     pending_outbound: Mutex<Vec<String>>,
     /// Accepted inbound connections still in the handshake phase. They count
     /// against `max_inbound` from the moment they are accepted.
@@ -263,16 +348,37 @@ pub struct Network {
     discovered_peers_total: AtomicU64,
     stem_sent: AtomicU64,
     fluff_sent: AtomicU64,
+    epoch_rotations: AtomicU64,
+    hop_fluffs: AtomicU64,
+    handshake_failures: AtomicU64,
 }
 
 impl Network {
+    /// Start a network with the transport selected by `config.transport`.
     pub fn start(config: NetworkConfig, handler: Arc<dyn NodeApi>) -> Result<Arc<Network>, String> {
-        let listener = TcpListener::bind(&config.listen_addr)
+        let transport = build_transport(&config.transport)?;
+        Self::start_with_transport(config, handler, transport)
+    }
+
+    /// Start a network with an explicit [`Transport`] (used by tests with mock
+    /// proxies or custom transports). `config.transport` is ignored here; the
+    /// supplied transport determines `name()` and `.onion` support.
+    pub fn start_with_transport(
+        config: NetworkConfig,
+        handler: Arc<dyn NodeApi>,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Arc<Network>, String> {
+        let listener = transport
+            .bind(&config.listen_addr)
             .map_err(|e| format!("bind P2P {}: {e}", config.listen_addr))?;
-        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let local_addr: SocketAddr = listener
+            .local_addr_string()
+            .map_err(|e| e.to_string())?
+            .parse()
+            .map_err(|e| format!("transport returned a non-TCP listen address: {e}"))?;
         let net = Arc::new(Network {
             handler,
+            transport,
             local_addr,
             seed_peers: config.seed_peers,
             discovered: Mutex::new(Vec::new()),
@@ -280,6 +386,14 @@ impl Network {
             max_inbound: config.max_inbound,
             max_outbound_per_ip: config.max_outbound_per_ip.max(1),
             dandelion: config.dandelion,
+            epoch: Mutex::new(EpochState {
+                epoch: 0,
+                started: Instant::now(),
+                anchor_height: 0,
+                stem_peers: Vec::new(),
+                salt: rand::thread_rng().gen::<u64>(),
+            }),
+            blocks_observed: AtomicU64::new(0),
             peers: Mutex::new(HashMap::new()),
             pending_outbound: Mutex::new(Vec::new()),
             pending_inbound: AtomicU64::new(0),
@@ -293,6 +407,9 @@ impl Network {
             discovered_peers_total: AtomicU64::new(0),
             stem_sent: AtomicU64::new(0),
             fluff_sent: AtomicU64::new(0),
+            epoch_rotations: AtomicU64::new(0),
+            hop_fluffs: AtomicU64::new(0),
+            handshake_failures: AtomicU64::new(0),
         });
 
         // Accept loop.
@@ -305,7 +422,7 @@ impl Network {
                         break;
                     }
                     match listener.accept() {
-                        Ok((stream, peer_addr)) => {
+                        Ok(Some((conn, peer_addr))) => {
                             let inbound = net_acc
                                 .peers
                                 .lock()
@@ -318,19 +435,15 @@ impl Network {
                                 net_acc
                                     .inbound_rejected_limit
                                     .fetch_add(1, Ordering::Relaxed);
-                                eprintln!(
-                                    "[p2p] reject inbound {peer_addr}: inbound limit {} reached",
-                                    net_acc.max_inbound
-                                );
-                                drop(stream);
+                                drop(conn);
                                 continue;
                             }
                             // Reserve the slot before the handshake starts; the
                             // connection thread releases it via `ConnGuard`.
                             net_acc.pending_inbound.fetch_add(1, Ordering::SeqCst);
-                            net_acc.spawn_connection(stream, peer_addr.to_string(), false);
+                            net_acc.spawn_connection(conn, peer_addr, false);
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        Ok(None) => {
                             thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => break,
@@ -342,13 +455,19 @@ impl Network {
 
         // Connector / periodic peer maintenance loop. Always runs so discovered
         // peers received via `GetPeers`/`Peers` can be dialled even when no
-        // seeds were configured.
+        // seeds were configured, and rotates Dandelion++ epochs.
         {
             let net_conn = net.clone();
             let shutdown = net.shutdown.clone();
             let handle = thread::spawn(move || {
+                let mut last_summary = Instant::now();
                 while !shutdown.load(Ordering::SeqCst) {
                     net_conn.dial_candidates();
+                    net_conn.rotate_if_needed(net_conn.blocks_observed.load(Ordering::Relaxed));
+                    if last_summary.elapsed() >= SUMMARY_INTERVAL {
+                        last_summary = Instant::now();
+                        net_conn.log_aggregate_summary();
+                    }
                     // Short sleeps keep shutdown responsive.
                     let started = Instant::now();
                     while started.elapsed() < Duration::from_millis(200) {
@@ -363,6 +482,26 @@ impl Network {
         }
 
         Ok(net)
+    }
+
+    /// One aggregated P2P summary line; never includes addresses or txids.
+    fn log_aggregate_summary(&self) {
+        let stats = self.stats();
+        eprintln!(
+            "[p2p] summary transport={} peers={} outbound={} inbound={} epoch={} stem_sent={} fluff_sent={} hop_fluffs={} rejects={} handshake_failures={}",
+            stats.transport,
+            stats.outbound_peers + stats.inbound_peers,
+            stats.outbound_peers,
+            stats.inbound_peers,
+            stats.dandelion_epoch,
+            stats.stem_sent,
+            stats.fluff_sent,
+            stats.hop_fluffs,
+            stats.outbound_rejected_limit
+                + stats.outbound_rejected_per_ip
+                + stats.inbound_rejected_limit,
+            stats.handshake_failures
+        );
     }
 
     /// Try to fill free outbound slots from anchor seeds first, then discovered
@@ -399,6 +538,8 @@ impl Network {
                             .count()
                             + pending.iter().filter(|p| ip_of(p) == Some(ip)).count()
                     }
+                    // `.onion` peers are distinct identities and are deduplicated
+                    // by full address in `already`; the per-IP cap does not apply.
                     None => 0,
                 };
                 (outbound.len() + pending.len(), already, same_ip)
@@ -415,7 +556,7 @@ impl Network {
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if let Some(stream) = connect_with_timeout(&cand, Duration::from_millis(800)) {
+            if let Ok(stream) = self.transport.dial(&cand, Duration::from_millis(800)) {
                 // Reserve the slot before the handshake thread starts.
                 if let Ok(mut pending) = self.pending_outbound.lock() {
                     pending.push(cand.clone());
@@ -429,13 +570,26 @@ impl Network {
         self.local_addr
     }
 
+    pub fn transport_name(&self) -> &'static str {
+        self.transport.name()
+    }
+
+    pub fn transport(&self) -> Arc<dyn Transport> {
+        self.transport.clone()
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
-    fn spawn_connection(self: &Arc<Self>, stream: TcpStream, remote_hint: String, outbound: bool) {
-        let _ = stream.set_nodelay(true);
-        let Ok(write_stream) = stream.try_clone() else {
+    fn spawn_connection(
+        self: &Arc<Self>,
+        conn: Box<dyn crate::transport::Connection>,
+        remote_hint: String,
+        outbound: bool,
+    ) {
+        let _ = conn.set_nodelay(true);
+        let Ok(write_stream) = conn.try_clone_conn() else {
             // Release the slot reservation that was made before spawning.
             if outbound {
                 if let Ok(mut pending) = self.pending_outbound.lock() {
@@ -450,20 +604,20 @@ impl Network {
         };
         let net = self.clone();
         thread::spawn(move || {
-            net.handle_connection(stream, write_stream, remote_hint, outbound);
+            net.handle_connection(conn, write_stream, remote_hint, outbound);
         });
     }
 
     fn handle_connection(
         self: Arc<Self>,
-        mut reader: TcpStream,
-        write_stream: TcpStream,
+        mut reader: Box<dyn crate::transport::Connection>,
+        write_stream: Box<dyn crate::transport::Connection>,
         remote_hint: String,
         outbound: bool,
     ) {
         // Reads are non-blocking and assembled incrementally by `FrameReader`,
         // so a slow peer or an OS read timeout can never desynchronize a frame.
-        // Non-blocking mode is a socket property shared with `writer`, so every
+        // Non-blocking mode is a property shared with the writer, so every
         // write also goes through a deadline retry loop.
         // Releases the reservation made at accept/dial time on every exit path.
         let _conn_guard = ConnGuard {
@@ -483,41 +637,37 @@ impl Network {
         // Handshake: both sides send Version first, then read the peer's Version.
         let local_version = self.handler.local_version();
         if write_frame_nb(
-            &mut writer,
+            &mut *writer,
             &Message::Version(local_version.clone()),
             Instant::now() + WRITE_TIMEOUT,
         )
         .is_err()
         {
+            self.handshake_failures.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let mut frames = FrameReader::new();
         let remote_version = match pump_frame(
-            &mut reader,
+            &mut *reader,
             &mut frames,
             Instant::now() + HANDSHAKE_TIMEOUT,
             &self.shutdown,
         ) {
             Ok(Some(Message::Version(v))) => v,
             Ok(Some(_)) => {
-                eprintln!("[p2p] reject {remote_hint}: first frame was not Version");
+                self.handshake_failures.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             Ok(None) => return,
-            Err(e) => {
-                eprintln!("[p2p] handshake failed {remote_hint}: {e}");
+            Err(_) => {
+                self.handshake_failures.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         };
-        if remote_version.protocol != P2P_PROTOCOL_VERSION {
-            eprintln!(
-                "[p2p] reject {remote_hint}: protocol {} != {P2P_PROTOCOL_VERSION}",
-                remote_version.protocol
-            );
-            return;
-        }
-        if remote_version.chain_id != local_version.chain_id {
-            eprintln!("[p2p] reject {remote_hint}: different chain id");
+        if remote_version.protocol != P2P_PROTOCOL_VERSION
+            || remote_version.chain_id != local_version.chain_id
+        {
+            self.handshake_failures.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -526,7 +676,6 @@ impl Network {
         if !outbound {
             if let Some(la) = &remote_version.listen_addr {
                 if la == &self.local_addr.to_string() {
-                    eprintln!("[p2p] dropping self-connection from {la}");
                     return;
                 }
             }
@@ -536,14 +685,13 @@ impl Network {
             remote_hint.clone()
         } else {
             reader
-                .peer_addr()
-                .map(|a| a.to_string())
+                .peer_addr_string()
                 .unwrap_or_else(|_| remote_hint.clone())
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let peer = Arc::new(PeerHandle {
             id,
-            addr: addr.clone(),
+            addr,
             listen_addr: remote_version.listen_addr.clone(),
             height: AtomicU64::new(remote_version.height),
             tip: Mutex::new(remote_version.tip),
@@ -551,10 +699,6 @@ impl Network {
             writer: Mutex::new(writer),
         });
         self.peers.lock().unwrap().insert(id, peer.clone());
-        eprintln!(
-            "[p2p] connected peer id={id} addr={addr} height={} outbound={outbound}",
-            remote_version.height
-        );
 
         for reply in self.handler.on_peer_connected(&remote_version) {
             if !peer.send(&reply) {
@@ -567,23 +711,19 @@ impl Network {
                 break;
             }
             let msg = match pump_frame(
-                &mut reader,
+                &mut *reader,
                 &mut frames,
                 Instant::now() + POLL_INTERVAL,
                 &self.shutdown,
             ) {
                 Ok(Some(msg)) => msg,
                 Ok(None) => continue,
-                Err(e) => {
-                    eprintln!("[p2p] read loop ended peer id={id} addr={addr}: {e}");
-                    break;
-                }
+                Err(_) => break,
             };
             let replies = self.handler.on_peer_message(id, msg);
             let mut failed = false;
             for reply in replies {
                 if !peer.send(&reply) {
-                    eprintln!("[p2p] write failed peer id={id} addr={addr}");
                     failed = true;
                     break;
                 }
@@ -595,7 +735,6 @@ impl Network {
 
         self.peers.lock().unwrap().remove(&id);
         self.handler.on_peer_disconnected();
-        eprintln!("[p2p] disconnected peer id={id} addr={addr}");
     }
 
     /// Send `msg` to one specific connected peer.
@@ -635,37 +774,193 @@ impl Network {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Dandelion++ epochs
+    // ------------------------------------------------------------------
+
+    fn rotate_epoch_locked(&self, st: &mut EpochState, height: u64) {
+        st.epoch = st.epoch.wrapping_add(1);
+        st.started = Instant::now();
+        st.anchor_height = height;
+        let mut ids = self.outbound_peer_ids();
+        shuffle_ids(
+            &mut ids,
+            st.salt ^ st.epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        st.stem_peers = ids;
+        let epoch = st.epoch;
+        let stem_peers = st.stem_peers.len();
+        self.epoch_rotations.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "[dandelion] epoch rotated epoch={epoch} stem_peers={stem_peers} anchor_height={height}"
+        );
+    }
+
+    /// Rotate the Dandelion++ epoch when `epoch_secs` elapsed or `epoch_blocks`
+    /// new blocks were observed since the last rotation.
+    pub fn rotate_if_needed(&self, height: u64) {
+        if !self.dandelion.enabled {
+            return;
+        }
+        let Ok(mut st) = self.epoch.lock() else {
+            return;
+        };
+        let by_time = self.dandelion.epoch_secs > 0
+            && st.started.elapsed() >= Duration::from_secs(self.dandelion.epoch_secs);
+        let by_blocks = self.dandelion.epoch_blocks > 0
+            && height >= st.anchor_height.saturating_add(self.dandelion.epoch_blocks);
+        if by_time || by_blocks {
+            self.rotate_epoch_locked(&mut st, height);
+        }
+    }
+
+    /// Record the node's current active height; triggers block-based epoch
+    /// rotation when the configured number of blocks has been observed.
+    pub fn note_block_height(&self, height: u64) {
+        let mut cur = self.blocks_observed.load(Ordering::Relaxed);
+        while height > cur {
+            match self.blocks_observed.compare_exchange_weak(
+                cur,
+                height,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.rotate_if_needed(height);
+    }
+
+    /// Immediately rotate the Dandelion++ epoch (operator tooling and tests).
+    pub fn force_epoch_rotation(&self, height: u64) {
+        if let Ok(mut st) = self.epoch.lock() {
+            self.rotate_epoch_locked(&mut st, height);
+        }
+    }
+
+    /// Current Dandelion++ epoch number.
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.lock().map(|s| s.epoch).unwrap_or(0)
+    }
+
+    /// Outbound peer ids captured for the current epoch (empty until the first
+    /// rotation or first originated stem transaction).
+    pub fn epoch_stem_peers(&self) -> Vec<u64> {
+        self.epoch
+            .lock()
+            .map(|s| s.stem_peers.clone())
+            .unwrap_or_default()
+    }
+
+    fn peer_is_outbound(&self, id: u64) -> bool {
+        self.peers
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&id).map(|h| h.outbound))
+            .unwrap_or(false)
+    }
+
+    /// Pick the stem peer for `txid` from the current epoch's stem set.
+    /// `except` excludes the peer a stem transaction arrived from. Returns
+    /// `None` when no outbound peer is available (the caller fluffs).
+    pub fn pick_stem_forward(&self, txid: &[u8; 32], except: Option<u64>) -> Option<u64> {
+        let (epoch, stem_peers) = match self.epoch.lock() {
+            Ok(st) => (st.epoch, st.stem_peers.clone()),
+            Err(_) => return None,
+        };
+        let mut cands: Vec<u64> = stem_peers
+            .into_iter()
+            .filter(|id| Some(*id) != except && self.peer_is_outbound(*id))
+            .collect();
+        if cands.is_empty() {
+            // Peers connected after the epoch snapshot: extend the epoch stem
+            // set from current outbound peers without advancing the epoch.
+            let mut ids: Vec<u64> = self
+                .outbound_peer_ids()
+                .into_iter()
+                .filter(|id| Some(*id) != except)
+                .collect();
+            if ids.is_empty() {
+                return None;
+            }
+            if let Ok(mut st) = self.epoch.lock() {
+                if st.stem_peers.is_empty() {
+                    shuffle_ids(
+                        &mut ids,
+                        st.salt ^ st.epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    );
+                    st.stem_peers = ids.clone();
+                }
+            }
+            cands = ids;
+        }
+        let h = u64::from_le_bytes(txid[0..8].try_into().unwrap_or([0u8; 8]))
+            ^ splitmix64(epoch ^ 0xD1A0_DE11_5EED);
+        Some(cands[(h % cands.len() as u64) as usize])
+    }
+
+    /// Per-hop fluff decision: returns true with probability
+    /// `per_hop_fluff_probability_percent / 100` (p_fluff = 0.1 by default).
+    pub fn should_fluff_at_hop(&self) -> bool {
+        let pct = self.dandelion.per_hop_fluff_probability_percent as u32;
+        if pct == 0 {
+            return false;
+        }
+        let fluff = if pct >= 100 {
+            true
+        } else {
+            rand::thread_rng().gen_range(0..100) < pct
+        };
+        if fluff {
+            self.hop_fluffs.fetch_add(1, Ordering::Relaxed);
+        }
+        fluff
+    }
+
     /// Relay a locally originated transaction using Dandelion++.
     /// Returns `true` when the transaction was fluffed immediately (sent to
     /// all peers), `false` when it entered the stem phase.
     pub fn relay_transaction(&self, tx: &Transaction, local_origin: bool) -> bool {
+        let txid = tx.txid();
         let outbound = self.outbound_peer_ids();
+        let origin_fluff = if local_origin {
+            self.dandelion.fluff_probability_percent as u32
+        } else {
+            self.dandelion.per_hop_fluff_probability_percent as u32
+        };
         let fluff_now = !self.dandelion.enabled
             || outbound.is_empty()
-            || (local_origin
-                && (self.dandelion.fluff_probability_percent as u32 > 0)
-                && rand::thread_rng().gen_range(0u32..100)
-                    < self.dandelion.fluff_probability_percent as u32);
+            || (origin_fluff > 0
+                && (origin_fluff >= 100 || rand::thread_rng().gen_range(0u32..100) < origin_fluff));
         if fluff_now {
             self.fluff_sent.fetch_add(1, Ordering::Relaxed);
             self.broadcast(&Message::FluffTx { tx: tx.clone() });
             return true;
         }
-        let pick = rand::thread_rng().gen_range(0..outbound.len());
-        let id = outbound[pick];
-        if self.send_to(
-            id,
-            &Message::StemTx {
-                tx: tx.clone(),
-                hops: 0,
-            },
-        ) {
-            self.stem_sent.fetch_add(1, Ordering::Relaxed);
-            false
-        } else {
-            self.fluff_sent.fetch_add(1, Ordering::Relaxed);
-            self.broadcast(&Message::FluffTx { tx: tx.clone() });
-            true
+        self.rotate_if_needed(self.blocks_observed.load(Ordering::Relaxed));
+        match self.pick_stem_forward(&txid, None) {
+            Some(id) => {
+                if self.send_to(
+                    id,
+                    &Message::StemTx {
+                        tx: tx.clone(),
+                        hops: 0,
+                    },
+                ) {
+                    self.stem_sent.fetch_add(1, Ordering::Relaxed);
+                    false
+                } else {
+                    self.fluff_sent.fetch_add(1, Ordering::Relaxed);
+                    self.broadcast(&Message::FluffTx { tx: tx.clone() });
+                    true
+                }
+            }
+            None => {
+                self.fluff_sent.fetch_add(1, Ordering::Relaxed);
+                self.broadcast(&Message::FluffTx { tx: tx.clone() });
+                true
+            }
         }
     }
 
@@ -690,7 +985,7 @@ impl Network {
             .unwrap_or_default()
     }
 
-    /// Pick a random outbound peer for stem forwarding, excluding `except`.
+    /// Pick a random outbound peer, excluding `except`.
     pub fn pick_outbound_except(&self, except: u64) -> Option<u64> {
         let ids: Vec<u64> = self
             .outbound_peer_ids()
@@ -703,9 +998,11 @@ impl Network {
         Some(ids[rand::thread_rng().gen_range(0..ids.len())])
     }
 
-    /// Add gossip-discovered peer candidates (bounded, deduplicated, never
-    /// including obviously empty strings). Returns how many were newly added.
+    /// Add gossip-discovered peer candidates (bounded, deduplicated). `.onion`
+    /// addresses are accepted only when the active transport supports them.
+    /// Returns how many were newly added.
     pub fn add_peer_candidates(&self, addrs: Vec<String>) -> usize {
+        let allow_onion = self.transport.supports_onion();
         let Ok(mut disc) = self.discovered.lock() else {
             return 0;
         };
@@ -721,8 +1018,9 @@ impl Network {
             if disc.len() >= MAX_DISCOVERED_PEERS {
                 break;
             }
-            // Only accept strings that look like host:port or ip:port.
-            if ip_of(&addr).is_none() {
+            // Only accept strings that look like host:port / ip:port (or a
+            // valid v3 .onion:port with the Tor transport).
+            if !is_valid_peer_addr(&addr, allow_onion) {
                 continue;
             }
             disc.push(addr);
@@ -757,6 +1055,12 @@ impl Network {
                 (out, p.len().saturating_sub(out))
             })
             .unwrap_or((0, 0));
+        let (epoch, stem_peers_len) = self
+            .epoch
+            .lock()
+            .map(|s| (s.epoch, s.stem_peers.len()))
+            .unwrap_or((0, 0));
+        let _ = stem_peers_len;
         NetworkStats {
             outbound_peers,
             inbound_peers,
@@ -771,6 +1075,35 @@ impl Network {
             max_inbound: self.max_inbound,
             max_outbound_per_ip: self.max_outbound_per_ip,
             stem_hops: self.dandelion.stem_hops,
+            transport: self.transport.name().to_string(),
+            dandelion_epoch: epoch,
+            epoch_rotations: self.epoch_rotations.load(Ordering::Relaxed),
+            epoch_secs: self.dandelion.epoch_secs,
+            epoch_blocks: self.dandelion.epoch_blocks,
+            per_hop_fluff_probability_percent: self.dandelion.per_hop_fluff_probability_percent,
+            hop_fluffs: self.hop_fluffs.load(Ordering::Relaxed),
+            handshake_failures: self.handshake_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn build_transport(choice: &TransportChoice) -> Result<Arc<dyn Transport>, String> {
+    match choice {
+        TransportChoice::Tcp => Ok(Arc::new(TcpTransport)),
+        TransportChoice::Tor { proxy_addr } => {
+            #[cfg(feature = "tor")]
+            {
+                let tor = crate::transport::TorTransport::new(proxy_addr)
+                    .map_err(|e| format!("tor transport: {e}"))?;
+                Ok(Arc::new(tor))
+            }
+            #[cfg(not(feature = "tor"))]
+            {
+                let _ = proxy_addr;
+                Err(
+                    "transport 'tor' requested but kostacon-net was built without the `tor` feature (rebuild with --features tor)".into(),
+                )
+            }
         }
     }
 }
@@ -796,11 +1129,16 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const READ_CHUNK: usize = 32 * 1024;
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Serialize a message into a full frame and write it to a non-blocking
-/// socket, retrying `WouldBlock` until `deadline`. Holding the peer's writer
-/// mutex for the whole frame is what keeps frames contiguous on the wire.
-fn write_frame_nb(stream: &mut TcpStream, msg: &Message, deadline: Instant) -> io::Result<()> {
+/// connection, retrying `WouldBlock` until `deadline`. Holding the peer's
+/// writer mutex for the whole frame keeps frames contiguous on the wire.
+fn write_frame_nb(
+    stream: &mut dyn crate::transport::Connection,
+    msg: &Message,
+    deadline: Instant,
+) -> io::Result<()> {
     let frame = encode_frame(msg)?;
     let mut data = &frame[..];
     while !data.is_empty() {
@@ -808,7 +1146,7 @@ fn write_frame_nb(stream: &mut TcpStream, msg: &Message, deadline: Instant) -> i
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "socket write returned 0",
+                    "connection write returned 0",
                 ))
             }
             Ok(n) => data = &data[n..],
@@ -831,11 +1169,11 @@ fn write_frame_nb(stream: &mut TcpStream, msg: &Message, deadline: Instant) -> i
 }
 
 /// Wait for the next complete frame until `deadline`, draining a non-blocking
-/// socket. Returns `Ok(None)` on deadline expiry or shutdown; any partially
+/// connection. Returns `Ok(None)` on deadline expiry or shutdown; any partially
 /// received frame stays buffered inside `frames`. An orderly close (`read`
-/// returning 0) or a socket error is reported as `Err`.
+/// returning 0) or an I/O error is reported as `Err`.
 fn pump_frame(
-    reader: &mut TcpStream,
+    reader: &mut dyn crate::transport::Connection,
     frames: &mut FrameReader,
     deadline: Instant,
     shutdown: &AtomicBool,
@@ -864,14 +1202,4 @@ fn pump_frame(
             Err(e) => return Err(e),
         }
     }
-}
-
-fn connect_with_timeout(addr: &str, timeout: Duration) -> Option<TcpStream> {
-    let addrs: Vec<SocketAddr> = addr.to_socket_addrs().ok()?.collect();
-    for sa in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&sa, timeout) {
-            return Some(stream);
-        }
-    }
-    None
 }

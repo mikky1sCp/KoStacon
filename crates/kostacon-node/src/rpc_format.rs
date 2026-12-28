@@ -127,6 +127,7 @@ pub fn header_json(header: &BlockHeader) -> Value {
         "timestamp": header.timestamp,
         "difficulty_bits": header.difficulty_bits,
         "nonce": header.nonce,
+        "pouw_root": hex_encode(&header.pouw_root),
     })
 }
 
@@ -153,6 +154,10 @@ pub fn block_json(block: &Block, full_transactions: bool) -> Value {
         json!(block.header.difficulty_bits),
     );
     obj.insert("nonce".into(), json!(block.header.nonce));
+    obj.insert(
+        "pouw_root".into(),
+        json!(hex_encode(&block.header.pouw_root)),
+    );
     obj.insert("tx_count".into(), json!(block.transactions.len()));
     if full_transactions {
         obj.insert(

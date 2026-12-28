@@ -100,8 +100,14 @@ impl Transaction {
     }
 }
 
-/// Block header. `merkle_root` commits to the transactions, and the PoW hash is
-/// `SHA-256("KoStacon/block-hash/v2" || encode_header(header))`.
+/// Block header. `merkle_root` commits to the transactions, and the block hash
+/// (chain identity / parent link) is
+/// `SHA-256("KoStacon/block-hash/v3" || encode_header(header))`.
+///
+/// `pouw_root` is the Blake3 commitment to the matmul product `C = A*B` for
+/// the PoUW engine (`ConsensusEngine::is_pouw`). The SHA-256 PoW engine
+/// requires it to be all-zero and hashes it as part of the header, so a header
+/// mined by one engine can never be replayed under the other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
     pub version: u32,
@@ -111,6 +117,8 @@ pub struct BlockHeader {
     pub timestamp: u64,
     pub difficulty_bits: u32,
     pub nonce: u64,
+    #[serde(default)]
+    pub pouw_root: Hash32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +168,7 @@ impl Block {
             timestamp,
             difficulty_bits,
             nonce: 0,
+            pouw_root: [0u8; 32],
         }
     }
 
@@ -193,6 +202,25 @@ impl Transaction {
             coinbase_proof: None,
         }
     }
+}
+
+/// Inclusion proof for one transaction in a block, served by full nodes to SPV
+/// clients (`GetTxProof` / `TxProof`, `GetTxProofs` / `TxProofs`).
+///
+/// The proof carries the whole transaction (SPV clients need the outputs,
+/// commitments, encrypted amounts and range proofs to scan with a view key)
+/// plus the Merkle branch from its txid to the header's `merkle_root`. An SPV
+/// client accepts it only after verifying the branch against a header that it
+/// already validated for PoW, difficulty and continuity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxProof {
+    pub tx: Transaction,
+    pub block_hash: Hash32,
+    pub block_height: u64,
+    pub leaf_index: u32,
+    pub tx_count: u32,
+    pub branch: Vec<Hash32>,
+    pub merkle_root: Hash32,
 }
 
 /// Metadata stored for every output ever created. Spent outputs are intentionally

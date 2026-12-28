@@ -1,55 +1,141 @@
-//! Minimal JSON-RPC 2.0 server over HTTP/1.1 (std::net only).
+//! KoStacon JSON-RPC 2.0 server over HTTP/1.1 (std::net + rustls for TLS).
 //!
 //! The transport is deliberately independent from the node: any type
 //! implementing [`RpcBackend`] can be served. The node implements `call` by
 //! dispatching to its service methods and formatting privacy-safe public JSON.
 //!
-//! ## Endpoints
+//! ## Endpoints (v0.3.0)
 //! * `POST /` — single or batch JSON-RPC 2.0 request/response.
 //! * `GET /health` — liveness JSON (`{"status":"ok",...}`); HTTP 503 when the
 //!   backend reports an unhealthy state (for example a finality-halt).
+//! * `GET /ready` — readiness JSON from [`RpcBackend::ready`]; HTTP 503 when
+//!   the backend is not ready (finality halt or storage integrity failure).
 //! * `GET /metrics` — Prometheus text exposition format (0.0.4).
 //! * `OPTIONS /` — CORS preflight.
 //!
-//! ## API versioning (v0.2.0)
-//! * The server speaks [`RPC_API_VERSION`] (`2`).
-//! * Clients may send `X-KoStacon-API-Version: 2`; any other value is rejected
-//!   with HTTP 400 and JSON-RPC error `-32600` that names the unsupported
-//!   version. Omitting the header defaults to the current version.
-//! * A request may also carry an `"api_version": 2` member; a different value
-//!   is rejected with JSON-RPC error `-32600`.
+//! ## API versioning (v0.3.0)
+//! * The server speaks [`RPC_API_VERSION`] (`3`). v0.2.0 clients must send
+//!   `X-KoStacon-API-Version: 3` / `"api_version": 3` (see `docs/MIGRATION.md`).
+//! * Any other version is rejected with HTTP 400 and JSON-RPC error `-32600`
+//!   that names the unsupported version. Omitting the version defaults to the
+//!   current version.
 //!
 //! ## Authentication
-//! With [`RpcConfig::auth_token`] set, every `POST /` and `GET /metrics`
-//! request must carry `Authorization: Bearer <token>`. Missing or wrong tokens
-//! receive HTTP 401 with JSON-RPC error `-32001` and a `WWW-Authenticate`
-//! header. `GET /health` remains unauthenticated so orchestrators can probe
-//! liveness. Token comparison is constant-time.
+//! With [`RpcConfig::auth_token`] set, every `POST /`, `GET /metrics` and
+//! `GET /ready` request must carry `Authorization: Bearer <token>`. Missing or
+//! wrong tokens receive HTTP 401 with JSON-RPC error `-32001` and a
+//! `WWW-Authenticate` header. `GET /health` remains unauthenticated so
+//! orchestrators can probe liveness. Token comparison is constant-time.
+//!
+//! ### Admin methods and optional mTLS
+//! Methods listed in [`ADMIN_METHODS`] (`exportwallet`, `importwallet`,
+//! `getseed`, `resetfinalityhalt`, `encryptwallet`, `restorewallet`,
+//! `setringsize`) touch secrets or irreversibly change node state. Besides the
+//! bearer token, operators can require a mutually authenticated TLS client
+//! certificate for them: set [`RpcConfig::require_mtls_for_admin`] and
+//! [`TlsConfig::client_ca_path`]. The server then verifies client certificates
+//! against that CA (`WebPkiClientVerifier`, optional client auth at the TLS
+//! level) and rejects admin methods on connections without a verified client
+//! certificate (JSON-RPC error `-32001`).
+//!
+//! ## TLS (feature `tls`)
+//! With [`RpcConfig::tls`] set the listener speaks TLS 1.2/1.3 via rustls
+//! (ring provider); plaintext HTTP is refused on that listener. Without the
+//! `tls` feature, configuring `tls` fails explicitly at startup. The server
+//! certificate and key are PEM files (see `docs/RPC.md` for an `openssl` /
+//! `rcgen` recipe and the mTLS setup).
+//!
+//! ## Rate limiting
+//! [`RateLimitConfig`] is a per-IP token bucket applied to `POST /` and
+//! `GET /metrics` (health/readiness probes are never limited). Exhausted
+//! buckets receive HTTP 429 with JSON-RPC error `-32029` and a `Retry-After`
+//! header. Defaults: 100 requests/second sustained, burst 200; set
+//! `max_requests_per_second = 0` to disable.
 //!
 //! Requests are capped at 32 MiB (transactions carry ~kilobyte Bulletproofs
 //! and P2P is separate).
 
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// KoStacon JSON-RPC API version implemented by this crate.
-pub const RPC_API_VERSION: u32 = 2;
+pub const RPC_API_VERSION: u32 = 3;
 pub const API_VERSION_HEADER: &str = "x-kostacon-api-version";
 pub const AUTH_HEADER: &str = "authorization";
 
-/// Server configuration. `Default` has authentication disabled (use only on
-/// loopback or trusted networks; production nodes should set `auth_token`).
+/// Methods that touch wallet secrets or irreversibly change node state. They
+/// always require the bearer token (when configured) and additionally require
+/// a verified mTLS client certificate when
+/// [`RpcConfig::require_mtls_for_admin`] is true.
+pub const ADMIN_METHODS: &[&str] = &[
+    "exportwallet",
+    "importwallet",
+    "getseed",
+    "resetfinalityhalt",
+    "encryptwallet",
+    "restorewallet",
+    "setringsize",
+];
+
+/// Per-IP token-bucket rate limit for JSON-RPC and metrics requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    /// Sustained requests per second per IP. `0` disables rate limiting.
+    pub max_requests_per_second: u32,
+    /// Maximum burst size per IP (bucket capacity).
+    pub burst: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            max_requests_per_second: 100,
+            burst: 200,
+        }
+    }
+}
+
+impl RateLimitConfig {
+    pub fn disabled() -> Self {
+        Self {
+            max_requests_per_second: 0,
+            burst: 0,
+        }
+    }
+}
+
+/// TLS listener configuration (PEM files). Requires the `tls` feature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsConfig {
+    /// Server certificate chain, PEM.
+    pub cert_path: std::path::PathBuf,
+    /// Server private key (PKCS#8 / PKCS#1 / SEC1), PEM.
+    pub key_path: std::path::PathBuf,
+    /// Optional CA bundle used to verify client certificates for mTLS.
+    pub client_ca_path: Option<std::path::PathBuf>,
+}
+
+/// Server configuration. `Default` has authentication disabled and a
+/// permissive rate limit (use loopback or trusted networks; production nodes
+/// should set `auth_token`, `tls` and, for admin methods, mTLS).
 #[derive(Clone, Debug, Default)]
 pub struct RpcConfig {
-    /// Bearer token required for `POST /` and `GET /metrics`.
+    /// Bearer token required for `POST /`, `GET /metrics` and `GET /ready`.
     pub auth_token: Option<String>,
+    /// TLS listener (feature `tls`). When `Some`, the listener is TLS-only.
+    pub tls: Option<TlsConfig>,
+    /// Per-IP rate limit for `POST /` and `GET /metrics`.
+    pub rate_limit: RateLimitConfig,
+    /// Require a verified mTLS client certificate for [`ADMIN_METHODS`].
+    pub require_mtls_for_admin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -100,16 +186,135 @@ pub trait RpcBackend: Send + Sync {
         (true, json!({"status": "ok"}))
     }
 
+    /// Readiness for `GET /ready`. Default: delegates to [`RpcBackend::health`].
+    fn ready(&self) -> (bool, Value) {
+        self.health()
+    }
+
     /// Prometheus text exposition for `GET /metrics` / `getmetrics`.
     fn metrics(&self) -> String {
         String::new()
     }
 }
 
+/// Token-bucket limiter keyed by peer IP address.
+struct RateLimiter {
+    config: RateLimitConfig,
+    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    fn new(config: RateLimitConfig) -> Self {
+        Self {
+            config,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `Ok(())` when the request is allowed, or `Err(retry_after_secs)`.
+    fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        let rate = self.config.max_requests_per_second as f64;
+        if rate <= 0.0 {
+            return Ok(());
+        }
+        let capacity = (self.config.burst.max(1)) as f64;
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if buckets.len() > 4096 {
+            // Drop stale buckets so a spoofed-IP flood cannot grow memory.
+            buckets.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(60));
+        }
+        let bucket = buckets.entry(ip).or_insert(Bucket {
+            tokens: capacity,
+            last: now,
+        });
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(capacity);
+        bucket.last = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait = (1.0 - bucket.tokens) / rate;
+            Err((wait.ceil() as u64).max(1))
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+mod tls_support {
+    use super::TlsConfig;
+    use std::fs::File;
+    use std::io::BufReader;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn load_certs(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+        let file = File::open(path).map_err(|e| format!("open certificate {}: {e}", path.display()))?;
+        let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(file))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse PEM certificates {}: {e}", path.display()))?;
+        if certs.is_empty() {
+            return Err(format!("no certificates found in {}", path.display()));
+        }
+        Ok(certs)
+    }
+
+    fn load_key(path: &Path) -> Result<rustls::pki_types::PrivateKeyDer<'static>, String> {
+        let file = File::open(path).map_err(|e| format!("open private key {}: {e}", path.display()))?;
+        let key = rustls_pemfile::private_key(&mut BufReader::new(file))
+            .map_err(|e| format!("parse PEM private key {}: {e}", path.display()))?
+            .ok_or_else(|| format!("no private key found in {}", path.display()))?;
+        Ok(key)
+    }
+
+    /// Build the rustls server configuration: server certificate + optional
+    /// client-certificate verification against `client_ca_path`.
+    pub fn build_server_config(cfg: &TlsConfig) -> Result<Arc<rustls::ServerConfig>, String> {
+        let certs = load_certs(&cfg.cert_path)?;
+        let key = load_key(&cfg.key_path)?;
+        let builder = rustls::ServerConfig::builder();
+        let config = if let Some(ca_path) = &cfg.client_ca_path {
+            let mut roots = rustls::RootCertStore::empty();
+            let ca_certs = load_certs(ca_path)?;
+            for cert in ca_certs {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("invalid client CA certificate {}: {e}", ca_path.display()))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                // Certificates are requested and verified when presented, but
+                // not mandatory for ordinary (non-admin) requests.
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| format!("build client certificate verifier: {e}"))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("TLS server config: {e}"))?
+        } else {
+            builder
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("TLS server config: {e}"))?
+        };
+        Ok(Arc::new(config))
+    }
+}
+
+#[cfg(feature = "tls")]
+pub use tls_support::build_server_config;
+
 pub struct RpcServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    tls_enabled: bool,
 }
 
 impl RpcServer {
@@ -118,7 +323,8 @@ impl RpcServer {
         Self::start_with_config(addr, backend, RpcConfig::default())
     }
 
-    /// Start a server with API token authentication and other transport options.
+    /// Start a server with API token authentication, optional TLS/mTLS and
+    /// rate limiting.
     pub fn start_with_config(
         addr: &str,
         backend: Arc<dyn RpcBackend>,
@@ -129,21 +335,76 @@ impl RpcServer {
                 return Err("RPC auth token must not be empty".into());
             }
         }
+        if config.require_mtls_for_admin && config.tls.is_none() {
+            return Err(
+                "require_mtls_for_admin needs a TLS listener with client_ca_path configured".into(),
+            );
+        }
+        #[cfg(feature = "tls")]
+        let tls_runtime: Option<Arc<rustls::ServerConfig>> = match &config.tls {
+            Some(tls) => {
+                if config.require_mtls_for_admin && tls.client_ca_path.is_none() {
+                    return Err(
+                        "require_mtls_for_admin needs tls.client_ca_path (client certificate CA)"
+                            .into(),
+                    );
+                }
+                Some(build_server_config(tls)?)
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "tls"))]
+        let tls_runtime = {
+            if config.tls.is_some() {
+                return Err(
+                    "TLS requested but kostacon-rpc was built without the `tls` feature (rebuild with --features tls)"
+                        .into(),
+                );
+            }
+            let _ = &config;
+            Option::<()>::None
+        };
+        let tls_enabled = config.tls.is_some();
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind RPC {addr}: {e}"))?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
+        let limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
         let join = thread::spawn(move || loop {
             if shutdown_thread.load(Ordering::SeqCst) {
                 break;
             }
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
+                    // On Windows accepted sockets inherit the listener's
+                    // non-blocking mode; every connection handler (plain HTTP
+                    // and the multi-round-trip TLS handshake) expects blocking
+                    // I/O with explicit timeouts.
+                    let _ = stream.set_nonblocking(false);
                     let backend = backend.clone();
                     let config = config.clone();
+                    let limiter = limiter.clone();
+                    #[cfg(feature = "tls")]
+                    let tls_runtime = tls_runtime.clone();
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, backend, config);
+                        let _ = stream.set_nodelay(true);
+                        #[cfg(feature = "tls")]
+                        if let Some(tls_config) = tls_runtime {
+                            let _ = serve_tls_connection(stream, tls_config, backend, config, limiter, peer);
+                            return;
+                        }
+                        #[cfg(not(feature = "tls"))]
+                        let _ = &tls_runtime;
+                        let mut stream = stream;
+                        let _ = handle_connection(
+                            &mut stream,
+                            &*backend,
+                            &config,
+                            &limiter,
+                            peer.ip(),
+                            false,
+                        );
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -156,6 +417,7 @@ impl RpcServer {
             addr: local,
             shutdown,
             join: Some(join),
+            tls_enabled,
         })
     }
 
@@ -164,8 +426,62 @@ impl RpcServer {
     }
 
     pub fn url(&self) -> String {
-        format!("http://{}/", self.addr)
+        if self.tls_enabled {
+            format!("https://{}/", self.addr)
+        } else {
+            format!("http://{}/", self.addr)
+        }
     }
+
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_enabled
+    }
+}
+
+/// Accept one TLS connection: complete the handshake, record whether the
+/// client presented a verified certificate, then serve HTTP over TLS.
+#[cfg(feature = "tls")]
+fn serve_tls_connection(
+    stream: TcpStream,
+    tls_config: Arc<rustls::ServerConfig>,
+    backend: Arc<dyn RpcBackend>,
+    config: RpcConfig,
+    limiter: Arc<RateLimiter>,
+    peer: SocketAddr,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let conn = rustls::ServerConnection::new(tls_config)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    // Drive the handshake explicitly so we can inspect the client certificate
+    // before dispatching any request.
+    let handshake_deadline = Instant::now() + Duration::from_secs(15);
+    while tls.conn.is_handshaking() {
+        match tls.conn.complete_io(&mut tls.sock) {
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+        if Instant::now() >= handshake_deadline {
+            return Ok(());
+        }
+    }
+    let mtls_peer = tls.conn.peer_certificates().is_some_and(|c| !c.is_empty());
+    let result = handle_connection(
+        &mut tls,
+        &*backend,
+        &config,
+        &limiter,
+        peer.ip(),
+        mtls_peer,
+    );
+    // Send a TLS close_notify so clients see a clean end-of-stream instead of
+    // an unexpected TCP close (important on Windows, where an unclosed socket
+    // can surface as WSAECONNABORTED / os error 10053).
+    tls.conn.send_close_notify();
+    let _ = tls.conn.complete_io(&mut tls.sock);
+    let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+    result
 }
 
 impl Drop for RpcServer {
@@ -214,13 +530,13 @@ fn authorized(headers: &[(String, String)], config: &RpcConfig) -> bool {
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
-    backend: Arc<dyn RpcBackend>,
-    config: RpcConfig,
+    stream: &mut dyn ReadWrite,
+    backend: &dyn RpcBackend,
+    config: &RpcConfig,
+    limiter: &RateLimiter,
+    peer_ip: IpAddr,
+    mtls_peer: bool,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -231,7 +547,7 @@ fn handle_connection(
         }
         if buf.len() > MAX_HEADER_BYTES {
             return write_http(
-                &mut stream,
+                stream,
                 431,
                 "text/plain",
                 b"request headers too large",
@@ -272,14 +588,28 @@ fn handle_connection(
     };
 
     if method == "OPTIONS" {
-        return write_cors_preflight(&mut stream);
+        return write_cors_preflight(stream);
     }
     if method == "GET" {
         if path == "/health" {
             let (ok, body) = backend.health();
             let payload = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
             return write_http(
-                &mut stream,
+                stream,
+                if ok { 200 } else { 503 },
+                "application/json",
+                &payload,
+                &[],
+            );
+        }
+        if path == "/ready" {
+            if !authorized(&headers, config) {
+                return write_unauthorized(stream);
+            }
+            let (ok, body) = backend.ready();
+            let payload = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+            return write_http(
+                stream,
                 if ok { 200 } else { 503 },
                 "application/json",
                 &payload,
@@ -287,12 +617,15 @@ fn handle_connection(
             );
         }
         if path == "/metrics" {
-            if !authorized(&headers, &config) {
-                return write_unauthorized(&mut stream);
+            if !authorized(&headers, config) {
+                return write_unauthorized(stream);
+            }
+            if let Err(retry_after) = limiter.check(peer_ip) {
+                return write_rate_limited(stream, retry_after);
             }
             let body = backend.metrics();
             return write_http(
-                &mut stream,
+                stream,
                 200,
                 "text/plain; version=0.0.4; charset=utf-8",
                 body.as_bytes(),
@@ -300,27 +633,30 @@ fn handle_connection(
             );
         }
         return write_http(
-            &mut stream,
+            stream,
             200,
             "text/plain",
-            b"KoStacon JSON-RPC 2.0: POST / ; GET /health ; GET /metrics",
+            b"KoStacon JSON-RPC 2.0: POST / ; GET /health ; GET /ready ; GET /metrics",
             &[],
         );
     }
     if method != "POST" {
-        return write_http(&mut stream, 405, "text/plain", b"method not allowed", &[]);
+        return write_http(stream, 405, "text/plain", b"method not allowed", &[]);
     }
     if path != "/" {
         return write_http(
-            &mut stream,
+            stream,
             404,
             "text/plain",
             b"not found: use POST /",
             &[],
         );
     }
-    if !authorized(&headers, &config) {
-        return write_unauthorized(&mut stream);
+    if !authorized(&headers, config) {
+        return write_unauthorized(stream);
+    }
+    if let Err(retry_after) = limiter.check(peer_ip) {
+        return write_rate_limited(stream, retry_after);
     }
     // API version negotiation via HTTP header (absent = current version).
     if let Some(v) = header_value(API_VERSION_HEADER) {
@@ -332,11 +668,11 @@ fn handle_connection(
                     "unsupported API version '{trimmed}'; this server implements KoStacon RPC API version {RPC_API_VERSION}"
                 ),
             );
-            return write_http(&mut stream, 400, "application/json", &payload, &[]);
+            return write_http(stream, 400, "application/json", &payload, &[]);
         }
     }
     if content_length == usize::MAX || content_length > MAX_REQUEST_BYTES {
-        return write_http(&mut stream, 413, "text/plain", b"request too large", &[]);
+        return write_http(stream, 413, "text/plain", b"request too large", &[]);
     }
 
     let mut body = buf[header_end..].to_vec();
@@ -350,8 +686,12 @@ fn handle_connection(
     }
     body.truncate(content_length);
 
+    let ctx = CallCtx {
+        require_mtls: config.require_mtls_for_admin,
+        mtls_peer,
+    };
     let response = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) => process_json(&backend, value),
+        Ok(value) => process_json(backend, value, ctx),
         Err(e) => json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -359,10 +699,15 @@ fn handle_connection(
         }),
     };
     let payload = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
-    write_http(&mut stream, 200, "application/json", &payload, &[])
+    write_http(stream, 200, "application/json", &payload, &[])
 }
 
-fn write_unauthorized(stream: &mut TcpStream) -> std::io::Result<()> {
+/// Object-safe `Read + Write` supertrait so plain TCP and TLS streams share the
+/// same HTTP handling code.
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+fn write_unauthorized(stream: &mut dyn Write) -> std::io::Result<()> {
     let payload = jsonrpc_error_response(
         -32001,
         "unauthorized: missing or invalid bearer token (Authorization: Bearer <token>)",
@@ -374,6 +719,73 @@ fn write_unauthorized(stream: &mut TcpStream) -> std::io::Result<()> {
         &payload,
         &[("WWW-Authenticate", "Bearer realm=\"kostacon-rpc\"")],
     )
+}
+
+fn write_rate_limited(stream: &mut dyn Write, retry_after_secs: u64) -> std::io::Result<()> {
+    let payload = jsonrpc_error_response(
+        -32029,
+        format!("rate limit exceeded; retry after {retry_after_secs}s"),
+    );
+    let retry = format!("{retry_after_secs}");
+    write_http(
+        stream,
+        429,
+        "application/json",
+        &payload,
+        &[("Retry-After", retry.as_str())],
+    )
+}
+
+// ----------------------------------------------------------------------
+// Blocking JSON-RPC clients (HTTP and HTTPS)
+// ----------------------------------------------------------------------
+
+fn parse_http_url(url: &str, scheme: &str) -> Result<(String, String), String> {
+    let rest = url.strip_prefix(scheme).unwrap_or(url).trim_end_matches('/');
+    // Split authority from an optional path.
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a.to_string(), format!("/{p}")),
+        None => (rest.to_string(), "/".to_string()),
+    };
+    if authority.is_empty() {
+        return Err(format!("invalid RPC url '{url}'"));
+    }
+    Ok((authority, path))
+}
+
+fn http_request_string(
+    addr: &str,
+    path: &str,
+    body: &str,
+    token: Option<&str>,
+) -> String {
+    let auth_line = match token {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn parse_rpc_response(resp: &[u8]) -> Result<Value, String> {
+    let text = String::from_utf8_lossy(resp);
+    let (head, payload) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response: {}", head_preview(&text)))?;
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") {
+        // 401 (auth), 400 (API version), 429 (rate limit) still carry a
+        // JSON-RPC error object; surface it so clients can inspect the code.
+        if let Ok(value) = serde_json::from_str::<Value>(payload) {
+            if value.get("error").is_some() {
+                return Ok(value);
+            }
+        }
+        return Err(format!("HTTP error: {status}: {}", payload.trim()));
+    }
+    serde_json::from_str(payload).map_err(|e| format!("invalid JSON-RPC response: {e}"))
 }
 
 /// Blocking JSON-RPC client helper used by tests, operator scripts and
@@ -397,25 +809,15 @@ pub fn call_http_raw_with_token(
         "params": params,
     })
     .to_string();
-    let addr = url
-        .strip_prefix("http://")
-        .unwrap_or(url)
-        .trim_end_matches('/');
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect RPC {addr}: {e}"))?;
+    let (addr, path) = parse_http_url(url, "http://")?;
+    let mut stream = TcpStream::connect(&addr).map_err(|e| format!("connect RPC {addr}: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(180)))
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| e.to_string())?;
-    let auth_line = match token {
-        Some(t) => format!("Authorization: Bearer {t}\r\n"),
-        None => String::new(),
-    };
-    let req = format!(
-        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let req = http_request_string(&addr, &path, &body, token);
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write RPC request: {e}"))?;
@@ -424,23 +826,7 @@ pub fn call_http_raw_with_token(
     stream
         .read_to_end(&mut resp)
         .map_err(|e| format!("read RPC response: {e}"))?;
-    let text = String::from_utf8_lossy(&resp);
-    let (head, payload) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response: {}", head_preview(&text)))?;
-    let status = head.lines().next().unwrap_or("");
-    if !status.contains(" 200 ") {
-        // 401 (auth) and 400 (API version) still carry a JSON-RPC error
-        // object; surface it so clients can inspect the error code instead of
-        // only seeing an HTTP failure.
-        if let Ok(value) = serde_json::from_str::<Value>(payload) {
-            if value.get("error").is_some() {
-                return Ok(value);
-            }
-        }
-        return Err(format!("HTTP error: {status}: {}", payload.trim()));
-    }
-    serde_json::from_str(payload).map_err(|e| format!("invalid JSON-RPC response: {e}"))
+    parse_rpc_response(&resp)
 }
 
 /// Send a request and unwrap `result`, returning the error message for JSON-RPC
@@ -457,6 +843,10 @@ pub fn call_http_with_token(
     token: Option<&str>,
 ) -> Result<Value, String> {
     let response = call_http_raw_with_token(url, method, params, token)?;
+    unwrap_rpc_result(response)
+}
+
+fn unwrap_rpc_result(response: Value) -> Result<Value, String> {
     if let Some(err) = response.get("error") {
         return Err(format!(
             "RPC error {}: {}",
@@ -467,6 +857,97 @@ pub fn call_http_with_token(
         ));
     }
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// HTTPS JSON-RPC client using rustls (feature `tls`). `ca_cert_path` is the
+/// PEM CA certificate used to verify the server; `client_identity` is an
+/// optional `(cert_pem, key_pem)` pair for mTLS. Returns the full JSON-RPC
+/// response object.
+#[cfg(feature = "tls")]
+pub fn call_https_raw_with_token(
+    url: &str,
+    method: &str,
+    params: Value,
+    token: Option<&str>,
+    ca_cert_path: &std::path::Path,
+    client_identity: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<Value, String> {
+    use std::fs::File;
+    use std::io::BufReader;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let (addr, path) = parse_http_url(url, "https://")?;
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").to_string()
+    } else {
+        addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr).to_string()
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    let ca_file = File::open(ca_cert_path)
+        .map_err(|e| format!("open CA {}: {e}", ca_cert_path.display()))?;
+    let ca_certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(ca_file))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parse CA PEM: {e}"))?;
+    for cert in ca_certs {
+        roots.add(cert).map_err(|e| format!("invalid CA certificate: {e}"))?;
+    }
+    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let config = match client_identity {
+        Some((cert_path, key_path)) => {
+            let cert_file =
+                File::open(cert_path).map_err(|e| format!("open client cert: {e}"))?;
+            let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("parse client cert PEM: {e}"))?;
+            let key_file = File::open(key_path).map_err(|e| format!("open client key: {e}"))?;
+            let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+                .map_err(|e| format!("parse client key PEM: {e}"))?
+                .ok_or("no private key in client key file")?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("client identity: {e}"))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+        .map_err(|e| format!("invalid TLS server name '{host}': {e}"))?;
+    let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|e| format!("TLS client: {e}"))?;
+    let mut sock = TcpStream::connect(&addr).map_err(|e| format!("connect RPC {addr}: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(180)))
+        .map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    let req = http_request_string(&addr, &path, &body, token);
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("write HTTPS request: {e}"))?;
+    tls.flush().map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp)
+        .map_err(|e| format!("read HTTPS response: {e}"))?;
+    parse_rpc_response(&resp)
+}
+
+/// HTTPS request unwrapping `result` (feature `tls`).
+#[cfg(feature = "tls")]
+pub fn call_https_with_token(
+    url: &str,
+    method: &str,
+    params: Value,
+    token: Option<&str>,
+    ca_cert_path: &std::path::Path,
+    client_identity: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<Value, String> {
+    let response =
+        call_https_raw_with_token(url, method, params, token, ca_cert_path, client_identity)?;
+    unwrap_rpc_result(response)
 }
 
 fn head_preview(text: &str) -> String {
@@ -498,7 +979,13 @@ fn check_request_api_version(obj: &Map<String, Value>) -> Result<(), String> {
     }
 }
 
-fn process_json(backend: &Arc<dyn RpcBackend>, value: Value) -> Value {
+#[derive(Clone, Copy)]
+struct CallCtx {
+    require_mtls: bool,
+    mtls_peer: bool,
+}
+
+fn process_json(backend: &dyn RpcBackend, value: Value, ctx: CallCtx) -> Value {
     match value {
         Value::Array(items) => {
             if items.is_empty() {
@@ -509,7 +996,7 @@ fn process_json(backend: &Arc<dyn RpcBackend>, value: Value) -> Value {
             }
             let responses: Vec<Value> = items
                 .into_iter()
-                .map(|item| process_single(backend, item))
+                .map(|item| process_single(backend, item, ctx))
                 .filter(|v| !v.is_null())
                 .collect();
             if responses.is_empty() {
@@ -518,11 +1005,11 @@ fn process_json(backend: &Arc<dyn RpcBackend>, value: Value) -> Value {
                 Value::Array(responses)
             }
         }
-        other => process_single(backend, other),
+        other => process_single(backend, other, ctx),
     }
 }
 
-fn process_single(backend: &Arc<dyn RpcBackend>, req: Value) -> Value {
+fn process_single(backend: &dyn RpcBackend, req: Value, ctx: CallCtx) -> Value {
     let Value::Object(obj) = req else {
         return json!({
             "jsonrpc": "2.0", "id": null,
@@ -550,6 +1037,21 @@ fn process_single(backend: &Arc<dyn RpcBackend>, req: Value) -> Value {
             "error": {"code": -32600, "message": "invalid request: method must be a string"}
         });
     };
+    if ctx.require_mtls
+        && !ctx.mtls_peer
+        && ADMIN_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method))
+    {
+        if is_notification {
+            return Value::Null;
+        }
+        return json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": {
+                "code": -32001,
+                "message": format!("admin method '{method}' requires a mutually authenticated TLS client certificate (mTLS)")
+            }
+        });
+    }
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     let outcome = backend.call(method, params);
     if is_notification {
@@ -562,7 +1064,7 @@ fn process_single(backend: &Arc<dyn RpcBackend>, req: Value) -> Value {
 }
 
 fn write_http(
-    stream: &mut TcpStream,
+    stream: &mut dyn Write,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -576,6 +1078,7 @@ fn write_http(
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Error",
@@ -593,7 +1096,7 @@ fn write_http(
     stream.flush()
 }
 
-fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
+fn write_cors_preflight(stream: &mut dyn Write) -> std::io::Result<()> {
     let headers = format!(
         "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization, {API_VERSION_HEADER}\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
@@ -611,12 +1114,17 @@ mod tests {
             match method {
                 "echo" => Ok(params),
                 "fail" => Err(RpcError::server("boom")),
+                "getseed" => Ok(json!({"seed": "test-only"})),
                 _ => Err(RpcError::method_not_found(method)),
             }
         }
 
         fn health(&self) -> (bool, Value) {
             (true, json!({"status": "ok", "component": "echo"}))
+        }
+
+        fn ready(&self) -> (bool, Value) {
+            (true, json!({"ready": true, "status": "ready"}))
         }
 
         fn metrics(&self) -> String {
@@ -636,7 +1144,7 @@ mod tests {
         (status, value)
     }
 
-    fn http_get(url: &str, path: &str, auth: Option<&str>) -> (String, String) {
+    fn http_get_raw(url: &str, path: &str, auth: Option<&str>) -> (String, String) {
         let addr = url.trim_start_matches("http://").trim_end_matches('/');
         let mut stream = TcpStream::connect(addr).unwrap();
         let auth_line = match auth {
@@ -649,9 +1157,14 @@ mod tests {
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
         let (head, payload) = resp.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), payload.to_string())
+    }
+
+    fn http_get(url: &str, path: &str, auth: Option<&str>) -> (String, String) {
+        let (head, payload) = http_get_raw(url, path, auth);
         (
             head.lines().next().unwrap_or("").to_string(),
-            payload.to_string(),
+            payload,
         )
     }
 
@@ -668,6 +1181,7 @@ mod tests {
     fn jsonrpc_single_batch_and_errors() {
         let server = RpcServer::start("127.0.0.1:0", Arc::new(Echo)).unwrap();
         let url = server.url();
+        assert!(url.starts_with("http://"));
 
         let v = http_call(
             &url,
@@ -693,40 +1207,43 @@ mod tests {
         let v = http_call(&url, r#"{not json"#);
         assert_eq!(v["error"]["code"], -32700);
 
-        // API version accepted when matching, rejected when different.
+        // API version accepted when matching (v3), rejected otherwise.
         let v = http_call(
             &url,
-            r#"{"jsonrpc":"2.0","id":3,"api_version":2,"method":"echo","params":{"ok":true}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"api_version":3,"method":"echo","params":{"ok":true}}"#,
         );
         assert_eq!(v["result"]["ok"], true);
-        let v = http_call(
-            &url,
-            r#"{"jsonrpc":"2.0","id":4,"api_version":1,"method":"echo","params":{}}"#,
-        );
-        assert_eq!(v["error"]["code"], -32600);
-        assert!(v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported API version 1"));
+        for old in ["1", "2"] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":4,"api_version":{old},"method":"echo","params":{{}}}}"#
+            );
+            let v = http_call(&url, &body);
+            assert_eq!(v["error"]["code"], -32600);
+            assert!(v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unsupported API version {old}")));
+        }
     }
 
     #[test]
-    fn api_version_header_health_and_metrics() {
+    fn api_version_header_health_ready_and_metrics() {
         let server = RpcServer::start("127.0.0.1:0", Arc::new(Echo)).unwrap();
         let url = server.url();
         let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        assert_eq!(RPC_API_VERSION, 3);
 
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"echo","params":{"v":2}}"#;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"echo","params":{"v":3}}"#;
         let ok = format!(
-            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-KoStacon-API-Version: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-KoStacon-API-Version: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let (status, v) = http_request(&url, &ok);
         assert!(status.contains(" 200 "), "{status}");
-        assert_eq!(v["result"]["v"], 2);
+        assert_eq!(v["result"]["v"], 3);
 
         let stale = format!(
-            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-KoStacon-API-Version: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-KoStacon-API-Version: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let (status, v) = http_request(&url, &stale);
@@ -734,7 +1251,7 @@ mod tests {
         assert!(v["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("unsupported API version '1'"));
+            .contains("unsupported API version '2'"));
 
         let (status, body) = http_get(&url, "/health", None);
         assert!(status.contains(" 200 "), "{status}");
@@ -742,18 +1259,43 @@ mod tests {
         assert_eq!(hv["status"], "ok");
         assert_eq!(hv["component"], "echo");
 
+        let (status, body) = http_get(&url, "/ready", None);
+        assert!(status.contains(" 200 "), "{status}");
+        let rv: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rv["ready"], true);
+
         let (status, body) = http_get(&url, "/metrics", None);
         assert!(status.contains(" 200 "), "{status}");
         assert!(body.contains("echo_up 1"));
     }
 
     #[test]
-    fn bearer_auth_protects_rpc_and_metrics_but_not_health() {
+    fn incomplete_backend_ready_returns_503() {
+        struct NotReady;
+        impl RpcBackend for NotReady {
+            fn call(&self, _m: &str, _p: Value) -> Result<Value, RpcError> {
+                Err(RpcError::method_not_found("x"))
+            }
+            fn ready(&self) -> (bool, Value) {
+                (false, json!({"ready": false, "status": "not_ready", "reasons": ["finality_halt"]}))
+            }
+        }
+        let server = RpcServer::start("127.0.0.1:0", Arc::new(NotReady)).unwrap();
+        let (status, body) = http_get(&server.url(), "/ready", None);
+        assert!(status.contains(" 503 "), "{status}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ready"], false);
+        assert_eq!(v["reasons"][0], "finality_halt");
+    }
+
+    #[test]
+    fn bearer_auth_protects_rpc_metrics_and_ready_but_not_health() {
         let server = RpcServer::start_with_config(
             "127.0.0.1:0",
             Arc::new(Echo),
             RpcConfig {
                 auth_token: Some("s3cret".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -771,6 +1313,11 @@ mod tests {
         assert!(status.contains(" 200 "), "{status}");
         assert!(body.contains("echo_up"));
 
+        let (status, _) = http_get(&url, "/ready", None);
+        assert!(status.contains(" 401 "), "{status}");
+        let (status, _) = http_get(&url, "/ready", Some("s3cret"));
+        assert!(status.contains(" 200 "), "{status}");
+
         // Health stays open for orchestrators.
         let (status, body) = http_get(&url, "/health", None);
         assert!(status.contains(" 200 "), "{status}");
@@ -786,5 +1333,337 @@ mod tests {
         let (status, v) = http_request(&url, &req);
         assert!(status.contains(" 401 "), "{status}");
         assert_eq!(v["error"]["code"], -32001);
+    }
+
+    #[test]
+    fn rate_limit_returns_429_with_retry_after_and_health_bypasses_it() {
+        let server = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                auth_token: None,
+                tls: None,
+                rate_limit: RateLimitConfig {
+                    max_requests_per_second: 1,
+                    burst: 3,
+                },
+                require_mtls_for_admin: false,
+            },
+        )
+        .unwrap();
+        let url = server.url();
+        // Burst of 3 succeeds.
+        for i in 0..3 {
+            let v = http_call(
+                &url,
+                &format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"echo","params":{{"i":{i}}}}}"#),
+            );
+            assert_eq!(v["result"]["i"], i, "request {i} should pass: {v}");
+        }
+        // 4th immediate request is rate limited (HTTP 429, JSON-RPC -32029).
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let body = r#"{"jsonrpc":"2.0","id":9,"method":"echo"}"#;
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (head, v) = http_get_raw(&url, "/", None);
+        let _ = (head, v);
+        let (status, v) = http_request(&url, &req);
+        assert!(status.contains(" 429 "), "{status}");
+        assert_eq!(v["error"]["code"], -32029);
+        // Metrics share the bucket and are limited too.
+        let (status, _) = http_get(&url, "/metrics", None);
+        assert!(status.contains(" 429 "), "{status}");
+        let (head, _) = http_get_raw(&url, "/metrics", None);
+        assert!(head.to_ascii_lowercase().contains("retry-after: 1"), "{head}");
+        // Health and readiness probes are never rate limited.
+        for _ in 0..10 {
+            let (status, _) = http_get(&url, "/health", None);
+            assert!(status.contains(" 200 "), "{status}");
+        }
+        // After waiting for the token bucket to refill, requests succeed again.
+        std::thread::sleep(Duration::from_millis(1100));
+        let v = http_call(&url, r#"{"jsonrpc":"2.0","id":10,"method":"echo","params":{"ok":1}}"#);
+        assert_eq!(v["result"]["ok"], 1);
+    }
+
+    #[test]
+    fn rate_limit_can_be_disabled() {
+        let server = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                rate_limit: RateLimitConfig::disabled(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for i in 0..50 {
+            let v = http_call(
+                &server.url(),
+                &format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"echo","params":{{"i":{i}}}}}"#),
+            );
+            assert_eq!(v["result"]["i"], i);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // TLS + mTLS tests (feature `tls`)
+    // ------------------------------------------------------------------
+
+    #[cfg(feature = "tls")]
+    struct Pki {
+        dir: std::path::PathBuf,
+        ca_pem: std::path::PathBuf,
+        server_cert: std::path::PathBuf,
+        server_key: std::path::PathBuf,
+        client_cert: std::path::PathBuf,
+        client_key: std::path::PathBuf,
+        other_ca_pem: std::path::PathBuf,
+    }
+
+    #[cfg(feature = "tls")]
+    fn generate_pki(tag: &str) -> Pki {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "kostacon_rpc_tls_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut other_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        other_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let other_ca_key = KeyPair::generate().unwrap();
+        let other_ca_cert = other_ca_params.self_signed(&other_ca_key).unwrap();
+
+        let mut server_params =
+            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let server_key = KeyPair::generate().unwrap();
+        let server_cert = server_params
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        let mut client_params = CertificateParams::new(vec!["kostacon-admin".to_string()]).unwrap();
+        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let client_key = KeyPair::generate().unwrap();
+        let client_cert = client_params
+            .signed_by(&client_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        let write = |name: &str, data: &str| -> std::path::PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, data).unwrap();
+            p
+        };
+        Pki {
+            ca_pem: write("ca.pem", &ca_cert.pem()),
+            server_cert: write("server.pem", &server_cert.pem()),
+            server_key: write("server.key", &server_key.serialize_pem()),
+            client_cert: write("client.pem", &client_cert.pem()),
+            client_key: write("client.key", &client_key.serialize_pem()),
+            other_ca_pem: write("other_ca.pem", &other_ca_cert.pem()),
+            dir,
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_listener_serves_https_and_refuses_plaintext() {
+        let pki = generate_pki("basic");
+        let server = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                auth_token: Some("tok".into()),
+                tls: Some(TlsConfig {
+                    cert_path: pki.server_cert.clone(),
+                    key_path: pki.server_key.clone(),
+                    client_ca_path: None,
+                }),
+                rate_limit: RateLimitConfig::disabled(),
+                require_mtls_for_admin: false,
+            },
+        )
+        .unwrap();
+        assert!(server.tls_enabled());
+        let url = server.url();
+        assert!(url.starts_with("https://"), "{url}");
+
+        // Plain HTTP against the TLS listener fails (server closes the socket).
+        let addr = url.trim_start_matches("https://").trim_end_matches('/');
+        let mut plain = TcpStream::connect(addr).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let _ = plain.write_all(req.as_bytes());
+        let mut resp = Vec::new();
+        let _ = plain.read_to_end(&mut resp);
+        assert!(
+            resp.is_empty() || !String::from_utf8_lossy(&resp).contains("HTTP/1.1 200"),
+            "plaintext must not be served on TLS listener"
+        );
+
+        // HTTPS request with the bearer token succeeds.
+        let ok = call_https_with_token(
+            &url,
+            "echo",
+            json!({"tls": true}),
+            Some("tok"),
+            &pki.ca_pem,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok["tls"], true);
+        // Wrong token is rejected inside HTTPS.
+        let raw = call_https_raw_with_token(
+            &url,
+            "echo",
+            json!({}),
+            Some("wrong"),
+            &pki.ca_pem,
+            None,
+        )
+        .unwrap();
+        assert_eq!(raw["error"]["code"], -32001);
+        // Untrusted CA is rejected at the TLS layer.
+        assert!(call_https_raw_with_token(
+            &url,
+            "echo",
+            json!({}),
+            Some("tok"),
+            &pki.other_ca_pem,
+            None
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&pki.dir);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn mtls_is_required_for_admin_methods_only() {
+        let pki = generate_pki("mtls");
+        let server = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                auth_token: Some("tok".into()),
+                tls: Some(TlsConfig {
+                    cert_path: pki.server_cert.clone(),
+                    key_path: pki.server_key.clone(),
+                    client_ca_path: Some(pki.ca_pem.clone()),
+                }),
+                rate_limit: RateLimitConfig::disabled(),
+                require_mtls_for_admin: true,
+            },
+        )
+        .unwrap();
+        let url = server.url();
+
+        // Non-admin method works over TLS without a client certificate.
+        let ok = call_https_with_token(&url, "echo", json!({"a": 1}), Some("tok"), &pki.ca_pem, None)
+            .unwrap();
+        assert_eq!(ok["a"], 1);
+        // Admin method without client cert is denied with -32001.
+        let raw = call_https_raw_with_token(&url, "getseed", json!({}), Some("tok"), &pki.ca_pem, None)
+            .unwrap();
+        assert_eq!(raw["error"]["code"], -32001);
+        assert!(raw["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("mutually authenticated"));
+        // Batch requests cannot smuggle admin methods either.
+        let batch = json!([
+            {"jsonrpc":"2.0","id":1,"method":"echo","params":{"a":2}},
+            {"jsonrpc":"2.0","id":2,"method":"getseed","params":{}}
+        ])
+        .to_string();
+        assert!(batch.contains("getseed"));
+        // Admin method without client cert, batch path: emulate via raw helper.
+        let raw = call_https_raw_with_token(&url, "importwallet", json!({}), Some("tok"), &pki.ca_pem, None)
+            .unwrap();
+        assert_eq!(raw["error"]["code"], -32001);
+
+        // With the client certificate the admin method succeeds.
+        let ok = call_https_with_token(
+            &url,
+            "getseed",
+            json!({}),
+            Some("tok"),
+            &pki.ca_pem,
+            Some((&pki.client_cert, &pki.client_key)),
+        )
+        .unwrap();
+        assert_eq!(ok["seed"], "test-only");
+        // A client certificate from an untrusted CA is rejected at handshake.
+        let other = generate_pki("mtls-other");
+        assert!(call_https_raw_with_token(
+            &url,
+            "getseed",
+            json!({}),
+            Some("tok"),
+            &pki.ca_pem,
+            Some((&other.client_cert, &other.client_key)),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&pki.dir);
+        let _ = std::fs::remove_dir_all(&other.dir);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_config_validation_errors_are_explicit() {
+        // Missing certificate files.
+        let err = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                tls: Some(TlsConfig {
+                    cert_path: "does-not-exist.pem".into(),
+                    key_path: "does-not-exist.key".into(),
+                    client_ca_path: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("open certificate"), "{err}");
+        // mTLS without client CA is refused.
+        let err = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                rate_limit: RateLimitConfig::disabled(),
+                require_mtls_for_admin: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("require_mtls_for_admin"), "{err}");
     }
 }

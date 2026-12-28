@@ -19,6 +19,7 @@ kostacon-storage = { path = "../kostacon-storage" }
 kostacon-wallet = { path = "../kostacon-wallet" }
 kostacon-net = { path = "../kostacon-net" }
 kostacon-rpc = { path = "../kostacon-rpc" }
+kostacon-spv = { path = "../kostacon-spv" }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,8 +29,16 @@ sha2.workspace = true
 default = ["pow"]
 # SHA-256 proof of work with LWMA difficulty (deployment default).
 pow = ["kostacon-core/pow"]
-# Placeholder feature selecting the proof-of-useful-work engine. v0.2.0 does
-# NOT implement PoUW: the selected engine returns an explicit error at startup
-# and on every consensus call. The P2P, storage, wallet and RPC layers do not
-# change when a real PoUW engine replaces it behind `ConsensusEngine`.
+# Real matmul Proof-of-Useful-Work engine (GF(2^31-1) matmul, Blake3 target,
+# cost-aware LWMA). Select it with `consensus = "pouw"` in the node config.
 pouw = ["kostacon-core/pouw"]
+# `.onion` peers + bootstrap via a local SOCKS5 proxy (tor/arti).
+tor = ["kostacon-net/tor"]
+# TLS listener (rustls) for JSON-RPC and metrics.
+tls = ["kostacon-rpc/tls"]
+# Optional cover traffic (Dandelion++ dummy fluff transactions).
+cover_traffic = []
+
+[dev-dependencies]
+kostacon-storage = { path = "../kostacon-storage" }
+proptest.workspace = true

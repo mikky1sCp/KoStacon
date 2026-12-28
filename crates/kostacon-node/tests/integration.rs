@@ -1,5 +1,5 @@
 #![cfg(feature = "pow")]
-//! End-to-end acceptance test for KoStacon v0.2.0 (default `pow` engine).
+//! End-to-end acceptance test for KoStacon v0.3.0 (default `pow` engine).
 //!
 //! Covers, against real TCP sockets, SQLite files, HTTP JSON-RPC and threads:
 //! * two nodes handshake and sync mined blocks;
@@ -17,9 +17,14 @@
 //! * RPC formatting never exposes plaintext amounts, addresses or keys for
 //!   chain data.
 //!
-//! v0.2.0-specific features (subaddresses, seed restore, encrypted wallet,
-//! Dandelion++, headers-first, RPC v2 auth/metrics) are covered in
-//! `tests/v2_features.rs`.
+//! v0.3.0-specific features (Argon2id wallet, seed restore, persistent finality
+//! halt, Dandelion++ epochs/cover traffic, SPV proofs, PoUW, Tor transport, TLS,
+//! rate limiting, schema v3) are covered in the other test files under
+//! `crates/kostacon-node/tests/` and `crates/kostacon-spv/tests/`.
+//!
+//! v0.3.0 unlock rule: every output (coinbase and regular) is locked for
+//! COINBASE_MATURITY = 10 blocks. With 20 mined blocks the wallet has 11
+//! unlocked coinbases at next height 21 (heights 1..=11).
 
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
 use kostacon_core::storage::Storage;
@@ -230,10 +235,10 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
 
     let info0 = a.rpc("getinfo", json!([]));
     assert_eq!(info0["height"], 0);
-    assert_eq!(info0["version"], "0.2.0");
-    assert_eq!(info0["protocol_version"], "0.2.0");
-    assert_eq!(info0["api_version"], 2);
-    assert_eq!(info0["p2p_protocol_version"], 2);
+    assert_eq!(info0["version"], "0.3.0");
+    assert_eq!(info0["protocol_version"], "0.3.0");
+    assert_eq!(info0["api_version"], 3);
+    assert_eq!(info0["p2p_protocol_version"], 3);
     assert_eq!(info0["privacy"]["ring_size"], 8);
     assert_eq!(info0["privacy"]["min_ring_size"], 8);
     assert_eq!(info0["privacy"]["max_ring_size"], 16);
@@ -251,7 +256,13 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         info0["privacy"]["hidden"],
         json!(["sender", "recipient", "amount"])
     );
-    assert_eq!(info0["engine"], "sha256-pow-v2-lwma");
+    assert_eq!(info0["engine"], "sha256-pow-v3-lwma");
+    assert_eq!(info0["engine_pouw"], false);
+    assert!(info0["privacy"]["decoy_selection"]
+        .as_str()
+        .unwrap()
+        .contains("gamma(k=19.28"));
+    assert_eq!(info0["privacy"]["cover_traffic"]["default"], "off (opt-in via --cover-traffic / config cover_traffic = true)");
     assert_eq!(info0["consensus"]["finality_depth"], 12);
     assert!(info0["finality_halt"].is_null());
     // The legacy bit-decomposition OR-proof name must be gone from info.
@@ -261,9 +272,10 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         .contains("bit-decomposition"));
 
     // ------------------------------------------------------------------
-    // 2. Wallet A creates an address, mines 12 blocks; B syncs all of them.
-    //    12 blocks leave 8 unlocked coinbase outputs (h1..h8), the minimum
-    //    needed for a ring of 8 (1 real + 7 decoys).
+    // 2. Wallet A creates an address, mines 20 blocks; B syncs all of them.
+    //    v0.3.0: outputs unlock after 10 blocks, so 20 blocks leave 11
+    //    unlocked coinbase outputs (h1..h11) at next height 21, enough for a
+    //    ring of 8 (1 real + 7 gamma-selected decoys).
     // ------------------------------------------------------------------
     let addr_a_value = a.rpc("getnewaddress", json!([]));
     let addr_a = addr_a_value
@@ -275,15 +287,15 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     assert_eq!(addrs_a.as_array().unwrap().len(), 1);
     assert_eq!(addrs_a[0]["address"], addr_a);
 
-    let mined = a.rpc("generateblocks", json!([12]));
-    assert_eq!(mined.as_array().unwrap().len(), 12);
-    assert_eq!(a.rpc("getblockcount", json!([])), json!(12));
+    let mined = a.rpc("generateblocks", json!([20]));
+    assert_eq!(mined.as_array().unwrap().len(), 20);
+    assert_eq!(a.rpc("getblockcount", json!([])), json!(20));
     assert!(
         wait_for(
-            || b.rpc_opt("getblockcount", json!([])) == Some(json!(12)),
+            || b.rpc_opt("getblockcount", json!([])) == Some(json!(20)),
             Duration::from_secs(60)
         ),
-        "node B failed to sync 12 blocks: height={}",
+        "node B failed to sync 20 blocks: height={}",
         b.service.height()
     );
     assert_eq!(
@@ -321,19 +333,19 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     assert_eq!(bad_selector["error"]["code"], -32602);
 
     // ------------------------------------------------------------------
-    // 3. A's balance after 12 blocks: 8 unlocked coinbases, 4 immature.
-    //    (Coinbase at height h unlocks at h + 5; next block height is 13:
-    //    h1..h8 are unlocked, h9..h12 are immature. The genesis coinbase
-    //    pays the founder address, not A.)
+    // 3. A's balance after 20 blocks: 11 unlocked coinbases, 9 immature.
+    //    (v0.3.0: every output at height h unlocks at h + 10; next block
+    //    height is 21, so h1..h11 are unlocked and h12..h20 are immature. The
+    //    genesis coinbase pays the founder address, not A.)
     // ------------------------------------------------------------------
     let bal_a0 = a.rpc("getbalance", json!([]));
-    assert_eq!(bal_a0["available"], 8 * 50 * KST);
-    assert_eq!(bal_a0["immature"], 4 * 50 * KST);
-    assert_eq!(bal_a0["total"], 12 * 50 * KST);
+    assert_eq!(bal_a0["available"], 11 * 50 * KST);
+    assert_eq!(bal_a0["immature"], 9 * 50 * KST);
+    assert_eq!(bal_a0["total"], 20 * 50 * KST);
     assert_eq!(bal_a0["spent"], 0);
-    assert_eq!(bal_a0["available_kst"], "400.00000000");
+    assert_eq!(bal_a0["available_kst"], "550.00000000");
 
-    // getwalletinfo exposes the v0.2.0 wallet state (subaddresses, encryption).
+    // getwalletinfo exposes the wallet state (subaddresses, encryption).
     let winfo = a.rpc("getwalletinfo", json!([]));
     assert_eq!(winfo["encrypted_at_rest"], false);
     assert_eq!(winfo["ring_size"], 8);
@@ -365,10 +377,10 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     );
     assert_eq!(tx1_json["coinbase"], false);
     assert_eq!(tx1_json["coinbase_height"], Value::Null);
-    assert_eq!(tx1_json["version"], 2);
+    assert_eq!(tx1_json["version"], 3);
     assert_eq!(tx1_json["fee_tier"], 0);
     assert_eq!(tx1_json["inputs"].as_array().unwrap().len(), 1);
-    // v0.2.0 consensus policy: ring of 8 (1 real + 7 decoys) by default.
+    // v0.3.0 consensus policy: ring of 8 (1 real + 7 gamma-weighted decoys) by default.
     assert_eq!(tx1_json["inputs"][0]["ring"].as_array().unwrap().len(), 8);
     let sig = &tx1_json["inputs"][0]["signature"];
     assert!(sig["c1"].is_string() && sig["d"].is_string());
@@ -475,9 +487,9 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         &ChainState::from_blocks(&a.service.active_blocks_snapshot()),
         &HashSet::new(),
         &HashSet::new(),
-        13,
+        21,
     )
-    .expect("tx1 must validate against height-12 state at next height 13");
+    .expect("tx1 must validate against height-20 state at next height 21");
 
     // Mempool-level double spend: tx2 reuses the key image of tx1.
     let err = a.rpc_err("sendrawtransaction", json!([tx2_json.clone()]));
@@ -514,17 +526,17 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     );
 
     // ------------------------------------------------------------------
-    // 6. Mine block 13 on A (includes tx1); B syncs. Balances update.
+    // 6. Mine block 21 on A (includes tx1); B syncs. Balances update.
     // ------------------------------------------------------------------
     let mined13 = a.rpc("generateblocks", json!([1]));
     assert_eq!(mined13.as_array().unwrap().len(), 1);
     let hash13 = mined13[0].as_str().unwrap().to_string();
     assert!(
         wait_for(
-            || b.rpc_opt("getblockcount", json!([])) == Some(json!(13)),
+            || b.rpc_opt("getblockcount", json!([])) == Some(json!(21)),
             Duration::from_secs(30)
         ),
-        "node B did not sync block 13: height={}",
+        "node B did not sync block 21: height={}",
         b.service.height()
     );
     assert!(
@@ -534,7 +546,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
                 == Some(true),
             Duration::from_secs(10)
         ),
-        "B mempool not cleared after block 13: {}",
+        "B mempool not cleared after block 21: {}",
         b.rpc("getmempoolinfo", json!([]))
     );
     assert_eq!(
@@ -543,33 +555,34 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     );
     assert_eq!(a.rpc("getbestblockhash", json!([])), json!(hash13));
 
-    // B owns exactly the 20 KST recipient output; it is spendable next block.
+    // B owns exactly the 20 KST recipient output at height 21. v0.3.0 locks
+    // every output for 10 blocks, so at next height 22 it is immature.
     let bal_b = b.rpc("getbalance", json!([]));
-    assert_eq!(bal_b["available"], 20 * KST, "B available balance: {bal_b}");
+    assert_eq!(bal_b["available"], 0, "B available balance: {bal_b}");
     assert_eq!(bal_b["total"], 20 * KST);
-    assert_eq!(bal_b["immature"], 0);
+    assert_eq!(bal_b["immature"], 20 * KST);
     assert_eq!(bal_b["spent"], 0);
 
-    // A: unlocked coinbases h1..h9 at next height 14 (9 of them) minus the
-    // spent h1 coinbase (8 * 50 = 400 KST) + 29.99 change = 429.99 available;
-    // immature h10..h13 (4 * 50 = 200); spent one coinbase = 50; wallet
-    // total = available + immature = 629.99 KST (13 coinbases 650 + 29.99
-    // change - 50 spent).
+    // A at next height 22: unlocked coinbases h1..h12 (12) minus the spent
+    // one = 11 * 50 = 550 KST available; immature coinbases h13..h21 (9 * 50 =
+    // 450 KST) plus the 29.99 KST change output at height 21 (unlocks at 31);
+    // spent one coinbase = 50; total = 550 + 479.99 = 1029.99 KST (21
+    // coinbases 1050 + 29.99 change - 50 spent).
     let bal_a1 = a.rpc("getbalance", json!([]));
     assert_eq!(
-        bal_a1["available"], 42_999_000_000u64,
+        bal_a1["available"], 55_000_000_000u64,
         "A available: {bal_a1}"
     );
-    assert_eq!(bal_a1["immature"], 200 * KST, "A immature: {bal_a1}");
+    assert_eq!(bal_a1["immature"], 47_999_000_000u64, "A immature: {bal_a1}");
     assert_eq!(bal_a1["spent"], 50 * KST, "A spent: {bal_a1}");
-    assert_eq!(bal_a1["total"], 62_999_000_000u64, "A total: {bal_a1}");
+    assert_eq!(bal_a1["total"], 102_999_000_000u64, "A total: {bal_a1}");
 
     // Confirmed tx metadata.
     let raw1 = a.rpc("getrawtransaction", json!([txid1_hex]));
     assert_eq!(raw1["txid"], txid1_hex);
-    assert_eq!(raw1["version"], 2);
+    assert_eq!(raw1["version"], 3);
     assert_eq!(raw1["fee_tier"], 0);
-    assert_eq!(raw1["block_height"], 13);
+    assert_eq!(raw1["block_height"], 21);
     assert_eq!(raw1["block_hash"], hash13);
     assert_eq!(raw1["confirmations"], 1);
     assert_eq!(raw1["in_mempool"], false);
@@ -598,12 +611,12 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     // ------------------------------------------------------------------
     // 7. Block/transaction RPC privacy, including verbose=false hex form.
     // ------------------------------------------------------------------
-    let block13 = a.rpc("getblock", json!([13]));
+    let block13 = a.rpc("getblock", json!([21]));
     assert_eq!(block13["tx_count"], 2);
     assert_eq!(block13["hash"], hash13);
-    assert_eq!(block13["version"], 2);
+    assert_eq!(block13["version"], 3);
     assert_no_private_keys(&block13, "getblock height 13");
-    let block13_full = a.rpc("getblock", json!([13, 2]));
+    let block13_full = a.rpc("getblock", json!([21, 2]));
     assert_eq!(block13_full["transactions"].as_array().unwrap().len(), 2);
     assert_eq!(block13_full["transactions"][1]["fee_tier"], 0);
     assert_no_private_keys(&block13_full, "getblock verbosity 2 height 13");
@@ -621,7 +634,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     // Raw transaction encoding has no derived/metadata fields such as `txid`;
     // the txid is computed from the body.
     assert!(raw1_hex_decoded.get("txid").is_none());
-    assert_eq!(raw1_hex_decoded["version"], 2);
+    assert_eq!(raw1_hex_decoded["version"], 3);
     assert_eq!(raw1_hex_decoded["fee_tier"], 0);
     assert_eq!(raw1_hex_decoded["inputs"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -674,7 +687,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     assert_eq!(view_only_arr.len(), 1, "view-only scan: {view_only}");
     assert_eq!(view_only_arr[0]["amount"], 20 * KST);
     assert_eq!(view_only_arr[0]["txid"], txid1_hex);
-    assert_eq!(view_only_arr[0]["height"], 13);
+    assert_eq!(view_only_arr[0]["height"], 21);
     assert_eq!(view_only_arr[0]["coinbase"], false);
     assert!(view_only_arr[0]["spent"].is_null());
     assert!(view_only_arr[0]["key_image"].is_null());
@@ -687,7 +700,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
             "view_key": b_view_hex,
             "spend_key": b_spend_hex,
             "address": addr_b,
-            "from_height": 13
+            "from_height": 21
         }),
     );
     assert_eq!(full.as_array().unwrap().len(), 1);
@@ -720,11 +733,11 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         json!({
             "view_key": encode_secret(&a_view),
             "spend_key": encode_secret(&a_spend),
-            "from_height": 13
+            "from_height": 21
         }),
     );
     let a_scan_arr = a_scan.as_array().unwrap();
-    assert_eq!(a_scan_arr.len(), 2, "A scan from height 13: {a_scan}");
+    assert_eq!(a_scan_arr.len(), 2, "A scan from height 21: {a_scan}");
     let mut a_amounts: Vec<u64> = a_scan_arr
         .iter()
         .map(|o| o["amount"].as_u64().unwrap())
@@ -733,7 +746,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     // Change = 50 - 20 - 0.01 fee = 29.99; coinbase at block 13 = 50.
     assert_eq!(a_amounts, vec![2_999_000_000u64, 5_000_000_000u64]);
     for out in a_scan_arr {
-        assert_eq!(out["height"], 13);
+        assert_eq!(out["height"], 21);
         assert_eq!(out["spent"], false);
     }
 
@@ -825,22 +838,22 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     {
         let probe = SqliteStorage::open(dir_a.join("chain.sqlite")).unwrap();
         let loaded = probe.load_all_blocks().unwrap();
-        assert_eq!(loaded.len(), 14, "genesis + 13 blocks persisted");
+        assert_eq!(loaded.len(), 22, "genesis + 21 blocks persisted");
         let stored_tip = probe.load_tip_hash().unwrap().expect("tip persisted");
         assert_eq!(hex_encode(&stored_tip), tip10);
         assert_eq!(
             probe.get_meta("chain_id").unwrap(),
             Some(hex_encode(&genesis.hash()))
         );
-        // 1 genesis output + 13 coinbase outputs (blocks 1..13) + 2 tx1 outputs.
-        assert_eq!(probe.canonical_output_count().unwrap(), 16);
+        // 1 genesis output + 21 coinbase outputs (blocks 1..21) + 2 tx1 outputs.
+        assert_eq!(probe.canonical_output_count().unwrap(), 24);
         // One spent key image from tx1 in chain state tables.
         assert_eq!(probe.canonical_key_image_count().unwrap(), 1);
     }
 
     let a2 = TestNode::start(&dir_a, Some(&b_p2p));
-    assert_eq!(a2.service.height(), 13);
-    assert_eq!(a2.rpc("getblockcount", json!([])), json!(13));
+    assert_eq!(a2.service.height(), 21);
+    assert_eq!(a2.rpc("getblockcount", json!([])), json!(21));
     assert_eq!(a2.rpc("getbestblockhash", json!([])), json!(tip10));
     assert_eq!(a2.rpc("getbalance", json!([])), bal_a1);
     let addrs_a_after = a2.rpc("getaddresses", json!([]));
@@ -849,7 +862,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     assert!(a2.service.key_images_snapshot().contains(&ki1_bytes));
     let raw1_after = a2.rpc("getrawtransaction", json!([txid1_hex]));
     assert_eq!(raw1_after["txid"], txid1_hex);
-    assert_eq!(raw1_after["block_height"], 13);
+    assert_eq!(raw1_after["block_height"], 21);
     assert_eq!(raw1_after["confirmations"], 1);
 
     // Reused key image is still rejected from restored state.
@@ -859,8 +872,10 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         "expected double-spend rejection after restart, got: {err_after_restart}"
     );
 
-    // A2 reconnects to B as an outbound peer; mine block 14 on A2 and watch B
-    // accept it over the network.
+    // A2 reconnects to B as an outbound peer; mine blocks 22..=31 on A2 and
+    // watch B accept them over the network. Block 31 brings A's change output
+    // (height 21, unlock 31) and B's 20 KST output (height 21, unlock 31) into
+    // the spendable set at next height 32.
     assert!(
         wait_for(
             || a2.service.peer_count() == 1 && b.service.peer_count() == 1,
@@ -870,14 +885,14 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
         a2.service.peer_count(),
         b.service.peer_count()
     );
-    let mined11 = a2.rpc("generateblocks", json!([1]));
-    assert_eq!(mined11.as_array().unwrap().len(), 1);
+    let mined11 = a2.rpc("generateblocks", json!([10]));
+    assert_eq!(mined11.as_array().unwrap().len(), 10);
     assert!(
         wait_for(
-            || b.rpc_opt("getblockcount", json!([])) == Some(json!(14)),
-            Duration::from_secs(30)
+            || b.rpc_opt("getblockcount", json!([])) == Some(json!(31)),
+            Duration::from_secs(60)
         ),
-        "B did not sync block 14 from restarted A2: height={}",
+        "B did not sync blocks 22..31 from restarted A2: height={}",
         b.service.height()
     );
     assert_eq!(
@@ -887,7 +902,8 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     let err_after_block11 = a2.rpc_err("sendrawtransaction", json!([tx2_json.clone()]));
     assert!(err_after_block11.contains("double spend"));
 
-    // B still tracks its 20 KST at height 14.
+    // B's 20 KST output from height 21 unlocks at height 31 and is now
+    // spendable at next height 32.
     assert_eq!(b.rpc("getbalance", json!([]))["available"], 20 * KST);
 
     // ------------------------------------------------------------------
@@ -903,7 +919,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     b.shutdown();
     {
         let probe_b = SqliteStorage::open(dir_b.join("chain.sqlite")).unwrap();
-        assert_eq!(probe_b.load_all_blocks().unwrap().len(), 15);
+        assert_eq!(probe_b.load_all_blocks().unwrap().len(), 32);
         assert_eq!(probe_b.canonical_key_image_count().unwrap(), 1);
         assert_eq!(
             hex_encode(&probe_b.load_tip_hash().unwrap().unwrap()),
@@ -912,14 +928,14 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     }
 
     let b2 = TestNode::start(&dir_b, None);
-    assert_eq!(b2.service.height(), 14);
-    assert_eq!(b2.rpc("getblockcount", json!([])), json!(14));
+    assert_eq!(b2.service.height(), 31);
+    assert_eq!(b2.rpc("getblockcount", json!([])), json!(31));
     assert_eq!(b2.rpc("getbestblockhash", json!([])), json!(b_tip11));
     assert_eq!(b2.rpc("getbalance", json!([])), b_bal_before_restart);
     let raw1_b2 = b2.rpc("getrawtransaction", json!([txid1_hex]));
     assert_eq!(raw1_b2["txid"], txid1_hex);
-    assert_eq!(raw1_b2["block_height"], 13);
-    assert_eq!(raw1_b2["confirmations"], 2);
+    assert_eq!(raw1_b2["block_height"], 21);
+    assert_eq!(raw1_b2["confirmations"], 11);
     let wallet_b2 = Wallet::load(dir_b.join("wallet.json")).unwrap();
     assert_eq!(wallet_b2.next_index(), 1);
     let scan_b2 = b2.rpc(

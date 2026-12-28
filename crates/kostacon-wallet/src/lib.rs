@@ -1,7 +1,8 @@
-//! Deterministic embedded wallet (v0.2.0): BIP39 seed phrases, encrypted
-//! storage, Monero-style subaddresses, scanning, balance and private tx building.
+﻿//! Deterministic embedded wallet (v0.3.0): BIP39 seed phrases, Argon2id-encrypted
+//! storage, Monero-style subaddresses, gamma-distributed decoy selection,
+//! scanning, balance, private tx building and history export.
 //!
-//! Key derivation:
+//! Key derivation (frozen since v0.2.0 so v0.2.0 seeds restore identically):
 //! ```text
 //! a_i = Hs("KoStacon/wallet/v2" || "view"  || seed || i || counter)
 //! b_i = Hs("KoStacon/wallet/v2" || "spend" || seed || i || counter)
@@ -14,25 +15,36 @@
 //! spend secret for the one-time spend key. View-key-only scanning is possible
 //! through the RPC `scanoutputs` helper.
 //!
-//! ## Wallet file v2
-//! * `save_encrypted(path, password)` writes AES-256-GCM ciphertext with a
-//!   PBKDF2-HMAC-SHA512 key (210,000 iterations, per-file random salt/nonce).
-//! * `load_encrypted(path, password)` decrypts and authenticates it.
-//! * `save`/`load` keep a plaintext v2 development format with an explicit
-//!   warning; the daemon uses encryption whenever a wallet password is set.
+//! ## Wallet file v3 (default encrypted)
+//! * `save_encrypted(path, password)` / `encrypt_json(password)` write an
+//!   AES-256-GCM ciphertext whose key is derived with **Argon2id**
+//!   (m = 64 MiB, t = 3, p = 4, 32-byte key, per-file random 16-byte salt and
+//!   12-byte nonce). This is the default for the daemon: the wallet password
+//!   is required unless the operator explicitly opts into `--no-encryption`.
+//! * `load_encrypted`/`decrypt_json` accept v3 files and v2 files
+//!   (PBKDF2-HMAC-SHA512 + AES-256-GCM). A v2 file is transparently upgraded
+//!   the next time the wallet is saved, so v0.2.0 wallets keep working.
+//! * `save`/`load` keep a plaintext v3 format with an explicit warning; it is
+//!   only used when the operator passes `--no-encryption`.
 //! * v0.1.0 wallet files (version 1) are rejected with an explicit migration
-//!   error: restore from the BIP39 mnemonic via `Wallet::from_mnemonic` and
-//!   save a v2 wallet.
+//!   error: restore from the BIP39 mnemonic via `Wallet::from_mnemonic`.
+//!
+//! ## Decoy selection
+//! Ring decoys are drawn by [`decoy::select_decoys`] with gamma weights
+//! (`k = 19.28`, `theta = 1.0`) over mature outputs (age >= 10 blocks),
+//! excluding every real input of the transaction.
 
 pub mod bip39;
+pub mod decoy;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
 use kostacon_core::builder::build_coinbase;
 use kostacon_core::error::CoreError;
 use kostacon_core::params::{
-    block_subsidy, fee_tier_for_fee, fee_tier_threshold, COINBASE_MATURITY, MAX_RING_SIZE,
-    MAX_TX_OUTPUTS, MIN_RING_SIZE, TX_VERSION,
+    block_subsidy, fee_tier_for_fee, fee_tier_threshold, COINBASE_MATURITY, DECOY_MIN_AGE_BLOCKS,
+    MAX_RING_SIZE, MAX_TX_OUTPUTS, MIN_RING_SIZE, TX_VERSION,
 };
 use kostacon_core::types::{Block, ChainState, OutPoint, Transaction, TxInput, TxOutput};
 use kostacon_crypto::commitment::Commitment;
@@ -49,14 +61,35 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const WALLET_FILE_VERSION: u32 = 2;
-pub const DEFAULT_KDF_ITERATIONS: u32 = 210_000;
+/// Current wallet file format version (v0.3.0: Argon2id + AES-256-GCM).
+pub const WALLET_FILE_VERSION: u32 = 3;
+/// Legacy v0.2.0 wallet file version (PBKDF2-HMAC-SHA512); readable and
+/// upgraded on next save.
+pub const WALLET_V2_FILE_VERSION: u32 = 2;
+/// Symmetric cipher for encrypted wallet files.
 pub const ENCRYPTED_WALLET_CIPHER: &str = "aes-256-gcm";
-pub const ENCRYPTED_WALLET_KDF: &str = "pbkdf2-hmac-sha512";
+/// Default KDF of v3 wallet files.
+pub const ENCRYPTED_WALLET_KDF: &str = "argon2id";
+/// Legacy KDF of v2 wallet files (decrypt-only).
+pub const LEGACY_ENCRYPTED_WALLET_KDF: &str = "pbkdf2-hmac-sha512";
+/// Argon2id memory cost in KiB (64 MiB).
+pub const ARGON2_M_COST_KIB: u32 = 65_536;
+/// Argon2id time cost (passes).
+pub const ARGON2_T_COST: u32 = 3;
+/// Argon2id parallelism.
+pub const ARGON2_P_COST: u32 = 4;
+/// Minimum accepted Argon2id memory cost (8 * p_cost per the Argon2 spec, and
+/// never below 8 KiB).
+pub const ARGON2_MIN_M_COST_KIB: u32 = 8;
+/// Legacy v0.2.0 PBKDF2 iteration count (decrypt-only).
+pub const DEFAULT_KDF_ITERATIONS: u32 = 210_000;
+
 pub const WALLET_PLAINTEXT_WARNING: &str =
-    "WARNING: wallet file contains an unencrypted private seed; protect it with filesystem permissions or full-disk encryption, or use Wallet::save_encrypted";
+    "WARNING: wallet file contains an unencrypted private seed (--no-encryption); anyone who can read it can steal all funds. Use a wallet password unless this is a throw-away development wallet";
 pub const WALLET_V1_MIGRATION: &str =
-    "wallet file version 1 (KoStacon v0.1.0) is incompatible with v0.2.0; restore the wallet from its BIP39 seed phrase with Wallet::from_mnemonic(phrase, passphrase) and save a new v2 wallet";
+    "wallet file version 1 (KoStacon v0.1.0) is incompatible with v0.3.0; restore the wallet from its BIP39 seed phrase with Wallet::from_mnemonic(phrase, passphrase) and save a new encrypted v3 wallet";
+pub const WALLET_V2_UPGRADE_NOTE: &str =
+    "wallet file version 2 (PBKDF2-HMAC-SHA512) was decrypted; it is re-encrypted with Argon2id (v3) on the next save";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WalletPayload {
@@ -67,17 +100,76 @@ struct WalletPayload {
     mnemonic: Option<String>,
     #[serde(default)]
     warning: Option<String>,
+    /// Birth height used when restoring from a seed phrase: blocks below this
+    /// height are skipped by `scan_blocks_from` (full scan uses 0).
+    #[serde(default)]
+    restore_height: u64,
+    #[serde(default)]
+    ring_size: Option<usize>,
 }
 
+/// Argon2id parameters stored in a v3 wallet file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Argon2Params {
+    /// Memory cost in KiB.
+    pub m_cost_kib: u32,
+    /// Time cost (iterations).
+    pub t_cost: u32,
+    /// Parallelism (lanes).
+    pub p_cost: u32,
+}
+
+impl Argon2Params {
+    /// Default v0.3.0 parameters: 64 MiB, t = 3, p = 4.
+    pub fn default_v3() -> Self {
+        Self {
+            m_cost_kib: ARGON2_M_COST_KIB,
+            t_cost: ARGON2_T_COST,
+            p_cost: ARGON2_P_COST,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.p_cost == 0 || self.p_cost > 16 {
+            return Err(wallet_err(format!(
+                "invalid Argon2id parallelism {}",
+                self.p_cost
+            )));
+        }
+        if self.t_cost == 0 || self.t_cost > 64 {
+            return Err(wallet_err(format!(
+                "invalid Argon2id time cost {}",
+                self.t_cost
+            )));
+        }
+        let min_m = self.p_cost.saturating_mul(8);
+        if self.m_cost_kib < min_m {
+            return Err(wallet_err(format!(
+                "Argon2id memory cost {} KiB is below minimum {} KiB (8 * p_cost)",
+                self.m_cost_kib, min_m
+            )));
+        }
+        if self.m_cost_kib > 1_048_576 {
+            return Err(wallet_err("Argon2id memory cost exceeds 1 GiB"));
+        }
+        Ok(())
+    }
+}
+
+/// On-disk wallet envelope. v3 uses `kdf = "argon2id"` + `argon2`; v2
+/// envelopes (legacy) use `kdf = "pbkdf2-hmac-sha512"` + `iterations`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct EncryptedWalletFile {
-    version: u32,
-    cipher: String,
-    kdf: String,
-    iterations: u32,
-    salt: String,
-    nonce: String,
-    ciphertext: String,
+pub struct EncryptedWalletFile {
+    pub version: u32,
+    pub cipher: String,
+    pub kdf: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argon2: Option<Argon2Params>,
+    pub salt: String,
+    pub nonce: String,
+    pub ciphertext: String,
 }
 
 #[derive(Clone, Debug)]
@@ -107,11 +199,11 @@ impl OwnedOutput {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Balance {
-    /// Sum of unspent owned outputs, including immature coinbase outputs.
+    /// Sum of unspent owned outputs, including immature outputs.
     pub total: u64,
     /// Sum of unspent owned outputs spendable in the next block.
     pub available: u64,
-    /// Sum of unspent coinbase outputs still locked by maturity.
+    /// Sum of unspent outputs still locked (unlock_height > next_height).
     pub immature: u64,
     /// Sum of owned outputs already spent on chain.
     pub spent: u64,
@@ -130,11 +222,39 @@ pub struct OwnedOutputView {
     pub key_image: Option<String>,
 }
 
+/// Public view of a deterministic address (main + subaddresses).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubaddressView {
+    pub index: u32,
+    pub address: String,
+    pub major: u32,
+    pub minor: u32,
+    pub is_subaddress: bool,
+}
+
+/// Wallet transaction history record (one row per owned output).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryRecord {
+    pub txid: String,
+    pub output_index: u32,
+    pub address_index: u32,
+    /// `"coinbase"` or `"receive"`.
+    pub kind: String,
+    pub amount_atomic: u64,
+    pub amount_kst: String,
+    pub height: u64,
+    pub unlock_height: u64,
+    pub spent: bool,
+    pub key_image: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Wallet {
     seed: [u8; 32],
     next_index: u32,
     ring_size: usize,
     mnemonic: Option<String>,
+    restore_height: u64,
 }
 
 fn wallet_err(msg: impl Into<String>) -> CoreError {
@@ -148,11 +268,26 @@ fn validate_password(password: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn derive_encryption_key(
+/// Argon2id key derivation (v3): 32-byte key over `password` and `salt`.
+pub fn derive_key_argon2id(
     password: &str,
     salt: &[u8],
-    iterations: u32,
+    params: &Argon2Params,
 ) -> Result<[u8; 32], CoreError> {
+    validate_password(password)?;
+    params.validate()?;
+    let p = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
+        .map_err(|e| wallet_err(format!("argon2 params: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .map_err(|e| wallet_err(format!("argon2id key derivation failed: {e}")))?;
+    Ok(key)
+}
+
+/// Legacy v2 PBKDF2-HMAC-SHA512 key derivation (decrypt-only).
+fn derive_key_pbkdf2(password: &str, salt: &[u8], iterations: u32) -> Result<[u8; 32], CoreError> {
     validate_password(password)?;
     if iterations < 1_000 {
         return Err(wallet_err(
@@ -175,6 +310,11 @@ fn ensure_parent(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Format atomic units (1 KST = 100_000_000) as a decimal KST string.
+pub fn format_kst(atomic: u64) -> String {
+    format!("{}.{:08}", atomic / 100_000_000, atomic % 100_000_000)
+}
+
 impl Wallet {
     /// Create a fresh wallet from 256 bits of entropy. Its 24-word BIP39
     /// mnemonic is stored in memory (and in the wallet file) and reproduces the
@@ -190,6 +330,7 @@ impl Wallet {
             next_index: 0,
             ring_size: DEFAULT_RING_SIZE,
             mnemonic: Some(phrase),
+            restore_height: 0,
         }
     }
 
@@ -200,6 +341,7 @@ impl Wallet {
             next_index: 0,
             ring_size: DEFAULT_RING_SIZE,
             mnemonic: None,
+            restore_height: 0,
         }
     }
 
@@ -209,8 +351,21 @@ impl Wallet {
         Ok(Self::from_seed(seed))
     }
 
-    /// Restore a wallet from a BIP39 mnemonic and optional passphrase.
+    /// Restore a wallet from a BIP39 mnemonic and optional passphrase (full
+    /// scan from height 0).
     pub fn from_mnemonic(phrase: &str, passphrase: &str) -> Result<Self, CoreError> {
+        Self::from_mnemonic_at(phrase, passphrase, 0)
+    }
+
+    /// Restore a wallet from a BIP39 mnemonic with a birth height `start_height`:
+    /// blocks below `start_height` are skipped by [`Wallet::scan_blocks_from`],
+    /// which makes restoring old seeds on a long chain fast. A full scan is
+    /// simply `start_height = 0`.
+    pub fn from_mnemonic_at(
+        phrase: &str,
+        passphrase: &str,
+        start_height: u64,
+    ) -> Result<Self, CoreError> {
         let normalized = bip39::normalize_mnemonic(phrase);
         let seed = bip39::wallet_seed_from_mnemonic(&normalized, passphrase)?;
         Ok(Self {
@@ -218,6 +373,7 @@ impl Wallet {
             next_index: 0,
             ring_size: DEFAULT_RING_SIZE,
             mnemonic: Some(normalized),
+            restore_height: start_height,
         })
     }
 
@@ -232,8 +388,20 @@ impl Wallet {
         bip39::entropy_to_mnemonic(&self.seed).expect("32-byte seed is valid BIP39 entropy")
     }
 
+    /// True when the wallet was created from (or restored with) a BIP39
+    /// mnemonic, i.e. `mnemonic()` reproduces the seed via `from_mnemonic`.
+    pub fn has_mnemonic(&self) -> bool {
+        self.mnemonic.is_some()
+    }
+
     pub fn seed_hex(&self) -> String {
         hex_encode(&self.seed)
+    }
+
+    /// Raw seed bytes (only exposed for `getseed` after password confirmation
+    /// and for encrypted export).
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        self.seed
     }
 
     pub fn next_index(&self) -> u32 {
@@ -248,6 +416,15 @@ impl Wallet {
         self.ring_size
     }
 
+    /// Birth height used by `scan_blocks_from` (0 = full scan from genesis).
+    pub fn restore_height(&self) -> u64 {
+        self.restore_height
+    }
+
+    pub fn set_restore_height(&mut self, height: u64) {
+        self.restore_height = height;
+    }
+
     /// Configure the ring size used by this wallet for new transactions.
     pub fn set_ring_size(&mut self, ring_size: usize) -> Result<(), CoreError> {
         if !(MIN_RING_SIZE..=MAX_RING_SIZE).contains(&ring_size) {
@@ -260,7 +437,7 @@ impl Wallet {
     }
 
     // ------------------------------------------------------------------
-    // Wallet file v2: plaintext (dev) and encrypted (recommended)
+    // Wallet file v3: Argon2id + AES-256-GCM (default) and plaintext (dev)
     // ------------------------------------------------------------------
 
     fn payload(&self) -> WalletPayload {
@@ -270,39 +447,53 @@ impl Wallet {
             next_index: self.next_index,
             mnemonic: self.mnemonic.clone(),
             warning: None,
+            restore_height: self.restore_height,
+            ring_size: Some(self.ring_size),
         }
     }
 
     fn from_payload(file: WalletPayload) -> Result<Self, CoreError> {
-        if file.version != WALLET_FILE_VERSION {
+        if file.version != WALLET_FILE_VERSION && file.version != WALLET_V2_FILE_VERSION {
             return Err(wallet_err(if file.version == 1 {
                 WALLET_V1_MIGRATION.to_string()
             } else {
                 format!("unsupported wallet file version {}", file.version)
             }));
         }
+        let ring_size = file.ring_size.unwrap_or(DEFAULT_RING_SIZE);
+        if !(MIN_RING_SIZE..=MAX_RING_SIZE).contains(&ring_size) {
+            return Err(wallet_err(format!(
+                "wallet file has invalid ring size {ring_size}"
+            )));
+        }
         Ok(Self {
             seed: file.seed,
             next_index: file.next_index,
-            ring_size: DEFAULT_RING_SIZE,
+            ring_size,
             mnemonic: file.mnemonic,
+            restore_height: file.restore_height,
         })
     }
 
-    /// Load a plaintext v2 wallet. Encrypted files return an explicit error
-    /// directing the caller to `load_encrypted`; v1 files return migration text.
+    /// Load a plaintext wallet (v2 or v3). Encrypted files return an explicit
+    /// error directing the caller to `load_encrypted`; v1 files return
+    /// migration text.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let data =
             std::fs::read(path.as_ref()).map_err(|e| wallet_err(format!("read wallet: {e}")))?;
         let value: serde_json::Value =
             serde_json::from_slice(&data).map_err(|e| wallet_err(format!("parse wallet: {e}")))?;
         let version = value.get("version").and_then(|v| v.as_u64());
-        if version != Some(WALLET_FILE_VERSION as u64) {
-            return Err(wallet_err(match version {
-                Some(1) => WALLET_V1_MIGRATION.to_string(),
-                Some(other) => format!("unsupported wallet file version {other}"),
-                None => "wallet file is missing a version field".to_string(),
-            }));
+        match version {
+            Some(v)
+                if v == WALLET_FILE_VERSION as u64 || v == WALLET_V2_FILE_VERSION as u64 => {}
+            Some(1) => return Err(wallet_err(WALLET_V1_MIGRATION)),
+            Some(other) => {
+                return Err(wallet_err(format!(
+                    "unsupported wallet file version {other}"
+                )))
+            }
+            None => return Err(wallet_err("wallet file is missing a version field")),
         }
         if value.get("cipher").is_some() {
             return Err(wallet_err(
@@ -314,8 +505,8 @@ impl Wallet {
         Self::from_payload(file)
     }
 
-    /// Save a plaintext v2 wallet (development convenience). Prefer
-    /// `save_encrypted` for anything with value.
+    /// Save a plaintext v3 wallet (development only, requires an explicit
+    /// `--no-encryption` decision in the daemon). Prefer `save_encrypted`.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         let path = path.as_ref();
         ensure_parent(path)?;
@@ -326,27 +517,27 @@ impl Wallet {
         Ok(())
     }
 
-    /// Save an AES-256-GCM encrypted wallet with PBKDF2-HMAC-SHA512
-    /// (`DEFAULT_KDF_ITERATIONS` iterations).
-    pub fn save_encrypted(&self, path: impl AsRef<Path>, password: &str) -> Result<(), CoreError> {
-        self.save_encrypted_with_iterations(path, password, DEFAULT_KDF_ITERATIONS)
+    /// Encrypt the wallet with Argon2id (64 MiB, t = 3, p = 4) and
+    /// AES-256-GCM using the default v3 parameters, returning the JSON
+    /// envelope used on disk and by the `exportwallet` RPC.
+    pub fn encrypt_json(&self, password: &str) -> Result<String, CoreError> {
+        self.encrypt_json_with_params(password, &Argon2Params::default_v3())
     }
 
-    /// Same as `save_encrypted` with an explicit KDF iteration count (tests).
-    pub fn save_encrypted_with_iterations(
+    /// Same as [`Wallet::encrypt_json`] with explicit Argon2id parameters
+    /// (used by tests and offline export tooling).
+    pub fn encrypt_json_with_params(
         &self,
-        path: impl AsRef<Path>,
         password: &str,
-        iterations: u32,
-    ) -> Result<(), CoreError> {
-        let path = path.as_ref();
-        ensure_parent(path)?;
+        params: &Argon2Params,
+    ) -> Result<String, CoreError> {
+        params.validate()?;
         let mut salt = [0u8; 16];
         let mut nonce = [0u8; 12];
         let mut rng = OsRng;
         rng.fill_bytes(&mut salt);
         rng.fill_bytes(&mut nonce);
-        let key = derive_encryption_key(password, &salt, iterations)?;
+        let key = derive_key_argon2id(password, &salt, params)?;
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|e| wallet_err(format!("cipher init: {e}")))?;
         let plaintext =
@@ -358,51 +549,71 @@ impl Wallet {
             version: WALLET_FILE_VERSION,
             cipher: ENCRYPTED_WALLET_CIPHER.to_string(),
             kdf: ENCRYPTED_WALLET_KDF.to_string(),
-            iterations,
+            iterations: None,
+            argon2: Some(*params),
             salt: hex_encode(&salt),
             nonce: hex_encode(&nonce),
             ciphertext: hex_encode(&ciphertext),
         };
-        let data = serde_json::to_vec_pretty(&file).map_err(|e| wallet_err(e.to_string()))?;
-        std::fs::write(path, data).map_err(|e| wallet_err(format!("write wallet: {e}")))?;
-        Ok(())
+        serde_json::to_string_pretty(&file).map_err(|e| wallet_err(e.to_string()))
     }
 
-    /// Decrypt and authenticate a v2 encrypted wallet file.
-    pub fn load_encrypted(path: impl AsRef<Path>, password: &str) -> Result<Self, CoreError> {
-        let data =
-            std::fs::read(path.as_ref()).map_err(|e| wallet_err(format!("read wallet: {e}")))?;
+    /// Decrypt a v3 (Argon2id) or legacy v2 (PBKDF2-HMAC-SHA512) wallet
+    /// envelope. Returns an error on wrong password or tampered ciphertext
+    /// (AES-GCM authentication).
+    pub fn decrypt_json(json: &str, password: &str) -> Result<Self, CoreError> {
         let value: serde_json::Value =
-            serde_json::from_slice(&data).map_err(|e| wallet_err(format!("parse wallet: {e}")))?;
-        match value.get("version").and_then(|v| v.as_u64()) {
-            Some(v) if v == WALLET_FILE_VERSION as u64 => {}
-            Some(1) => return Err(wallet_err(WALLET_V1_MIGRATION)),
-            Some(other) => {
-                return Err(wallet_err(format!(
-                    "unsupported wallet file version {other}"
-                )))
-            }
-            None => return Err(wallet_err("wallet file is missing a version field")),
+            serde_json::from_str(json).map_err(|e| wallet_err(format!("parse wallet: {e}")))?;
+        let version = value.get("version").and_then(|v| v.as_u64());
+        if version == Some(1) {
+            return Err(wallet_err(WALLET_V1_MIGRATION));
         }
         let file: EncryptedWalletFile = serde_json::from_value(value)
-            .map_err(|e| wallet_err(format!("wallet file is not encrypted: {e}")))?;
+            .map_err(|e| wallet_err(format!("wallet file is not an encrypted envelope: {e}")))?;
         if file.cipher != ENCRYPTED_WALLET_CIPHER {
             return Err(wallet_err(format!(
                 "unsupported wallet cipher: {}",
                 file.cipher
             )));
         }
-        if file.kdf != ENCRYPTED_WALLET_KDF {
-            return Err(wallet_err(format!("unsupported wallet KDF: {}", file.kdf)));
-        }
         let salt = hex_decode(&file.salt).map_err(|e| wallet_err(format!("bad salt: {e}")))?;
+        if salt.len() < 8 {
+            return Err(wallet_err("bad wallet salt length"));
+        }
         let nonce = hex_decode(&file.nonce).map_err(|e| wallet_err(format!("bad nonce: {e}")))?;
         if nonce.len() != 12 {
             return Err(wallet_err("bad wallet nonce length"));
         }
         let ciphertext =
             hex_decode(&file.ciphertext).map_err(|e| wallet_err(format!("bad ciphertext: {e}")))?;
-        let key = derive_encryption_key(password, &salt, file.iterations)?;
+        let key = match (file.version, file.kdf.as_str()) {
+            (v, ENCRYPTED_WALLET_KDF)
+                if v == WALLET_FILE_VERSION || v == WALLET_V2_FILE_VERSION =>
+            {
+                let params = file
+                    .argon2
+                    .as_ref()
+                    .ok_or_else(|| wallet_err("v3 wallet file is missing Argon2id parameters"))?;
+                derive_key_argon2id(password, &salt, params)?
+            }
+            (WALLET_V2_FILE_VERSION, LEGACY_ENCRYPTED_WALLET_KDF) => {
+                let iterations = file
+                    .iterations
+                    .ok_or_else(|| wallet_err("v2 wallet file is missing PBKDF2 iterations"))?;
+                derive_key_pbkdf2(password, &salt, iterations)?
+            }
+            (v, _) if v != WALLET_FILE_VERSION && v != WALLET_V2_FILE_VERSION => {
+                return Err(wallet_err(format!(
+                    "unsupported wallet file version {v} (expected {WALLET_FILE_VERSION})"
+                )))
+            }
+            (_, other) => {
+                return Err(wallet_err(format!(
+                    "unsupported wallet KDF '{other}' for version {}",
+                    file.version
+                )))
+            }
+        };
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|e| wallet_err(format!("cipher init: {e}")))?;
         let plaintext = cipher
@@ -415,7 +626,37 @@ impl Wallet {
         Self::from_payload(payload)
     }
 
-    /// True if the file is an encrypted v2 wallet.
+    /// Save an Argon2id + AES-256-GCM encrypted v3 wallet with the default
+    /// parameters (64 MiB, t = 3, p = 4).
+    pub fn save_encrypted(&self, path: impl AsRef<Path>, password: &str) -> Result<(), CoreError> {
+        self.save_encrypted_with_params(path, password, &Argon2Params::default_v3())
+    }
+
+    /// Same as `save_encrypted` with explicit Argon2id parameters (tests,
+    /// constrained devices). No parameter below the Argon2 spec minimum is
+    /// accepted; production code should use `save_encrypted`.
+    pub fn save_encrypted_with_params(
+        &self,
+        path: impl AsRef<Path>,
+        password: &str,
+        params: &Argon2Params,
+    ) -> Result<(), CoreError> {
+        let path = path.as_ref();
+        ensure_parent(path)?;
+        let data = self.encrypt_json_with_params(password, params)?;
+        std::fs::write(path, data).map_err(|e| wallet_err(format!("write wallet: {e}")))?;
+        Ok(())
+    }
+
+    /// Decrypt and authenticate a v3 or v2 encrypted wallet file.
+    pub fn load_encrypted(path: impl AsRef<Path>, password: &str) -> Result<Self, CoreError> {
+        let data =
+            std::fs::read(path.as_ref()).map_err(|e| wallet_err(format!("read wallet: {e}")))?;
+        let text = String::from_utf8(data).map_err(|e| wallet_err(format!("wallet not UTF-8: {e}")))?;
+        Self::decrypt_json(&text, password)
+    }
+
+    /// True if the file is an encrypted wallet envelope (v2 or v3).
     pub fn is_encrypted(path: impl AsRef<Path>) -> Result<bool, CoreError> {
         let data =
             std::fs::read(path.as_ref()).map_err(|e| wallet_err(format!("read wallet: {e}")))?;
@@ -495,6 +736,20 @@ impl Wallet {
         }
     }
 
+    /// Public listing of every allocated address (index 0 = main, >= 1 =
+    /// deterministic subaddress `(major 0, minor index)`). Contains no secrets.
+    pub fn subaddress_views(&self) -> Vec<SubaddressView> {
+        (0..self.next_index)
+            .map(|index| SubaddressView {
+                index,
+                address: self.address_at(index).encode(),
+                major: 0,
+                minor: index,
+                is_subaddress: index > 0,
+            })
+            .collect()
+    }
+
     /// Scan one active-chain block for owned outputs (main + subaddresses).
     /// `spent_key_images` is the chain's spent-key-image set.
     pub fn scan_block(
@@ -534,11 +789,10 @@ impl Wallet {
                     let Ok(key_image) = compute_key_image(&spend_key, &output.stealth_pub) else {
                         continue;
                     };
-                    let unlock_height = if coinbase {
-                        height.saturating_add(COINBASE_MATURITY)
-                    } else {
-                        height
-                    };
+                    // v0.3.0: every output (coinbase and regular) is locked for
+                    // COINBASE_MATURITY = 10 blocks (matches core `state.rs`),
+                    // which is also the decoy minimum age.
+                    let unlock_height = height.saturating_add(COINBASE_MATURITY);
                     out.push(OwnedOutput {
                         outpoint: OutPoint {
                             txid,
@@ -568,6 +822,21 @@ impl Wallet {
     ) -> Vec<OwnedOutput> {
         let mut out = Vec::new();
         for block in blocks {
+            self.scan_block(block, spent_key_images, &mut out);
+        }
+        out
+    }
+
+    /// Scan only blocks with `header.height >= from_height` (restore from a
+    /// birth height). Use `from_height = 0` for a full scan from genesis.
+    pub fn scan_blocks_from(
+        &self,
+        blocks: &[Block],
+        spent_key_images: &HashSet<[u8; 32]>,
+        from_height: u64,
+    ) -> Vec<OwnedOutput> {
+        let mut out = Vec::new();
+        for block in blocks.iter().filter(|b| b.header.height >= from_height) {
             self.scan_block(block, spent_key_images, &mut out);
         }
         out
@@ -608,6 +877,10 @@ impl Wallet {
     ///   `fee_range_proof` proves `fee >= threshold(tier)`.
     /// * Inputs are re-randomized commitments `C_in = C_real + delta*G` with
     ///   CLSAG ring signatures of `self.ring_size` members (8..=16).
+    /// * Decoys are chosen with gamma-distributed weights
+    ///   (`k = 19.28`, `theta = 1.0`) over outputs at least
+    ///   `DECOY_MIN_AGE_BLOCKS` (10) blocks old, excluding every real input of
+    ///   this transaction (see [`decoy`]).
     /// * Change (if non-zero) goes to address index 0, and outputs are randomly
     ///   ordered so change position is not leaked.
     pub fn build_transaction(
@@ -713,18 +986,32 @@ impl Wallet {
             });
         }
 
-        // Ring member candidates: every output on chain unlocked at inclusion.
-        // Spent outputs remain valid decoys.
-        let eligible: Vec<OutPoint> = state
+        // Gamma-weighted decoy candidates: every output unlocked at inclusion.
+        // Spent outputs remain valid decoys, real inputs of this transaction
+        // are excluded by `select_decoys` via the `real_outpoints` set.
+        let real_outpoints: HashSet<OutPoint> =
+            selected.iter().map(|o| o.outpoint.clone()).collect();
+        let candidates: Vec<decoy::DecoyCandidate> = state
             .outputs
             .values()
             .filter(|m| m.unlock_height <= next_height)
-            .map(|m| m.outpoint.clone())
+            .map(|m| decoy::DecoyCandidate {
+                outpoint: m.outpoint.clone(),
+                height: m.height,
+            })
             .collect();
-        if eligible.len() < ring_size {
+        let mature_non_real = candidates
+            .iter()
+            .filter(|c| {
+                !real_outpoints.contains(&c.outpoint)
+                    && next_height.saturating_sub(c.height) >= DECOY_MIN_AGE_BLOCKS
+            })
+            .count();
+        if mature_non_real < ring_size - 1 {
             return Err(wallet_err(format!(
-                "not enough unlocked outputs for a ring of {ring_size}: have {} (mine more blocks)",
-                eligible.len()
+                "not enough mature outputs for a ring of {ring_size}: need {} decoys, have {} (mine more blocks)",
+                ring_size - 1,
+                mature_non_real
             )));
         }
 
@@ -750,16 +1037,17 @@ impl Wallet {
                 Commitment::from_point(&(owned_out.commitment.point()? + delta * generator_g()));
             let key_image = compute_key_image(&owned_out.spend_key, &owned_out.stealth_pub)?;
 
-            let mut ring: Vec<OutPoint> = Vec::with_capacity(ring_size);
-            while ring.len() < ring_size - 1 {
-                let pick = &eligible[rng2.gen_range(0..eligible.len())];
-                if pick == &owned_out.outpoint || ring.contains(pick) {
-                    continue;
-                }
-                ring.push(pick.clone());
-            }
+            let mut decoys = decoy::select_decoys(
+                &candidates,
+                &real_outpoints,
+                ring_size - 1,
+                next_height,
+                &mut rng2,
+            )
+            .map_err(wallet_err)?;
             let real_pos = rng2.gen_range(0..ring_size);
-            ring.insert(real_pos, owned_out.outpoint.clone());
+            decoys.insert(real_pos, owned_out.outpoint.clone());
+            let ring = decoys;
             debug_assert_eq!(ring.len(), ring_size);
 
             sum_in_points += c_in.point()?;
@@ -867,6 +1155,59 @@ impl Wallet {
             })
             .collect()
     }
+
+    // ------------------------------------------------------------------
+    // Transaction history export (CSV / JSON)
+    // ------------------------------------------------------------------
+
+    /// Structured wallet history: one record per owned output.
+    pub fn history_records(&self, owned: &[OwnedOutput]) -> Vec<HistoryRecord> {
+        owned
+            .iter()
+            .map(|o| HistoryRecord {
+                txid: hex_encode(&o.outpoint.txid),
+                output_index: o.outpoint.index,
+                address_index: o.address_index,
+                kind: if o.coinbase { "coinbase" } else { "receive" }.to_string(),
+                amount_atomic: o.amount,
+                amount_kst: format_kst(o.amount),
+                height: o.height,
+                unlock_height: o.unlock_height,
+                spent: o.spent,
+                key_image: o.key_image().ok().map(|k| hex_encode(&k)),
+            })
+            .collect()
+    }
+
+    /// Export history as CSV with a fixed header row:
+    /// `txid,output_index,address_index,kind,amount_atomic,amount_kst,height,unlock_height,spent,key_image`.
+    pub fn history_csv(&self, owned: &[OwnedOutput]) -> String {
+        let mut out = String::from(
+            "txid,output_index,address_index,kind,amount_atomic,amount_kst,height,unlock_height,spent,key_image\n",
+        );
+        for r in self.history_records(owned) {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{}\n",
+                r.txid,
+                r.output_index,
+                r.address_index,
+                r.kind,
+                r.amount_atomic,
+                r.amount_kst,
+                r.height,
+                r.unlock_height,
+                r.spent,
+                r.key_image.unwrap_or_default()
+            ));
+        }
+        out
+    }
+
+    /// Export history as pretty-printed JSON.
+    pub fn history_json(&self, owned: &[OwnedOutput]) -> Result<String, CoreError> {
+        serde_json::to_string_pretty(&self.history_records(owned))
+            .map_err(|e| wallet_err(format!("serialize history: {e}")))
+    }
 }
 
 use curve25519_dalek::traits::Identity;
@@ -878,6 +1219,14 @@ mod tests {
     use kostacon_core::params::RING_SIZE;
     use kostacon_core::types::BlockHeader;
     use kostacon_core::validation::validate_regular_transaction;
+
+    fn fast_params() -> Argon2Params {
+        Argon2Params {
+            m_cost_kib: 1024,
+            t_cost: 1,
+            p_cost: 1,
+        }
+    }
 
     fn make_chain(wallet: &Wallet, blocks: u64) -> (Vec<Block>, ChainState) {
         let addr = wallet.address_at(0);
@@ -911,6 +1260,8 @@ mod tests {
     fn deterministic_addresses_subaddresses_and_plaintext_roundtrip() {
         let seed = [7u8; 32];
         let mut w = Wallet::from_seed(seed);
+        w.set_restore_height(42);
+        w.set_ring_size(10).unwrap();
         let a0 = w.allocate_address();
         let a1 = w.allocate_address();
         assert_eq!(a0.0, 0);
@@ -928,42 +1279,79 @@ mod tests {
 
         let path = temp_path("plain");
         w.save(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\": 3"));
+        assert!(raw.contains("WARNING"));
         let loaded = Wallet::load(&path).unwrap();
         assert_eq!(loaded.next_index(), 2);
         assert_eq!(loaded.address_at(1), a1.1);
+        assert_eq!(loaded.restore_height(), 42);
+        assert_eq!(loaded.ring_size(), 10);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn mnemonic_restore_and_encrypted_wallet() {
+    fn mnemonic_restore_and_argon2id_encrypted_wallet() {
         let wallet = Wallet::new_random();
         let phrase = wallet.mnemonic();
         assert_eq!(phrase.split_whitespace().count(), 24);
+        assert!(wallet.has_mnemonic());
         let restored = Wallet::from_mnemonic(&phrase, "").unwrap();
         assert_eq!(restored.secrets_at(0), wallet.secrets_at(0));
         assert_eq!(restored.address_at(0), wallet.address_at(0));
         // Passphrase changes the restored wallet.
         let other = Wallet::from_mnemonic(&phrase, "secret").unwrap();
         assert_ne!(other.address_at(0), wallet.address_at(0));
+        // Restore with a birth height records the start height.
+        let at_height = Wallet::from_mnemonic_at(&phrase, "", 1200).unwrap();
+        assert_eq!(at_height.restore_height(), 1200);
+        assert_eq!(at_height.address_at(0), wallet.address_at(0));
 
         let mut w = Wallet::new_random();
-        w.set_ring_size(10).unwrap();
+        w.set_ring_size(9).unwrap();
         let (_, addr) = w.allocate_address();
         let path = temp_path("enc");
-        w.save_encrypted_with_iterations(&path, "hunter2", 2000)
+        w.save_encrypted_with_params(&path, "hunter2", &fast_params())
             .unwrap();
-        // File must not contain the raw seed hex or plaintext mnemonic.
+        // File must not contain the raw seed hex or plaintext mnemonic, and
+        // must be a v3 Argon2id envelope.
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains(&w.seed_hex()));
         assert!(!raw.contains("seed"));
+        assert!(!raw.contains("ciphertext\": \"["));
+        let envelope: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["version"], 3);
+        assert_eq!(envelope["kdf"], "argon2id");
+        assert_eq!(envelope["cipher"], "aes-256-gcm");
+        assert_eq!(envelope["argon2"]["m_cost_kib"], 1024);
+        assert!(envelope.get("iterations").is_none());
         assert!(Wallet::is_encrypted(&path).unwrap());
         assert!(Wallet::load(&path).is_err());
         assert!(Wallet::load_encrypted(&path, "wrong").is_err());
+        assert!(Wallet::load_encrypted(&path, "").is_err());
         let loaded = Wallet::load_encrypted(&path, "hunter2").unwrap();
         assert_eq!(loaded.next_index(), 1);
         assert_eq!(loaded.address_at(0), addr);
         assert_eq!(loaded.mnemonic(), w.mnemonic());
         assert_eq!(loaded.secrets_at(0), w.secrets_at(0));
+        assert_eq!(loaded.ring_size(), 9);
+
+        // Tampered ciphertext fails authentication.
+        let mut tampered = envelope.clone();
+        let mut ct = hex_decode(tampered["ciphertext"].as_str().unwrap()).unwrap();
+        ct[0] ^= 1;
+        tampered["ciphertext"] = serde_json::Value::String(hex_encode(&ct));
+        let err = Wallet::decrypt_json(&tampered.to_string(), "hunter2")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("decryption failed"), "unexpected: {err}");
+
+        // In-memory export/import round-trip (used by exportwallet/importwallet).
+        let exported = w.encrypt_json_with_params("export-pw", &fast_params()).unwrap();
+        let imported = Wallet::decrypt_json(&exported, "export-pw").unwrap();
+        assert_eq!(imported.secrets_at(0), w.secrets_at(0));
+        assert_eq!(imported.ring_size(), 9);
         let _ = std::fs::remove_file(&path);
 
         // Legacy v1 file is rejected with an explicit migration error.
@@ -982,7 +1370,81 @@ mod tests {
             err.contains("from_mnemonic"),
             "missing migration hint: {err}"
         );
+        let err2 = Wallet::load_encrypted(&old, "x").unwrap_err().to_string();
+        assert!(err2.contains("version 1"), "unexpected error: {err2}");
         let _ = std::fs::remove_file(&old);
+    }
+
+    #[test]
+    fn legacy_v2_pbkdf2_wallet_is_readable_and_upgrades() {
+        // Construct a v2 encrypted envelope exactly like v0.2.0 did
+        // (PBKDF2-HMAC-SHA512 + AES-256-GCM, payload version 2).
+        let mut w = Wallet::from_seed([9u8; 32]);
+        w.allocate_address();
+        let payload = serde_json::json!({
+            "version": 2,
+            "seed": w.seed_bytes(),
+            "next_index": 1,
+            "mnemonic": w.mnemonic(),
+            "warning": null,
+        });
+        let salt = [3u8; 16];
+        let nonce = [4u8; 12];
+        let key = derive_key_pbkdf2("legacy-pass", &salt, 2000).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                serde_json::to_vec(&payload).unwrap().as_ref(),
+            )
+            .unwrap();
+        let envelope = serde_json::json!({
+            "version": 2,
+            "cipher": "aes-256-gcm",
+            "kdf": "pbkdf2-hmac-sha512",
+            "iterations": 2000,
+            "salt": hex_encode(&salt),
+            "nonce": hex_encode(&nonce),
+            "ciphertext": hex_encode(&ct),
+        });
+        let loaded = Wallet::decrypt_json(&envelope.to_string(), "legacy-pass").unwrap();
+        assert_eq!(loaded.secrets_at(0), w.secrets_at(0));
+        assert_eq!(loaded.next_index(), 1);
+        assert!(Wallet::decrypt_json(&envelope.to_string(), "bad").is_err());
+        // A v2 envelope with a missing iteration count is rejected, not guessed.
+        let mut bad = envelope.clone();
+        bad.as_object_mut().unwrap().remove("iterations");
+        assert!(Wallet::decrypt_json(&bad.to_string(), "legacy-pass").is_err());
+    }
+
+    #[test]
+    fn default_argon2id_parameters_are_strong_and_enforced() {
+        let p = Argon2Params::default_v3();
+        assert_eq!(p.m_cost_kib, 65_536);
+        assert_eq!(p.t_cost, 3);
+        assert_eq!(p.p_cost, 4);
+        p.validate().unwrap();
+        // Below 8 * p_cost (32 KiB for p = 4) is rejected.
+        let bad = Argon2Params {
+            m_cost_kib: 16,
+            t_cost: 3,
+            p_cost: 4,
+        };
+        assert!(bad.validate().is_err());
+        let zero_t = Argon2Params {
+            m_cost_kib: 1024,
+            t_cost: 0,
+            p_cost: 1,
+        };
+        assert!(zero_t.validate().is_err());
+        // Real default-parameter derivation (64 MiB) must work.
+        let w = Wallet::from_seed([11u8; 32]);
+        let json = w.encrypt_json("correct horse battery staple").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["argon2"]["m_cost_kib"], 65_536);
+        let back = Wallet::decrypt_json(&json, "correct horse battery staple").unwrap();
+        assert_eq!(back.seed_bytes(), w.seed_bytes());
+        assert!(Wallet::decrypt_json(&json, "wrong").is_err());
     }
 
     #[test]
@@ -996,15 +1458,21 @@ mod tests {
         assert_eq!(bob_idx1, 1);
         assert!(bob_sub.is_subaddress());
 
-        // Heights 0..=8: 9 coinbases. At next_height=9, coinbases 0..=4 are
-        // unlocked (unlock heights 5..=9), giving 5 unlocked ring candidates
-        // but the default ring is 8, so use a height with 8+ unlocked outputs.
-        let (blocks, state) = make_chain(&alice, 12);
-        let next_height = 12;
+        // 16 blocks: coinbase at height h unlocks at h + 10. At next_height=16
+        // outputs 0..=6 (heights 0..=6) are unlocked: 7 outputs. Height 0..=17
+        // gives 8 unlocked outputs, enough for the default ring of 8.
+        let (blocks, state) = make_chain(&alice, 18);
+        let next_height = 18;
         let owned = alice.scan_blocks(&blocks, &state.key_images);
-        assert_eq!(owned.len(), 12);
+        assert_eq!(owned.len(), 18);
+        for o in &owned {
+            assert_eq!(o.unlock_height, o.height + COINBASE_MATURITY);
+        }
         let bal = alice.balance_from_owned(&owned, next_height);
-        assert_eq!(bal.available, 8 * block_subsidy(0));
+        // unlock_height = h + 10 <= 18  <=>  h <= 8: nine spendable outputs.
+        assert_eq!(bal.available, 9 * block_subsidy(0));
+        assert_eq!(bal.immature, 9 * block_subsidy(0));
+        assert_eq!(bal.total, 18 * block_subsidy(0));
 
         // Send to Bob's subaddress (index 1) with default ring size 8.
         assert_eq!(alice.ring_size(), RING_SIZE);
@@ -1012,9 +1480,40 @@ mod tests {
             .build_transaction(&blocks, &state, &bob_sub, 10_0000_0000, None, next_height)
             .unwrap();
         assert!(tx.inputs.len() >= 1);
-        assert_eq!(tx.inputs[0].ring.len(), RING_SIZE);
-        assert_eq!(tx.inputs[0].signature.s.len(), RING_SIZE);
-        assert_eq!(tx.outputs.len(), 2);
+        for input in &tx.inputs {
+            assert_eq!(input.ring.len(), RING_SIZE);
+            assert_eq!(input.signature.s.len(), RING_SIZE);
+            // No decoy may equal any real input outpoint, and all ring members
+            // are unique.
+            let real: Vec<&OutPoint> = tx
+                .inputs
+                .iter()
+                .map(|i| &i.ring[0])
+                .collect::<Vec<_>>();
+            let _ = real;
+            let unique: HashSet<&OutPoint> = input.ring.iter().collect();
+            assert_eq!(unique.len(), RING_SIZE);
+        }
+        let all_real: HashSet<OutPoint> = owned
+            .iter()
+            .filter(|o| tx.inputs.iter().any(|i| i.key_image == o.key_image().unwrap()))
+            .map(|o| o.outpoint.clone())
+            .collect();
+        assert_eq!(all_real.len(), tx.inputs.len());
+        for input in &tx.inputs {
+            let unique: HashSet<&OutPoint> = input.ring.iter().collect();
+            assert_eq!(unique.len(), RING_SIZE);
+            // Every real input of the transaction is excluded from the decoy
+            // pool, so a ring contains exactly one real input (its own).
+            let real_in_ring = input
+                .ring
+                .iter()
+                .filter(|op| all_real.contains(*op))
+                .count();
+            assert_eq!(real_in_ring, 1, "ring must contain exactly one real input");
+        }
+        assert_eq!(tx.outputs.len(), 2, "recipient output + change");
+        assert!(tx.outputs.len() <= 2);
         assert_eq!(tx.fee_tier, 0);
         validate_regular_transaction(&tx, &state, &HashSet::new(), &HashSet::new(), next_height)
             .unwrap();
@@ -1023,13 +1522,14 @@ mod tests {
         let bob_owned = bob.scan_blocks(
             &[Block {
                 header: BlockHeader {
-                    version: 2,
+                    version: 3,
                     height: next_height,
                     prev_hash: blocks.last().unwrap().hash(),
                     merkle_root: [0u8; 32],
                     timestamp: 1_767_225_600 + next_height * 2,
                     difficulty_bits: 4,
                     nonce: 0,
+                    pouw_root: [0u8; 32],
                 },
                 transactions: vec![tx.clone()],
             }],
@@ -1037,7 +1537,113 @@ mod tests {
         );
         assert_eq!(bob_owned.len(), 1);
         assert_eq!(bob_owned[0].amount, 10_0000_0000);
+        // Bob recognizes only the output sent to his subaddress (index 1);
+        // the change output belongs to Alice.
         assert_eq!(bob_owned[0].address_index, 1);
+    }
+
+    #[test]
+    fn decoy_age_and_real_input_exclusion_in_built_transactions() {
+        let mut alice = Wallet::from_seed([21u8; 32]);
+        alice.allocate_address();
+        let bob = Wallet::from_seed([22u8; 32]);
+        let bob_addr = bob.address_at(0);
+        let (blocks, state) = make_chain(&alice, 40);
+        let next_height = 40;
+
+        // Map key image -> owned outpoint to identify real inputs.
+        let owned = alice.scan_blocks(&blocks, &state.key_images);
+        let key_image_to_outpoint: std::collections::HashMap<[u8; 32], OutPoint> = owned
+            .iter()
+            .map(|o| (o.key_image().unwrap(), o.outpoint.clone()))
+            .collect();
+
+        for _ in 0..3 {
+            let tx = alice
+                .build_transaction(&blocks, &state, &bob_addr, 30_0000_0000, None, next_height)
+                .unwrap();
+            let reals: HashSet<OutPoint> = tx
+                .inputs
+                .iter()
+                .map(|i| key_image_to_outpoint[&i.key_image].clone())
+                .collect();
+            assert_eq!(reals.len(), tx.inputs.len());
+            for input in &tx.inputs {
+                let mut reals_in_ring = 0;
+                let mut unique = HashSet::new();
+                for op in &input.ring {
+                    assert!(unique.insert(op.clone()), "duplicate ring member");
+                    let meta = state.outputs.get(op).unwrap();
+                    let age = next_height - meta.height;
+                    assert!(
+                        age >= DECOY_MIN_AGE_BLOCKS,
+                        "immature decoy at age {age}"
+                    );
+                    if reals.contains(op) {
+                        reals_in_ring += 1;
+                    }
+                }
+                assert_eq!(reals_in_ring, 1, "ring must contain exactly one real input");
+                assert!(reals.contains(&key_image_to_outpoint[&input.key_image]));
+            }
+            validate_regular_transaction(
+                &tx,
+                &state,
+                &HashSet::new(),
+                &HashSet::new(),
+                next_height,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_from_height_skips_older_blocks_and_history_exports() {
+        let mut alice = Wallet::from_seed([31u8; 32]);
+        alice.allocate_address();
+        let (blocks, state) = make_chain(&alice, 14);
+        // Full scan sees all 14 coinbases.
+        let full = alice.scan_blocks_from(&blocks, &state.key_images, 0);
+        assert_eq!(full.len(), 14);
+        // Restore from height 10 sees only blocks 10..=13.
+        let partial = alice.scan_blocks_from(&blocks, &state.key_images, 10);
+        assert_eq!(partial.len(), 4);
+        assert!(partial.iter().all(|o| o.height >= 10));
+
+        let csv = alice.history_csv(&full);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "txid,output_index,address_index,kind,amount_atomic,amount_kst,height,unlock_height,spent,key_image"
+        );
+        assert_eq!(lines.count(), 14);
+        assert!(csv.contains(",coinbase,5000000000,50.00000000,"));
+        let json = alice.history_json(&full).unwrap();
+        let parsed: Vec<HistoryRecord> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.len(), 14);
+        assert_eq!(parsed[0].kind, "coinbase");
+        assert_eq!(parsed[0].amount_atomic, 50 * 100_000_000);
+        assert_eq!(parsed[0].amount_kst, "50.00000000");
+        assert_eq!(format_kst(123_456_789), "1.23456789");
+    }
+
+    #[test]
+    fn downloadable_subaddress_views_and_gamma_decoy_ring() {
+        let mut w = Wallet::from_seed([41u8; 32]);
+        let (_, a0) = w.allocate_address();
+        let (_, a1) = w.allocate_address();
+        let (_, a2) = w.allocate_address();
+        let views = w.subaddress_views();
+        assert_eq!(views.len(), 3);
+        assert_eq!(views[0].address, a0.encode());
+        assert!(!views[0].is_subaddress);
+        assert_eq!(views[1].address, a1.encode());
+        assert!(views[1].is_subaddress);
+        assert_eq!(views[1].minor, 1);
+        assert_eq!(views[2].address, a2.encode());
+        assert_eq!(views[2].minor, 2);
+        // Encode/decode of view strings yields the same addresses.
+        assert_eq!(Address::decode(&views[2].address).unwrap(), a2);
     }
 
     #[test]
@@ -1049,8 +1655,8 @@ mod tests {
         assert!(alice.set_ring_size(17).is_err());
         let bob = Wallet::from_seed([6u8; 32]);
         let bob_addr = bob.address_at(0);
-        let (blocks, state) = make_chain(&alice, 14);
-        let next_height = 14;
+        let (blocks, state) = make_chain(&alice, 20);
+        let next_height = 20;
         let tx = alice
             .build_transaction(
                 &blocks,
@@ -1073,8 +1679,8 @@ mod tests {
         alice.allocate_address();
         let bob = Wallet::from_seed([4u8; 32]);
         let bob_addr = bob.address_at(0);
-        let (blocks, state) = make_chain(&alice, 12);
-        let next_height = 12;
+        let (blocks, state) = make_chain(&alice, 18);
+        let next_height = 18;
 
         let tx1 = alice
             .build_transaction(&blocks, &state, &bob_addr, 20_0000_0000, None, next_height)

@@ -17,11 +17,12 @@
 //! No transparent transaction path exists: there are no plaintext amount,
 //! sender or recipient fields in `Transaction`.
 
-use crate::consensus::ConsensusEngine;
+use crate::consensus::{hash_meets_bits, ConsensusEngine};
 use crate::error::CoreError;
 use crate::params::{
-    block_subsidy, fee_tier_threshold, BLOCK_VERSION, MAX_BLOCK_TXS, MAX_FEE_TIER,
-    MAX_FUTURE_DRIFT_SECS, MAX_RING_SIZE, MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE, TX_VERSION,
+    block_subsidy, fee_tier_threshold, BLOCK_VERSION, INITIAL_DIFFICULTY_BITS, MAX_BLOCK_TXS,
+    MAX_FEE_TIER, MAX_FUTURE_DRIFT_SECS, MAX_RING_SIZE, MAX_TX_INPUTS, MAX_TX_OUTPUTS,
+    MIN_RING_SIZE, TX_VERSION,
 };
 use crate::types::{Block, BlockHeader, ChainState, Hash32, OutPoint, Transaction};
 use curve25519_dalek::ristretto::RistrettoPoint;
@@ -42,11 +43,12 @@ fn err_tx(msg: impl Into<String>) -> CoreError {
 }
 
 fn reject_old_tx_version(v: u8) -> CoreError {
-    if v == 1 {
-        err_tx(
-            "unsupported tx version 1 (KoStacon v0.1.0 bLSAG/bit-decomposition format); \
-             v0.2.0 requires transaction version 2 (CLSAG + Bulletproofs)",
-        )
+    if v == 1 || v == 2 {
+        err_tx(format!(
+            "unsupported tx version {v} (KoStacon v0.1.0/v0.2.0 format, hash domains /v1 or /v2); \
+             v0.3.0 requires transaction version {TX_VERSION} (hash domains /v3); migrate the \
+             chain instead of replaying old transactions"
+        ))
     } else {
         err_tx(format!(
             "unsupported tx version {v} (expected {TX_VERSION})"
@@ -55,11 +57,11 @@ fn reject_old_tx_version(v: u8) -> CoreError {
 }
 
 fn reject_old_block_version(v: u32) -> CoreError {
-    if v == 1 {
-        err_block(
-            "unsupported block version 1 (KoStacon v0.1.0 format); v0.2.0 requires block version 2 \
-             (new hash domains + header version)",
-        )
+    if v == 1 || v == 2 {
+        err_block(format!(
+            "unsupported block version {v} (KoStacon v0.1.0/v0.2.0 format); v0.3.0 requires block \
+             version {BLOCK_VERSION} (hash domain /v3 and header field pouw_root)"
+        ))
     } else {
         err_block(format!(
             "unsupported block version {v} (expected {BLOCK_VERSION})"
@@ -369,6 +371,12 @@ pub fn validate_block(
 
 /// Validate a standalone candidate genesis block. The genesis hash is the
 /// chain id; every node must load the same genesis block.
+///
+/// The embedded genesis is a trust anchor created once with SHA-256 at
+/// [`INITIAL_DIFFICULTY_BITS`] and `pouw_root = 0`. It is intentionally
+/// engine-agnostic so the same genesis starts both a `pow` and a `pouw` chain:
+/// the active engine's retarget rule begins with the child of genesis
+/// (`expected_difficulty_bits([genesis]) == engine.initial_difficulty_bits()`).
 pub fn validate_genesis(block: &Block, engine: &dyn ConsensusEngine) -> Result<(), CoreError> {
     engine.check_supported()?;
     if block.header.version != BLOCK_VERSION {
@@ -380,10 +388,13 @@ pub fn validate_genesis(block: &Block, engine: &dyn ConsensusEngine) -> Result<(
     if block.header.prev_hash != [0u8; 32] {
         return Err(err_block("genesis: prev_hash must be zero"));
     }
-    if block.header.difficulty_bits != engine.initial_difficulty_bits() {
+    if block.header.pouw_root != [0u8; 32] {
+        return Err(err_block("genesis: pouw_root must be zero"));
+    }
+    if block.header.difficulty_bits != INITIAL_DIFFICULTY_BITS {
         return Err(err_block("genesis: unexpected initial difficulty"));
     }
-    if !engine.verify_pow(&block.header) {
+    if !hash_meets_bits(&crate::encode::header_hash(&block.header), block.header.difficulty_bits) {
         return Err(err_block("genesis: proof of work invalid"));
     }
     if !block.has_valid_merkle_root() {

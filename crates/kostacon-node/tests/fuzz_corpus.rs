@@ -7,7 +7,8 @@
 //!
 //! * replays the checked-in corpus under `fuzz/corpus/` (genesis block and
 //!   coinbase, a real CLSAG + Bulletproofs private transaction in raw serde and
-//!   RPC-hex form, and length-prefixed P2P frames);
+//!   RPC-hex form, and length-prefixed P2P frames including the v0.3.0
+//!   `GetTxProof` / `TxProof` messages);
 //! * applies deterministic byte-level and JSON-aware mutations (Xorshift64*)
 //!   to every corpus file and feeds the results through the real parsers:
 //!   `Transaction` / `Block` serde, `NodeRpcBackend::call("sendrawtransaction")`
@@ -24,7 +25,7 @@
 
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
 use kostacon_core::params::P2P_PROTOCOL_VERSION;
-use kostacon_core::types::{Block, BlockHeader, ChainState, Transaction};
+use kostacon_core::types::{Block, BlockHeader, ChainState, Transaction, TxProof};
 use kostacon_core::validation::{validate_block, validate_regular_transaction};
 use kostacon_crypto::hash::hex_encode;
 use kostacon_crypto::range::{BulletproofRangeProof, RangeProof, RangeProofScheme};
@@ -282,7 +283,7 @@ fn dump_corpus(tx: &Transaction, blocks: &[Block], headers: &[BlockHeader], gene
                 height: 3,
                 tip: [3u8; 32],
                 listen_addr: Some("127.0.0.1:18080".into()),
-                agent: "kostacond/0.2.0".into(),
+                agent: "kostacond/0.3.0".into(),
             }),
         ),
         (
@@ -323,6 +324,27 @@ fn dump_corpus(tx: &Transaction, blocks: &[Block], headers: &[BlockHeader], gene
             },
         ),
         ("flufftx", Message::FluffTx { tx: tx.clone() }),
+        (
+            "gettxproof",
+            Message::GetTxProof {
+                txid: tx.txid(),
+            },
+        ),
+        (
+            "txproof_some",
+            Message::TxProof {
+                proof: Some(TxProof {
+                    tx: tx.clone(),
+                    block_hash: blocks[1].hash(),
+                    block_height: 1,
+                    leaf_index: 0,
+                    tx_count: 1,
+                    branch: Vec::new(),
+                    merkle_root: blocks[1].header.merkle_root,
+                }),
+            },
+        ),
+        ("txproof_none", Message::TxProof { proof: None }),
     ];
     for (name, msg) in messages {
         std::fs::write(
@@ -360,13 +382,15 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
         )
         .expect("open node service for fuzz fixtures");
         let miner_addr = service.wallet_new_address().unwrap().1;
-        service.mine_blocks(&miner_addr, 12).unwrap();
+        // v0.3.0: every output unlocks after 10 blocks, so 20 mined blocks
+        // leave 11 mature coinbases at next height 21 (enough for ring 8).
+        service.mine_blocks(&miner_addr, 20).unwrap();
         let to = Wallet::from_seed([7u8; 32]).address_at(0);
         let tx = service
             .wallet_build_transaction(&to, 20 * KST, None)
             .expect("build private tx");
         let blocks = service.active_blocks_snapshot();
-        assert_eq!(blocks.len(), 13);
+        assert_eq!(blocks.len(), 21);
         let headers: Vec<BlockHeader> = blocks
             .iter()
             .skip(1)
@@ -399,8 +423,8 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
         serde_json::from_slice(&seed_chain_blocks).expect("corpus chain parses");
     assert_eq!(
         corpus_blocks.len(),
-        13,
-        "corpus chain must hold genesis + 12 blocks"
+        21,
+        "corpus chain must hold genesis + 20 blocks"
     );
     assert_eq!(corpus_blocks[0].hash(), genesis.hash());
     let dir = std::env::temp_dir().join(format!("kostacon_fuzz_{}_{stamp}", std::process::id()));
@@ -420,13 +444,13 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
             .import_block(block.clone())
             .unwrap_or_else(|e| panic!("import corpus block {}: {e}", block.header.height));
     }
-    assert_eq!(service.height(), 12);
+    assert_eq!(service.height(), 20);
     let blocks = service.active_blocks_snapshot();
-    assert_eq!(blocks.len(), 13);
+    assert_eq!(blocks.len(), 21);
     let backend = NodeRpcBackend::new(service.clone());
     let state = ChainState::from_blocks(&blocks);
     let parent_headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
-    let next_height = 13;
+    let next_height = 21;
 
     let parsed_tx: Transaction =
         serde_json::from_slice(&seed_private_raw).expect("corpus tx parses");
@@ -744,7 +768,7 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
     assert!(chunked.next_frame().unwrap().is_some());
 
     // ---- hand-picked malformed inputs ----
-    let garbage: [&[u8]; 12] = [
+    let garbage: [&[u8]; 13] = [
         b"",
         b"null",
         b"true",
@@ -753,6 +777,7 @@ fn fuzz_corpus_replay_and_deterministic_mutation() {
         b"{}",
         b"[]",
         b"{\"version\":2}",
+        b"{\"version\":3}",
         b"{\"version\":4294967296}",
         b"{\"version\":2,\"inputs\":[],\"outputs\":[]}",
         b"{\"header\":{\"height\":-1}}",

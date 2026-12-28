@@ -1,11 +1,12 @@
 #![cfg(feature = "pow")]
-//! KoStacon v0.2.0 feature acceptance tests (real TCP P2P, HTTP JSON-RPC,
+//! KoStacon v0.3.0 feature acceptance tests (real TCP P2P, HTTP JSON-RPC,
 //! SQLite storage, embedded wallet):
 //!
-//! * RPC API v2: bearer auth, `X-KoStacon-API-Version` / body `api_version`
-//!   negotiation, unauthenticated `/health`, authenticated Prometheus
-//!   `/metrics`, diagnostics/network/wallet methods, `setringsize` (ring of
-//!   10 on the wire), `encryptwallet`;
+//! * RPC API v3: bearer auth, `X-KoStacon-API-Version` / body `api_version`
+//!   negotiation (v2 is rejected with an explicit message), unauthenticated
+//!   `/health`, `/ready`, authenticated Prometheus `/metrics`,
+//!   diagnostics/network/wallet methods, `setringsize` (ring of 10 on the
+//!   wire), `encryptwallet` (Argon2id + AES-256-GCM);
 //! * subaddress (`ksub1`) payment, recognition by the wallet and by
 //!   `scanoutputs`, BIP39 seed-phrase restore into a fresh node, encrypted
 //!   wallet restart with the right/wrong/missing password;
@@ -13,6 +14,10 @@
 //!   a fluff that reaches a node which never saw the origin;
 //! * headers-first: valid header batches are PoW/difficulty/continuity checked
 //!   before any body is requested; tampered headers produce no body request.
+//!
+//! v0.3.0 unlock rule: every output (coinbase and regular) unlocks 10 blocks
+//! after its inclusion height, so tests mine 20 blocks to obtain 11 mature
+//! coinbases at next height 21.
 
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
 use kostacon_core::types::BlockHeader;
@@ -73,6 +78,7 @@ impl TestNode {
             backend,
             RpcConfig {
                 auth_token: opts.rpc_token.map(str::to_string),
+                ..RpcConfig::default()
             },
         )
         .expect("start RPC");
@@ -224,9 +230,18 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
         &format!("{auth}X-KoStacon-API-Version: 2\r\n"),
         body,
     );
+    assert!(status.contains(" 400 "), "{status} {resp}");
+    assert!(resp.contains("unsupported API version '2'"), "{resp}");
+    let (status, resp) = raw_http(
+        &addr,
+        "POST",
+        "/",
+        &format!("{auth}X-KoStacon-API-Version: 3\r\n"),
+        body,
+    );
     assert!(status.contains(" 200 "), "{status} {resp}");
     let v: Value = serde_json::from_str(&resp).unwrap();
-    assert_eq!(v["result"]["api_version"], 2, "{v}");
+    assert_eq!(v["result"]["api_version"], 3, "{v}");
     let (status, resp) = raw_http(
         &addr,
         "POST",
@@ -244,7 +259,16 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
         r#"{"jsonrpc":"2.0","id":1,"api_version":2,"method":"getinfo","params":[]}"#,
     );
     assert!(status.contains(" 200 "), "{status}");
-    assert!(resp.contains("\"api_version\":2"), "{resp}");
+    assert!(resp.contains("unsupported API version 2"), "{resp}");
+    let (status, resp) = raw_http(
+        &addr,
+        "POST",
+        "/",
+        auth,
+        r#"{"jsonrpc":"2.0","id":1,"api_version":3,"method":"getinfo","params":[]}"#,
+    );
+    assert!(status.contains(" 200 "), "{status}");
+    assert!(resp.contains("\"api_version\":3"), "{resp}");
 
     // --- /health is unauthenticated, /metrics requires the token ---
     let (status, body) = raw_http(&addr, "GET", "/health", "", "");
@@ -252,9 +276,10 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["status"], "ok");
     assert_eq!(health["healthy"], true);
-    assert_eq!(health["api_version"], 2);
-    assert_eq!(health["protocol_version"], "0.2.0");
-    assert_eq!(health["engine"], "sha256-pow-v2-lwma");
+    assert_eq!(health["api_version"], 3);
+    assert_eq!(health["protocol_version"], "0.3.0");
+    assert_eq!(health["engine"], "sha256-pow-v3-lwma");
+    assert!(health.get("wallet_encrypted").is_some(), "{health}");
     assert!(health["finality_halt"].is_null());
     let (status, _) = raw_http(&addr, "GET", "/metrics", "", "");
     assert!(status.contains(" 401 "), "{status}");
@@ -272,21 +297,21 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
 
     // --- Authenticated JSON-RPC v2 methods ---
     let info = node.rpc("getinfo", json!([]));
-    assert_eq!(info["api_version"], 2);
-    assert_eq!(info["version"], "0.2.0");
-    assert_eq!(info["p2p_protocol_version"], 2);
+    assert_eq!(info["api_version"], 3);
+    assert_eq!(info["version"], "0.3.0");
+    assert_eq!(info["p2p_protocol_version"], 3);
     assert_eq!(info["privacy"]["ring_size"], 8);
     assert_eq!(info["privacy"]["min_ring_size"], 8);
     assert_eq!(info["mempool_size"], 0);
 
     let diag = node.rpc("getdiagnostics", json!([]));
-    assert_eq!(diag["api_version"], 2);
+    assert_eq!(diag["api_version"], 3);
     assert_eq!(diag["healthy"], true);
     assert_eq!(diag["chain"]["height"], 0);
     assert_eq!(diag["chain"]["known_blocks"], 1);
     assert_eq!(diag["chain"]["finality_depth"], 12);
-    assert_eq!(diag["storage"]["schema_version"], "2");
-    assert_eq!(diag["storage"]["expected_schema_version"], "2");
+    assert_eq!(diag["storage"]["schema_version"], "3");
+    assert_eq!(diag["storage"]["expected_schema_version"], "3");
     assert_eq!(diag["storage"]["integrity"], "ok");
     assert_eq!(diag["wallet"]["encrypted_at_rest"], false);
     assert_eq!(diag["wallet"]["ring_size"], 8);
@@ -294,9 +319,13 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     assert!(diag["network"]["node"].is_object());
 
     let net = node.rpc("getnetworkinfo", json!([]));
-    assert_eq!(net["p2p_protocol_version"], 2);
+    assert_eq!(net["p2p_protocol_version"], 3);
     assert_eq!(net["dandelion"]["enabled"], true);
     assert_eq!(net["dandelion"]["stem_hops"], 4);
+    assert_eq!(net["dandelion"]["epoch_secs"], 600);
+    assert_eq!(net["dandelion"]["epoch_blocks"], 300);
+    assert_eq!(net["dandelion"]["per_hop_fluff_probability_percent"], 10);
+    assert_eq!(net["privacy"]["cover_traffic"]["default"], "off");
     assert_eq!(net["eclipse_protection"]["max_outbound"], 8);
     assert_eq!(net["eclipse_protection"]["max_inbound"], 64);
     assert_eq!(net["eclipse_protection"]["max_outbound_per_ip"], 4);
@@ -311,7 +340,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
         .contains("kostacon_blocks_total 1"));
 
     let help = node.rpc("help", json!([]));
-    assert_eq!(help["api_version"], 2);
+    assert_eq!(help["api_version"], 3);
     for m in [
         "getdiagnostics",
         "getnetworkinfo",
@@ -323,6 +352,23 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     ] {
         assert!(
             help["diagnostics_and_wallet_v2"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(m)),
+            "{m}"
+        );
+    }
+    for m in [
+        "exportwallet",
+        "importwallet",
+        "getseed",
+        "getsubaddresses",
+        "gethistory",
+        "restorewallet",
+        "resetfinalityhalt",
+    ] {
+        assert!(
+            help["v3_additions"]
                 .as_array()
                 .unwrap()
                 .contains(&json!(m)),
@@ -362,17 +408,18 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     assert_eq!(ok["max_ring_size"], 16);
     assert_eq!(node.rpc("getwalletinfo", json!([]))["ring_size"], 10);
 
-    // 14 blocks -> 10 unlocked coinbases at next height 15, enough for ring 10.
+    // 20 blocks -> 11 unlocked coinbases at next height 21 (v0.3.0 maturity
+    // 10), enough for ring 10 (1 real + 9 gamma-selected decoys).
     assert_eq!(
-        node.rpc("generateblocks", json!([14]))
+        node.rpc("generateblocks", json!([20]))
             .as_array()
             .unwrap()
             .len(),
-        14
+        20
     );
     assert_eq!(
         node.rpc("getbalance", json!([]))["available"],
-        10 * 50 * KST
+        11 * 50 * KST
     );
     let tx = node.rpc("createtransaction", json!({"to": sub, "amount": 3 * KST}));
     assert_eq!(tx["inputs"][0]["ring"].as_array().unwrap().len(), 10);
@@ -388,7 +435,12 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     let enc = node.rpc("encryptwallet", json!("s3cret wallet pass"));
     assert_eq!(enc["encrypted"], true);
     assert_eq!(enc["cipher"], "aes-256-gcm");
-    assert_eq!(enc["kdf"], "pbkdf2-hmac-sha512");
+    assert_eq!(enc["kdf"], "argon2id");
+    assert_eq!(enc["file_version"], 3);
+    assert_eq!(enc["argon2"]["m_cost_kib"], 65_536);
+    assert_eq!(enc["argon2"]["t_cost"], 3);
+    assert_eq!(enc["argon2"]["p_cost"], 4);
+    assert!(enc.get("iterations").is_none(), "legacy PBKDF2 field must be gone: {enc}");
     assert!(node.service.wallet_is_encrypted());
     assert_eq!(
         node.rpc("getwalletinfo", json!([]))["encrypted_at_rest"],
@@ -424,11 +476,11 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
         .to_string();
     assert!(addr_main.starts_with("kst1"));
     assert_eq!(
-        a.rpc("generateblocks", json!([12]))
+        a.rpc("generateblocks", json!([20]))
             .as_array()
             .unwrap()
             .len(),
-        12
+        20
     );
     let addr_sub = a
         .rpc("getnewaddress", json!([]))
@@ -444,7 +496,7 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
     assert_eq!(v["is_subaddress"], true);
 
     let bal_before = a.rpc("getbalance", json!([]));
-    assert_eq!(bal_before["available"], 8 * 50 * KST);
+    assert_eq!(bal_before["available"], 11 * 50 * KST);
 
     // Pay 5 KST to our own subaddress; mine it.
     let txid = a
@@ -464,12 +516,20 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
         1
     );
 
-    // Next height 14: 9 unlocked coinbases minus 1 spent (= 8 * 50 KST) plus
-    // 44.99 change and the 5 KST subaddress output = 449.99 KST available.
+    // Next height 22: 12 unlocked coinbases (h1..h12) minus 1 spent = 11 * 50
+    // KST = 550 KST available. The 44.99 KST change and the 5 KST subaddress
+    // output were created at height 21 and unlock at height 31 (v0.3.0 rule:
+    // every output is locked for 10 blocks), so they are immature now.
     let bal_after = a.rpc("getbalance", json!([]));
-    assert_eq!(bal_after["available"], 44_999_000_000u64, "{bal_after}");
-    assert_eq!(bal_after["available_kst"], "449.99000000");
+    assert_eq!(bal_after["available"], 55_000_000_000u64, "{bal_after}");
+    assert_eq!(bal_after["available_kst"], "550.00000000");
     assert_eq!(bal_after["spent"], 50 * KST);
+    assert_eq!(
+        bal_after["immature"],
+        49_999_000_000u64,
+        "9 locked coinbases (450 KST) + 44.99 change + 5 subaddress: {bal_after}"
+    );
+    assert_eq!(bal_after["total"], 104_999_000_000u64, "{bal_after}");
 
     // Wallet-side recognition: the 5 KST output is owned at address_index 1.
     let owned = a.rpc("getwalletoutputs", json!([]));
@@ -511,10 +571,10 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
     assert_eq!(b.rpc("getnewaddress", json!([])), json!(addr_sub));
     assert!(
         wait_for(
-            || b.rpc("getblockcount", json!([])) == json!(13),
-            Duration::from_secs(60)
+            || b.rpc("getblockcount", json!([])) == json!(21),
+            Duration::from_secs(90)
         ),
-        "node B did not sync 13 blocks: height={}",
+        "node B did not sync 21 blocks: height={}",
         b.service.height()
     );
     // The restored wallet sees the same balance, including the subaddress output.
@@ -537,7 +597,7 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
         "scanoutputs",
         json!({"view_key": encode_secret(&sub_view), "address": addr_sub}),
     );
-    // The wallet's default address is its latest allocated one, so block 13's
+    // The wallet's default address is its latest allocated one, so block 21's
     // coinbase (50 KST) also pays the subaddress. The subaddress scan must
     // therefore see both the payment and the coinbase, and nothing else.
     let view_only = view_only.as_array().unwrap();
@@ -547,7 +607,7 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
         .find(|o| o["txid"] == json!(txid))
         .unwrap_or_else(|| panic!("subaddress payment not found: {view_only:?}"));
     assert_eq!(sub_payment["amount"], 5 * KST);
-    assert_eq!(sub_payment["height"], 13);
+    assert_eq!(sub_payment["height"], 21);
     assert_eq!(sub_payment["coinbase"], false);
     assert!(sub_payment["spent"].is_null());
     let sub_coinbase = view_only
@@ -652,10 +712,10 @@ fn subaddress_payment_seed_restore_and_encrypted_wallet_restart() {
         ])
     );
     assert_eq!(a2.rpc("getbalance", json!([])), bal_at_shutdown);
-    assert_eq!(a2.rpc("getblockcount", json!([])), json!(13));
+    assert_eq!(a2.rpc("getblockcount", json!([])), json!(21));
     assert_eq!(
         a2.rpc("getrawtransaction", json!([txid]))["block_height"],
-        13
+        21
     );
     // The encrypted wallet still sees its subaddress output after restart.
     assert!(a2
@@ -683,6 +743,8 @@ fn dandelion_stem_chain_then_fluff_hides_origin() {
         enabled: true,
         stem_hops: 2,
         fluff_probability_percent: 0,
+        per_hop_fluff_probability_percent: 0,
+        ..DandelionConfig::default()
     };
 
     // Start from the tail so every upstream node has an outbound connection
@@ -763,20 +825,22 @@ fn dandelion_stem_chain_then_fluff_hides_origin() {
         .as_str()
         .unwrap()
         .starts_with("kst1"));
+    // v0.3.0: 20 blocks give 11 mature coinbases at next height 21 (maturity
+    // 10), enough for ring 8 (1 real + 7 gamma-selected decoys).
     assert_eq!(
-        a.rpc("generateblocks", json!([12]))
+        a.rpc("generateblocks", json!([20]))
             .as_array()
             .unwrap()
             .len(),
-        12
+        20
     );
     for (name, n) in [("b", &b), ("c", &c), ("d", &d), ("e", &e)] {
         assert!(
             wait_for(
-                || n.rpc("getblockcount", json!([])) == json!(12),
+                || n.rpc("getblockcount", json!([])) == json!(20),
                 Duration::from_secs(90)
             ),
-            "node {name} did not sync 12 blocks: height={}",
+            "node {name} did not sync 20 blocks: height={}",
             n.service.height()
         );
     }

@@ -6,11 +6,11 @@ license.workspace = true
 
 [features]
 default = ["pow"]
-# SHA-256 PoW consensus engine (v0.2.0 default).
+# SHA-256 PoW consensus engine (deployment default).
 pow = []
-# Feature-gated Proof-of-Useful-Work placeholder. It compiles the ConsensusEngine
-# wiring but every operation returns an explicit "not implemented in v0.2.0"
-# error; no matmul PoUW is implemented.
+# Real matmul Proof-of-Useful-Work consensus engine (Pearl-like, finite field
+# GF(2^31-1), Blake3 target). Enabled by building with this feature; selecting
+# the engine at runtime is done with `consensus = "pouw"` in the node config.
 pouw = []
 
 [dependencies]
@@ -19,3 +19,7 @@ curve25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# `.onion` peer addressing + bootstrap over a local SOCKS5 proxy (tor/arti).
+# The default transport is plain TCP; enabling `tor` compiles `TorTransport`.
+tor = []
+
 [dependencies]
 kostacon-core = { path = "../kostacon-core" }
 rand.workspace = true

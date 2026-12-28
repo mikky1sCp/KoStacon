@@ -2,7 +2,10 @@
 //!
 //! JSON is used only for transport/storage; consensus-critical hashes always
 //! use this length-prefixed little-endian encoding, independent of serde.
-//! v0.2.0 uses `/v2` hash domains so v0.1.0 proofs/blocks can never be replayed.
+//! v0.3.0 uses `/v3` hash domains so v0.1.0/v0.2.0 proofs, transactions and
+//! blocks can never be replayed into a v0.3.0 chain. The block header encoding
+//! also commits to `pouw_root` (zero for SHA-256 PoW, the Blake3 commitment to
+//! the matmul product for PoUW).
 
 use crate::types::{
     BlockHeader, Hash32, OutPoint, RangeProof, RingSignature, Transaction, TxInput, TxOutput,
@@ -30,7 +33,7 @@ fn outpoint(w: &mut Vec<u8>, o: &OutPoint) {
     u32w(w, o.index);
 }
 
-/// Canonical encoding of a logarithmic Bulletproofs range proof (v2).
+/// Canonical encoding of a logarithmic Bulletproofs range proof.
 pub fn range_proof(w: &mut Vec<u8>, rp: &RangeProof) {
     fixed(w, &rp.a);
     fixed(w, &rp.s);
@@ -163,11 +166,11 @@ pub fn encode_tx_sighash(tx: &Transaction) -> Vec<u8> {
 }
 
 pub fn txid(tx: &Transaction) -> Hash32 {
-    hash256("KoStacon/txid/v2", &[&encode_tx_full(tx)])
+    hash256("KoStacon/txid/v3", &[&encode_tx_full(tx)])
 }
 
 pub fn sighash(tx: &Transaction) -> Hash32 {
-    hash256("KoStacon/sighash/v2", &[&encode_tx_sighash(tx)])
+    hash256("KoStacon/sighash/v3", &[&encode_tx_sighash(tx)])
 }
 
 pub fn encode_header(h: &BlockHeader) -> Vec<u8> {
@@ -179,9 +182,10 @@ pub fn encode_header(h: &BlockHeader) -> Vec<u8> {
     u64w(&mut w, h.timestamp);
     u32w(&mut w, h.difficulty_bits);
     u64w(&mut w, h.nonce);
+    fixed(&mut w, &h.pouw_root);
     w
 }
 
 pub fn header_hash(h: &BlockHeader) -> Hash32 {
-    hash256("KoStacon/block-hash/v2", &[&encode_header(h)])
+    hash256("KoStacon/block-hash/v3", &[&encode_header(h)])
 }

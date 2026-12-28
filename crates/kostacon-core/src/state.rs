@@ -1,4 +1,4 @@
-//! Derived chain state: all outputs ever created and all spent key images.
+﻿//! Derived chain state: all outputs ever created and all spent key images.
 //!
 //! Outputs are never deleted: a spent output is still a valid decoy in a future
 //! ring. Double-spend prevention therefore uses key images, not UTXO deletion.
@@ -27,11 +27,12 @@ impl ChainState {
                     txid,
                     index: i as u32,
                 };
-                let unlock_height = if coinbase {
-                    height.saturating_add(COINBASE_MATURITY)
-                } else {
-                    height
-                };
+                // v0.3.0: every output (coinbase and regular) is locked for
+                // COINBASE_MATURITY (10) blocks. This is both the spend unlock
+                // rule enforced by `validate_regular_transaction` and the
+                // minimum decoy age (DECOY_MIN_AGE_BLOCKS == COINBASE_MATURITY).
+                let _ = coinbase;
+                let unlock_height = height.saturating_add(COINBASE_MATURITY);
                 self.outputs.insert(
                     outpoint.clone(),
                     OutputMeta {

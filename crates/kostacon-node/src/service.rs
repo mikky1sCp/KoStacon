@@ -1,18 +1,26 @@
-//! Node service (v0.2.0): chain tree + fork choice + finality guard + mempool
-//! + wallet + mining + P2P callbacks (headers-first sync, Dandelion++).
+//! Node service (v0.3.0): chain tree + fork choice + finality guard + mempool
+//! + wallet + mining + P2P callbacks (headers-first sync, Dandelion++ with
+//! epochs, SPV proofs, optional cover traffic).
 //!
 //! ## Chain selection and finality
 //! Every valid block is kept in memory and in storage, including side branches.
-//! Cumulative work is `sum(2^difficulty_bits)`. The active chain is the tip with
-//! the greatest work; ties are broken by the lexicographically smaller block
-//! hash. Reorganizations rebuild the derived state (`ChainState`) from genesis
-//! and revalidate/re-add non-conflicting transactions to the mempool.
+//! Cumulative work is `sum(2^difficulty_bits * cost_factor)` (cost factor 1 for
+//! SHA-256 PoW, `DIM^3` for matmul PoUW). The active chain is the tip with the
+//! greatest work; ties are broken by the lexicographically smaller block hash.
+//! Reorganizations rebuild the derived state (`ChainState`) from genesis and
+//! revalidate/re-add non-conflicting transactions to the mempool.
 //!
-//! **Finality-depth guard:** if the best chain would replace more than
-//! [`FINALITY_DEPTH`] blocks of the current active chain, the node does NOT
-//! reorganize. It logs a warning, records the reason in `finality_halt`, and
-//! rejects that block and every later block with an explicit consensus error
-//! until an operator investigates (possible chain split or attack).
+//! **Finality-depth guard (persistent in v0.3.0):** if the best chain would
+//! replace more than [`FINALITY_DEPTH`] blocks of the current active chain, the
+//! node does NOT reorganize. It logs a warning, records the reason in
+//! `finality_halt`, persists a [`FinalityHaltRecord`] through the storage layer
+//! (SQLite table `finality_halt`), and rejects that block and every later
+//! block with an explicit consensus error. The halt survives restarts: it is
+//! restored in [`NodeService::open_with_wallet_password`] and stays in effect
+//! until an operator clears it explicitly with
+//! [`NodeService::reset_finality_halt`] (RPC `resetfinalityhalt` with
+//! confirmation phrase). See `docs/MIGRATION.md` / `docs/TESTNET.md` for the
+//! recovery runbook.
 //!
 //! ## Privacy
 //! The service never decrypts transaction amounts for validation. Range proofs,
@@ -20,17 +28,30 @@
 //! `kostacon_core::validation`. Wallet decryption happens only inside wallet
 //! methods for outputs owned by the embedded wallet keys. Locally sent
 //! transactions are propagated with Dandelion++ (stem then fluff).
+//!
+//! ## Cover traffic (`cover_traffic` feature, default off)
+//! When compiled with `--features cover_traffic` and enabled at runtime, the
+//! node can periodically originate a self-transfer transaction that spends the
+//! wallet's own mature outputs and pays the value back to the wallet's latest
+//! address (only the burned minimum fee leaves the wallet). It is a fully
+//! consensus-valid transaction, relayed through the same Dandelion++ path as a
+//! user payment, so an observer cannot distinguish it from real traffic. It is
+//! never enabled by default, requires mature spendable outputs and refuses to
+//! run when the spendable balance would drop below `COVER_TRAFFIC_RESERVE`.
 
 use kostacon_core::builder::build_coinbase;
 use kostacon_core::consensus::{ConsensusEngine, Sha256Pow};
+#[cfg(feature = "pouw")]
+use kostacon_core::consensus::PouwEngine;
 use kostacon_core::encode::header_hash;
 use kostacon_core::error::CoreError;
 use kostacon_core::mempool::{Mempool, MempoolEntryInfo};
+use kostacon_core::merkle::merkle_branch;
 use kostacon_core::params::{
-    block_subsidy, BLOCK_VERSION, FINALITY_DEPTH, GENESIS_TIMESTAMP, MAX_FUTURE_DRIFT_SECS,
+    block_subsidy, BLOCK_VERSION, FINALITY_DEPTH, GENESIS_TIMESTAMP, MAX_FUTURE_DRIFT_SECS, MIN_FEE,
 };
-use kostacon_core::storage::Storage;
-use kostacon_core::types::{Block, BlockHeader, ChainState, Hash32, Transaction};
+use kostacon_core::storage::{FinalityHaltRecord, Storage};
+use kostacon_core::types::{Block, BlockHeader, ChainState, Hash32, Transaction, TxProof};
 use kostacon_core::validation::{validate_block, validate_genesis};
 use kostacon_crypto::hash::{compress_point, generator_g, hex_encode};
 use kostacon_crypto::ring::compute_key_image;
@@ -39,15 +60,29 @@ use kostacon_crypto::Address;
 use kostacon_net::network::{NodeApi, PeerInfo};
 use kostacon_net::protocol::{Message, VersionMessage};
 use kostacon_net::Network;
-use kostacon_wallet::{Balance, OwnedOutput, OwnedOutputView, Wallet, WALLET_PLAINTEXT_WARNING};
+use kostacon_wallet::{
+    Balance, HistoryRecord, OwnedOutput, OwnedOutputView, SubaddressView, Wallet,
+    WALLET_PLAINTEXT_WARNING, WALLET_V2_UPGRADE_NOTE,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const AGENT: &str = "kostacond/0.2.0";
+pub const AGENT: &str = "kostacond/0.3.0";
 pub const SYNC_BATCH: u32 = 64;
+/// Confirmation phrase required by `resetfinalityhalt` and
+/// [`NodeService::reset_finality_halt`]. Operators must type it explicitly
+/// after investigating the halt (see `docs/TESTNET.md`).
+pub const FINALITY_HALT_RESET_PHRASE: &str = "RESET_FINALITY_HALT";
+/// Confirmation phrase required by `getseed` when the wallet is stored in
+/// plaintext (development mode, no service password to verify).
+pub const GETSEED_PLAINTEXT_CONFIRM: &str = "SHOW_SEED";
+/// Minimum spendable balance (atomic) that must remain after a cover-traffic
+/// self-transfer; when compiled with `cover_traffic` the emitter skips its
+/// tick instead of draining the wallet.
+pub const COVER_TRAFFIC_RESERVE: u64 = 10 * MIN_FEE;
 /// Maximum number of header hashes requested per `Headers` batch when the batch
 /// does not extend our active tip.
 const MAX_SIDE_BRANCH_FETCH: usize = 64;
@@ -58,6 +93,70 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Select the consensus engine for the requested name (`"pow"` or `"pouw"`).
+///
+/// * `requested = None` or `Some("pow")`: SHA-256 PoW when the binary was built
+///   with the `pow` feature; otherwise (pouw-only build) the matmul PoUW engine
+///   is used because it is the only compiled engine.
+/// * `Some("pouw")`: the matmul PoUW engine, requires the `pouw` feature.
+/// * any other value: explicit error.
+pub fn select_engine(requested: Option<&str>) -> Result<Arc<dyn ConsensusEngine>, CoreError> {
+    let name = requested.unwrap_or("pow").trim().to_ascii_lowercase();
+    match name.as_str() {
+        "pow" => {
+            #[cfg(feature = "pow")]
+            {
+                Ok(Arc::new(Sha256Pow))
+            }
+            #[cfg(not(feature = "pow"))]
+            {
+                #[cfg(feature = "pouw")]
+                {
+                    eprintln!(
+                        "[consensus] binary was built without 'pow'; falling back to the compiled 'pouw' engine"
+                    );
+                    Ok(Arc::new(kostacon_core::consensus::PouwEngine))
+                }
+                #[cfg(not(feature = "pouw"))]
+                {
+                    compile_error!(
+                        "kostacon-node requires at least one of the 'pow' (default) or 'pouw' features"
+                    );
+                }
+            }
+        }
+        "pouw" => {
+            #[cfg(feature = "pouw")]
+            {
+                Ok(Arc::new(kostacon_core::consensus::PouwEngine))
+            }
+            #[cfg(not(feature = "pouw"))]
+            {
+                Err(CoreError::Consensus(
+                    "consensus = \"pouw\" requested but this binary was built without the `pouw` feature (rebuild with --features pouw)".into(),
+                ))
+            }
+        }
+        other => Err(CoreError::Consensus(format!(
+            "unknown consensus engine '{other}' (expected \"pow\" or \"pouw\")"
+        ))),
+    }
+}
+
+/// True when `path` is a v0.2.0 encrypted wallet envelope (PBKDF2, no Argon2id
+/// parameters). Used to print the v2 -> v3 transparent upgrade note.
+fn wallet_is_legacy_encrypted(path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let kdf = v.get("kdf").and_then(|k| k.as_str()).unwrap_or("");
+    let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
+    kdf != kostacon_wallet::ENCRYPTED_WALLET_KDF && (version == 2 || v.get("iterations").is_some())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +231,35 @@ pub struct WalletScan {
     pub next_height: u64,
 }
 
+/// Summary returned by `importwallet` / [`NodeService::wallet_import`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WalletImportInfo {
+    pub address_count: u32,
+    pub restore_height: u64,
+    pub ring_size: usize,
+    pub has_mnemonic: bool,
+}
+
+/// Result of the password-confirmed `getseed` call.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SeedReveal {
+    pub seed_hex: String,
+    pub mnemonic: Option<String>,
+    pub restore_height: u64,
+    pub encrypted_wallet: bool,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Node-level P2P stats that the network layer cannot observe (message-level
 /// Dandelion counters and headers-first counters).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -173,6 +301,8 @@ pub struct NodeService {
     fluff_relayed: AtomicU64,
     peers_gossiped: AtomicU64,
     peer_addrs_learned: AtomicU64,
+    cover_tx_sent: AtomicU64,
+    cover_tx_skipped: AtomicU64,
 }
 
 impl NodeService {
@@ -200,10 +330,17 @@ impl NodeService {
     }
 
     /// Like [`NodeService::open`], but the wallet file is encrypted at rest
-    /// with AES-256-GCM under `wallet_password` (PBKDF2-HMAC-SHA512). An
-    /// existing encrypted wallet requires the same password; an existing
-    /// plaintext wallet can be opened without a password and re-saved through
-    /// [`NodeService::encrypt_wallet_file`] migration.
+    /// with AES-256-GCM under `wallet_password`, using Argon2id (m=64 MiB,
+    /// t=3, p=4) in the v0.3.0 wallet envelope (schema version 3). An existing
+    /// encrypted wallet requires the same password; a legacy v0.2.0 PBKDF2
+    /// wallet file is decrypted with the same password and transparently
+    /// re-saved in the Argon2id v3 envelope on open. An existing plaintext
+    /// wallet can be opened without a password and upgraded through
+    /// [`NodeService::encrypt_wallet_file`]. v0.1.0 wallet files are refused
+    /// with an explicit migration message.
+    ///
+    /// A persistent finality halt recorded in storage is restored here and
+    /// keeps blocking block imports until [`NodeService::reset_finality_halt`].
     #[allow(clippy::too_many_arguments)]
     pub fn open_with_wallet_password(
         storage: Arc<dyn Storage>,
@@ -239,9 +376,30 @@ impl NodeService {
             Self::load_inner(all_blocks, genesis_hash, tip, &*engine)?
         };
 
+        let mut inner = inner;
+        // Persistent finality halt (v0.3.0): a halt recorded before a restart
+        // stays in effect until an operator explicitly resets it.
+        if let Some(record) = storage.load_finality_halt()? {
+            eprintln!(
+                "[chain] persistent finality halt restored from storage (height={:?}, detected_at={}): {}",
+                record.height, record.detected_at, record.reason
+            );
+            inner.finality_halt = Some(record.reason);
+        }
+
         let wallet = if wallet_path.exists() {
             match &wallet_password {
-                Some(pw) => Wallet::load_encrypted(&wallet_path, pw)?,
+                Some(pw) => {
+                    let legacy_v2 = wallet_is_legacy_encrypted(&wallet_path);
+                    let w = Wallet::load_encrypted(&wallet_path, pw)?;
+                    if legacy_v2 {
+                        // v0.2.0 PBKDF2 wallet files are transparently re-encrypted
+                        // with Argon2id + AES-256-GCM (v3 envelope) on open.
+                        w.save_encrypted(&wallet_path, pw)?;
+                        eprintln!("[wallet] {WALLET_V2_UPGRADE_NOTE}");
+                    }
+                    w
+                }
                 None => {
                     if Wallet::is_encrypted(&wallet_path).unwrap_or(false) {
                         return Err(CoreError::Wallet(format!(
@@ -288,6 +446,8 @@ impl NodeService {
             fluff_relayed: AtomicU64::new(0),
             peers_gossiped: AtomicU64::new(0),
             peer_addrs_learned: AtomicU64::new(0),
+            cover_tx_sent: AtomicU64::new(0),
+            cover_tx_skipped: AtomicU64::new(0),
         }))
     }
 
@@ -411,6 +571,11 @@ impl NodeService {
         self.engine.name().to_string()
     }
 
+    /// True when the node is running the matmul PoUW engine.
+    pub fn engine_is_pouw(&self) -> bool {
+        self.engine.is_pouw()
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -431,8 +596,60 @@ impl NodeService {
     }
 
     /// Reason the node halted after a too-deep reorganization attempt, if any.
+    /// Restored from persistent storage on startup.
     pub fn finality_halt(&self) -> Option<String> {
         self.inner.lock().ok().and_then(|i| i.finality_halt.clone())
+    }
+
+    /// Full persisted finality-halt record (reason, candidate tip hash/height,
+    /// detection time), if the node is halted.
+    pub fn finality_halt_record(&self) -> Option<FinalityHaltRecord> {
+        if self.finality_halt().is_none() {
+            return None;
+        }
+        self.storage
+            .load_finality_halt()
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.finality_halt().map(|reason| FinalityHaltRecord {
+                    reason,
+                    block_hash: None,
+                    height: None,
+                    detected_at: 0,
+                })
+            })
+    }
+
+    /// Operator escape hatch for a persistent finality halt. Requires the
+    /// exact confirmation phrase [`FINALITY_HALT_RESET_PHRASE`]; anything else
+    /// is rejected. Clears the in-memory flag and the persisted record. The
+    /// node stays on its current active chain; blocks that were refused while
+    /// halted are not automatically re-requested (the operator should verify
+    /// the chain against an independent source, see `docs/TESTNET.md`).
+    pub fn reset_finality_halt(
+        &self,
+        confirmation: &str,
+    ) -> Result<Option<FinalityHaltRecord>, CoreError> {
+        if confirmation.trim() != FINALITY_HALT_RESET_PHRASE {
+            return Err(CoreError::Wallet(format!(
+                "resetfinalityhalt requires confirmation phrase \"{FINALITY_HALT_RESET_PHRASE}\" (got \"{}\"); investigate the halt first, see docs/TESTNET.md",
+                confirmation.trim()
+            )));
+        }
+        let previous = self.finality_halt_record();
+        self.storage.clear_finality_halt()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| CoreError::Storage("node state mutex poisoned".into()))?;
+        inner.finality_halt = None;
+        drop(inner);
+        eprintln!(
+            "[chain] finality halt cleared by operator (was_halted={})",
+            previous.is_some()
+        );
+        Ok(previous)
     }
 
     pub fn mempool_len(&self) -> usize {
@@ -573,6 +790,37 @@ impl NodeService {
             }
         }
         inner.mempool.get(txid).map(|tx| (tx.clone(), None, None))
+    }
+
+    /// SPV inclusion proof for a confirmed transaction on the active chain
+    /// (v0.3.0). Returns `None` when the txid is unknown or only in the mempool.
+    /// The branch is built over the canonical txid list; `merkle_root` comes
+    /// from the block header and is cross-checked against the branch root.
+    pub fn transaction_proof(&self, txid: &Hash32) -> Option<TxProof> {
+        let inner = self.inner.lock().ok()?;
+        for bh in inner.active_chain.iter().rev() {
+            let Some(block) = inner.blocks.get(bh) else {
+                continue;
+            };
+            let txids = block.txids();
+            let Some(idx) = txids.iter().position(|t| t == txid) else {
+                continue;
+            };
+            let (branch, root) = merkle_branch(&txids, idx)?;
+            if root != block.header.merkle_root {
+                return None;
+            }
+            return Some(TxProof {
+                tx: block.transactions[idx].clone(),
+                block_hash: *bh,
+                block_height: block.header.height,
+                leaf_index: idx as u32,
+                tx_count: txids.len() as u32,
+                branch,
+                merkle_root: block.header.merkle_root,
+            });
+        }
+        None
     }
 
     pub fn active_blocks_snapshot(&self) -> Vec<Block> {
@@ -781,6 +1029,15 @@ impl NodeService {
                     new_chain_hashes.len().saturating_sub(1),
                 );
                 inner.finality_halt = Some(msg.clone());
+                let record = FinalityHaltRecord {
+                    reason: msg.clone(),
+                    block_hash: Some(hex_encode(&new_tip)),
+                    height: Some(new_chain_hashes.len().saturating_sub(1) as u64),
+                    detected_at: now,
+                };
+                if let Err(e) = self.storage.save_finality_halt(&record) {
+                    eprintln!("[chain] ERROR: failed to persist finality halt record: {e}");
+                }
                 eprintln!("[chain] WARNING: {msg}");
                 return Err(CoreError::Consensus(format!("finality halt: {msg}")));
             }
@@ -851,6 +1108,10 @@ impl NodeService {
         match outcome {
             Ok(ImportOutcome::Added { .. }) => {
                 self.blocks_accepted.fetch_add(1, Ordering::Relaxed);
+                // Dandelion++ epoch rotation by observed blocks (v0.3.0).
+                if let Some(net) = self.network() {
+                    net.note_block_height(self.height());
+                }
                 self.broadcast(&Message::NewBlock { block });
                 Vec::new()
             }
@@ -926,6 +1187,19 @@ impl NodeService {
     /// transactions (ordered by fee tier, then arrival). Retries if another
     /// block changes the tip while hashing.
     pub fn mine_one(&self, address: &Address) -> Result<Hash32, CoreError> {
+        self.mine_one_at(address, None)
+    }
+
+    /// Like [`NodeService::mine_one`], but with an optional explicit block
+    /// timestamp (clamped to be >= parent timestamp). Tests use this to keep
+    /// PoUW timestamps ~`POUW_TARGET_BLOCK_TIME_SECS` apart so difficulty stays
+    /// stable instead of treating sub-second test blocks as infinitely fast.
+    /// Validation still bounds timestamps to `now + MAX_FUTURE_DRIFT_SECS`.
+    pub fn mine_one_at(
+        &self,
+        address: &Address,
+        timestamp_override: Option<u64>,
+    ) -> Result<Hash32, CoreError> {
         self.engine.check_supported()?;
         address.validate()?;
         if let Some(reason) = self.finality_halt() {
@@ -963,7 +1237,7 @@ impl NodeService {
             let mut txs = Vec::with_capacity(1 + selected.len());
             txs.push(coinbase);
             txs.extend(selected);
-            let ts = unix_now().max(prev_ts);
+            let ts = timestamp_override.unwrap_or_else(unix_now).max(prev_ts);
             let mut header = Block::header_with_root(height, prev_hash, ts, bits, txs.clone());
             header.version = BLOCK_VERSION;
             header.nonce = 0;
@@ -997,6 +1271,9 @@ impl NodeService {
             match outcome {
                 None => continue, // tip changed while mining: retry on the new tip
                 Some(Ok(ImportOutcome::Added { .. })) => {
+                    if let Some(net) = self.network() {
+                        net.note_block_height(self.height());
+                    }
                     self.broadcast(&Message::NewBlock { block });
                     return Ok(hash);
                 }
@@ -1077,8 +1354,21 @@ impl NodeService {
         phrase: &str,
         passphrase: &str,
     ) -> Result<[u8; 32], CoreError> {
+        self.wallet_restore_from_mnemonic_at(phrase, passphrase, 0)
+    }
+
+    /// v0.3.0 seed restore with a birth height (`start_height` = first block
+    /// that may contain wallet outputs; 0 means a full scan from genesis). The
+    /// restored wallet persists `restore_height`, so `wallet_scan` skips
+    /// blocks below it.
+    pub fn wallet_restore_from_mnemonic_at(
+        &self,
+        phrase: &str,
+        passphrase: &str,
+        start_height: u64,
+    ) -> Result<[u8; 32], CoreError> {
         use sha2::{Digest, Sha256};
-        let restored = Wallet::from_mnemonic(phrase, passphrase)?;
+        let restored = Wallet::from_mnemonic_at(phrase, passphrase, start_height)?;
         let fingerprint: [u8; 32] = Sha256::digest(restored.seed_hex().as_bytes()).into();
         let mut w = self
             .wallet
@@ -1087,6 +1377,139 @@ impl NodeService {
         *w = restored;
         self.save_wallet(&w)?;
         Ok(fingerprint)
+    }
+
+    /// Subaddress table of the embedded wallet (index, encoded address, major,
+    /// minor, is_subaddress). Index 0 is the main address `(0, 0)`.
+    pub fn wallet_subaddresses(&self) -> Result<Vec<SubaddressView>, CoreError> {
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        Ok(w.subaddress_views())
+    }
+
+    /// Export transaction history of the embedded wallet as records.
+    pub fn wallet_history(&self) -> Result<Vec<HistoryRecord>, CoreError> {
+        let scan = self.wallet_scan()?;
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        Ok(w.history_records(&scan.owned))
+    }
+
+    /// Export transaction history as CSV (header: `txid,output_index,
+    /// address_index,kind,amount_atomic,amount_kst,height,unlock_height,spent,
+    /// key_image`).
+    pub fn wallet_history_csv(&self) -> Result<String, CoreError> {
+        let scan = self.wallet_scan()?;
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        Ok(w.history_csv(&scan.owned))
+    }
+
+    /// Export transaction history as pretty JSON.
+    pub fn wallet_history_json(&self) -> Result<String, CoreError> {
+        let scan = self.wallet_scan()?;
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        w.history_json(&scan.owned)
+    }
+
+    /// Encrypt the whole wallet (seed, mnemonic, next index, restore height)
+    /// as a portable backup string under `password` using Argon2id +
+    /// AES-256-GCM. The backup can be restored on another node with
+    /// [`NodeService::wallet_import`] or `Wallet::decrypt_json`.
+    pub fn wallet_export(&self, password: &str) -> Result<String, CoreError> {
+        if password.is_empty() {
+            return Err(CoreError::Wallet(
+                "exportwallet password must not be empty".into(),
+            ));
+        }
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        w.encrypt_json(password)
+    }
+
+    /// Replace the embedded wallet with one restored from an encrypted backup
+    /// produced by [`NodeService::wallet_export`]. The backup password is
+    /// independent from the node's wallet-file password; the restored wallet is
+    /// persisted using the node's current wallet persistence mode. Existing
+    /// wallet files are overwritten only after successful decryption and
+    /// validation of the backup, so keep an export of the old wallet first.
+    pub fn wallet_import(&self, backup: &str, password: &str) -> Result<WalletImportInfo, CoreError> {
+        let restored = Wallet::decrypt_json(backup, password)?;
+        let info = WalletImportInfo {
+            address_count: restored.next_index(),
+            restore_height: restored.restore_height(),
+            ring_size: restored.ring_size(),
+            has_mnemonic: restored.has_mnemonic(),
+        };
+        let mut w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        *w = restored;
+        self.save_wallet(&w)?;
+        Ok(info)
+    }
+
+    /// Password-confirmed seed disclosure for `getseed`. The seed is a bearer
+    /// secret: this method refuses to return it unless the caller proves
+    /// knowledge of the wallet password (`password` must match the service's
+    /// wallet password; constant-time comparison), or, for plaintext
+    /// development wallets without a service password, passes the explicit
+    /// `confirmation` phrase [`GETSEED_PLAINTEXT_CONFIRM`].
+    pub fn wallet_reveal_seed(
+        &self,
+        password: Option<&str>,
+        confirmation: Option<&str>,
+    ) -> Result<SeedReveal, CoreError> {
+        let service_pw = self
+            .wallet_password
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet password mutex poisoned".into()))?
+            .clone();
+        match service_pw {
+            Some(expected) => {
+                let provided = password.unwrap_or("");
+                if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                    return Err(CoreError::Wallet(
+                        "getseed: wallet password confirmation failed".into(),
+                    ));
+                }
+            }
+            None => {
+                // Plaintext development wallet: no stored password exists to
+                // verify against, so require an explicit typed acknowledgement.
+                if confirmation.map(|c| c.trim()) != Some(GETSEED_PLAINTEXT_CONFIRM) {
+                    return Err(CoreError::Wallet(format!(
+                        "getseed: wallet is stored in plaintext; pass confirmation phrase \"{GETSEED_PLAINTEXT_CONFIRM}\" (or encrypt the wallet with encryptwallet first)"
+                    )));
+                }
+            }
+        }
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        Ok(SeedReveal {
+            seed_hex: w.seed_hex(),
+            mnemonic: if w.has_mnemonic() {
+                Some(w.mnemonic())
+            } else {
+                None
+            },
+            restore_height: w.restore_height(),
+            encrypted_wallet: self.wallet_is_encrypted(),
+        })
     }
 
     pub fn wallet_new_address(&self) -> Result<(u32, Address), CoreError> {
@@ -1148,8 +1571,13 @@ impl NodeService {
             .lock()
             .map_err(|_| CoreError::Storage("node state mutex poisoned".into()))?;
         let mut owned = Vec::new();
+        // v0.3.0: a wallet restored with a birth height skips earlier blocks.
+        let start = w.restore_height();
         for bh in &inner.active_chain {
             if let Some(block) = inner.blocks.get(bh) {
+                if block.header.height < start {
+                    continue;
+                }
                 w.scan_block(block, &inner.state.key_images, &mut owned);
             }
         }
@@ -1198,6 +1626,112 @@ impl NodeService {
             (blocks, inner.state.clone(), inner.state.height + 1)
         };
         w.build_transaction(&blocks, &state, to, amount, fee, next_height)
+    }
+
+    // ------------------------------------------------------------------
+    // Optional cover traffic (`cover_traffic` feature, default off)
+    // ------------------------------------------------------------------
+
+    /// True when this binary was compiled with the optional `cover_traffic`
+    /// feature. Runtime activation still requires `--cover-traffic` /
+    /// `cover_traffic = true` in the node config; the default is off.
+    pub const fn cover_traffic_compiled() -> bool {
+        cfg!(feature = "cover_traffic")
+    }
+
+    /// `(cover_tx_sent, cover_tx_skipped)` aggregate counters.
+    pub fn cover_traffic_stats(&self) -> (u64, u64) {
+        (
+            self.cover_tx_sent.load(Ordering::Relaxed),
+            self.cover_tx_skipped.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Emit one cover-traffic transaction.
+    ///
+    /// Design note (see `docs/THREAT_MODEL.md`): a CLSAG spend is unforgeable
+    /// without a spend key of a real on-chain output, so a consensus-valid
+    /// "dummy" transaction that spends nothing cannot exist. The cover
+    /// transaction is therefore a **self-transfer**: it spends the embedded
+    /// wallet's own mature outputs and pays the value back to the wallet's
+    /// latest address, leaving the wallet except for the burned minimum fee.
+    /// Value never goes to a third party and the wallet keeps
+    /// [`COVER_TRAFFIC_RESERVE`] untouched. On the wire it is indistinguishable
+    /// from a user payment: same version, CLSAG ring size, Bulletproofs,
+    /// gamma-decoy ring and Dandelion++ propagation.
+    ///
+    /// Without the `cover_traffic` feature this always returns `Ok(None)` and
+    /// increments the skipped counter. With the feature it returns `Ok(None)`
+    /// (and counts a skip) when the node is halted, the wallet has no address,
+    /// the spendable balance would fall below the reserve, or transaction
+    /// construction fails (e.g. not enough mature decoys).
+    pub fn emit_cover_traffic(&self) -> Result<Option<Hash32>, CoreError> {
+        if self.finality_halt().is_some() {
+            self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        #[cfg(not(feature = "cover_traffic"))]
+        {
+            self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+        #[cfg(feature = "cover_traffic")]
+        {
+            let fee = MIN_FEE;
+            let scan = match self.wallet_scan() {
+                Ok(s) => s,
+                Err(_) => {
+                    self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            };
+            let minimum = COVER_TRAFFIC_RESERVE.saturating_add(fee);
+            if scan.balance.available < minimum.saturating_add(1) {
+                self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            let amount = scan.balance.available - minimum;
+            if amount == 0 {
+                self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            let Ok(to) = self.wallet_default_address() else {
+                self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            };
+            let tx = match self.wallet_build_transaction(&to, amount, Some(fee)) {
+                Ok(tx) => tx,
+                Err(_) => {
+                    self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            };
+            let txid = self.submit_transaction(tx, true)?;
+            let sent = self.cover_tx_sent.fetch_add(1, Ordering::Relaxed) + 1;
+            // Aggregate-only log: no txid, no amount, no addresses.
+            eprintln!("[privacy] cover traffic self-transfer emitted (aggregate count={sent})");
+            Ok(Some(txid))
+        }
+    }
+
+    /// Start the background cover-traffic emitter (only compiled with
+    /// `cover_traffic`). Every `interval` the thread tries one self-transfer
+    /// through [`NodeService::emit_cover_traffic`]; skips are silent apart from
+    /// the aggregate metric. Holds a `Weak` reference so the thread exits when
+    /// the service is dropped. Off unless the operator opts in.
+    #[cfg(feature = "cover_traffic")]
+    pub fn start_cover_traffic(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(interval);
+            let Some(service) = weak.upgrade() else {
+                break;
+            };
+            let _ = service.emit_cover_traffic();
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1475,11 +2009,13 @@ impl NodeService {
             return vec![Message::FluffTx { tx }];
         };
         let stem_hops = net.dandelion_config().stem_hops;
-        if hops >= stem_hops {
+        // Dandelion++ v0.3.0: per-hop fluff probability p_fluff (default 0.1)
+        // and forward only to a peer from the current epoch's stem set.
+        if hops >= stem_hops || net.should_fluff_at_hop() {
             self.relay_fluff(Some(peer_id), tx, &net);
             return Vec::new();
         }
-        match net.pick_outbound_except(peer_id) {
+        match net.pick_stem_forward(&tx.txid(), Some(peer_id)) {
             Some(next) => {
                 if net.send_to(
                     next,
@@ -1691,6 +2227,14 @@ impl NodeApi for NodeService {
                 None => Vec::new(),
             },
             Message::Block { block } | Message::NewBlock { block } => self.import_from_peer(block),
+            Message::GetTxProof { txid } => {
+                // SPV proof service (v0.3.0). Unknown txids and mempool-only
+                // transactions both answer `TxProof { proof: None }`.
+                vec![Message::TxProof {
+                    proof: self.transaction_proof(&txid),
+                }]
+            }
+            Message::TxProof { .. } => Vec::new(),
             Message::StemTx { tx, hops } => self.handle_stem(peer_id, tx, hops),
             Message::FluffTx { tx } | Message::NewTx { tx } => self.handle_fluff(peer_id, tx),
             Message::GetPeers => {

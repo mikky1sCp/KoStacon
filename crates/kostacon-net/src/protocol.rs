@@ -1,13 +1,21 @@
-//! P2P wire protocol v2: 4-byte big-endian length + JSON payload.
+﻿//! P2P wire protocol v3: 4-byte big-endian length + JSON payload.
 //!
-//! v0.2.0 additions:
+//! v0.3.0 (`P2P_PROTOCOL_VERSION = 3`) messages:
 //! * **headers-first sync**: `GetHeaders` / `Headers` announce and transfer
 //!   chain headers before block bodies, then `GetBlocks`/`Blocks` or
 //!   `GetBlock`/`Block` fetch bodies;
+//! * **SPV transaction proofs**: `GetTxProof { txid }` asks a full node for an
+//!   inclusion proof; the node answers with `TxProof { proof: Some(..) }`
+//!   (transaction, block hash/height, leaf index, tx count, Merkle branch and
+//!   Merkle root) or `TxProof { proof: None }` when the txid is unknown;
 //! * **Dandelion++**: `StemTx` (single-peer stem, carries hop counter) and
 //!   `FluffTx` (normal diffusion). `NewTx` is accepted as a legacy fluff alias
-//!   for tooling but never emitted by v0.2.0 nodes;
-//! * `GetPeers` / `Peers` address gossip and `Ping` / `Pong` liveness.
+//!   for tooling but never emitted by v0.3.0 nodes;
+//! * `GetPeers` / `Peers` address gossip (`.onion:port` addresses are accepted
+//!   when the `tor` transport is active) and `Ping` / `Pong` liveness.
+//!
+//! v0.3.0 is not wire-compatible with v0.2.0: the handshake rejects peers with
+//! a different `protocol` value.
 //!
 //! Two decoding styles are provided:
 //! * [`read_frame`] / [`write_frame`] for blocking streams (tests, tools);
@@ -16,7 +24,7 @@
 //!   on platforms where timing out a socket read mid-frame would corrupt the
 //!   stream position (notably Windows `SO_RCVTIMEO`).
 
-use kostacon_core::types::{Block, BlockHeader, Hash32, Transaction};
+use kostacon_core::types::{Block, BlockHeader, Hash32, Transaction, TxProof};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -71,9 +79,17 @@ pub enum Message {
     FluffTx {
         tx: Transaction,
     },
-    /// Legacy alias for `FluffTx` (accepted, never sent by v0.2.0 nodes).
+    /// Legacy alias for `FluffTx` (accepted, never sent by v0.3.0 nodes).
     NewTx {
         tx: Transaction,
+    },
+    /// SPV request: inclusion proof for `txid` in the active chain.
+    GetTxProof {
+        txid: Hash32,
+    },
+    /// SPV response: `None` when the txid is unknown to the full node.
+    TxProof {
+        proof: Option<TxProof>,
     },
     GetPeers,
     Peers {
@@ -306,6 +322,48 @@ mod tests {
                 agent: "test".into(),
             }
         }
+    }
+
+    #[test]
+    fn spv_tx_proof_messages_roundtrip() {
+        let tx = kostacon_core::types::Transaction {
+            version: kostacon_core::params::TX_VERSION,
+            coinbase_height: None,
+            fee_tier: 0,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            fee_commitment: None,
+            fee_range_proof: None,
+            tx_pub_key: [0u8; 32],
+            coinbase_proof: None,
+        };
+        let proof = TxProof {
+            tx: tx.clone(),
+            block_hash: [7u8; 32],
+            block_height: 42,
+            leaf_index: 1,
+            tx_count: 3,
+            branch: vec![[9u8; 32]],
+            merkle_root: [5u8; 32],
+        };
+        for msg in [
+            Message::GetTxProof { txid: [3u8; 32] },
+            Message::TxProof {
+                proof: Some(proof.clone()),
+            },
+            Message::TxProof { proof: None },
+        ] {
+            let frame = encode_frame(&msg).unwrap();
+            let decoded = read_frame(&mut std::io::Cursor::new(frame)).unwrap();
+            let a = serde_json::to_value(&msg).unwrap();
+            let b = serde_json::to_value(&decoded).unwrap();
+            assert_eq!(a, b);
+        }
+        // Wire tags are snake_case `get_tx_proof` / `tx_proof`.
+        let v = serde_json::to_value(Message::GetTxProof { txid: [0u8; 32] }).unwrap();
+        assert_eq!(v["type"], "get_tx_proof");
+        let v = serde_json::to_value(Message::TxProof { proof: None }).unwrap();
+        assert_eq!(v["type"], "tx_proof");
     }
 
     #[test]

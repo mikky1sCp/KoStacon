@@ -14,7 +14,7 @@ use kostacon_core::types::Block;
 pub const GENESIS_JSON: &str = include_str!("../../../genesis.json");
 
 /// PUBLIC TEST KEY ONLY: seed of the genesis dev founder wallet (`[0x42; 32]`).
-/// The genesis subsidy (50 KST, spendable from height 5) belongs to this wallet.
+/// The genesis subsidy (50 KST, spendable from height 10 via COINBASE_MATURITY) belongs to this wallet.
 pub const DEV_FOUNDER_SEED_HEX: &str =
     "4242424242424242424242424242424242424242424242424242424242424242";
 
@@ -28,12 +28,18 @@ pub fn genesis_block() -> Block {
 mod tests {
     use super::*;
     use kostacon_core::consensus::Sha256Pow;
+    #[cfg(feature = "pouw")]
+    use kostacon_core::consensus::PouwEngine;
     use kostacon_core::validation::validate_genesis;
 
     #[test]
     fn embedded_genesis_is_valid_and_stable() {
         let g = genesis_block();
+        // Genesis is an engine-agnostic trust anchor (v0.3.0): it validates
+        // under SHA-256 PoW and, with the `pouw` feature, under PoUW too.
         validate_genesis(&g, &Sha256Pow).unwrap();
+        #[cfg(feature = "pouw")]
+        validate_genesis(&g, &PouwEngine).unwrap();
         assert_eq!(g.header.height, 0);
         assert_eq!(g.transactions.len(), 1);
         assert!(g.transactions[0].is_coinbase());

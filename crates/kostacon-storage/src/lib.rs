@@ -1,30 +1,73 @@
-//! SQLite-backed storage (bundled SQLite, no external service).
+﻿//! SQLite-backed storage, schema version 3 (KoStacon v0.3.0, bundled SQLite).
 //!
 //! Tables:
-//! * `blocks` — every known block (canonical and side branches), JSON encoded.
-//! * `transactions` — every transaction keyed by `(block_hash, tx_index)`.
-//! * `canonical` — active chain `height -> block_hash`.
-//! * `outputs` — all outputs of the active chain (stealth key, commitment,
-//!   unlock height); spent outputs are retained as future decoys.
-//! * `key_images` — spent key images of the active chain.
-//! * `meta` — chain id, active tip, schema version.
+//! * `blocks` вЂ” every known block (canonical and side branches), JSON encoded,
+//!   plus the denormalized `pouw_root` header field (32 zero bytes for SHA-256
+//!   PoW blocks, non-zero for PoUW blocks) so PoUW blocks are queryable and
+//!   auditable at the SQL layer.
+//! * `transactions` вЂ” every transaction keyed by `(block_hash, tx_index)`.
+//! * `canonical` вЂ” active chain `height -> block_hash`.
+//! * `outputs` вЂ” all outputs of the active chain (stealth key, commitment,
+//!   encrypted amount, Bulletproof range proof, unlock height). Every output in
+//!   v0.3.0 is locked for `COINBASE_MATURITY` (10) blocks; spent outputs are
+//!   retained as future decoys.
+//! * `key_images` вЂ” spent key images of the active chain.
+//! * `finality_halt` вЂ” single-row persistent finality-depth halt record
+//!   (restored on restart; cleared only by `resetfinalityhalt`).
+//! * `meta` вЂ” chain id, active tip, schema version, migration metadata.
+//!
+//! ## Schema migration (v2 -> v3)
+//! `open()` never silently reinterprets a v0.2.0 (schema 2) database: v0.3.0
+//! changes the genesis block, transaction format and header hash domain, so
+//! v2 chain rows are not valid v3 blocks. [`SqliteStorage::migrate_v2_to_v3`]
+//! performs an explicit, single-transaction migration that:
+//! 1. renames the v2 chain tables to `<table>_v2_archive` (kept read-only for
+//!    audit; never deleted),
+//! 2. creates fresh v3 tables, indexes and the `finality_halt` table,
+//! 3. preserves operator `meta` keys, moves any v2 `finality_halt` record to
+//!    `finality_halt_v2_archive`, clears chain state keys (`tip_hash`,
+//!    `tip_height`, `chain_id`) so the node resyncs from the v3 genesis, and
+//! 4. sets `schema_version = 3` and records `schema_migrated_from = 2`.
+//!
+//! Schema 1 (v0.1.0) databases are rejected outright.
 //!
 //! `set_canonical_chain` runs in one SQLite transaction, so a crash during a
 //! reorg leaves either the old or the new active state, never a partial one.
 
-use kostacon_core::params::COINBASE_MATURITY;
-use kostacon_core::storage::Storage;
-use kostacon_core::types::{Block, Hash32, OutPoint};
+use kostacon_core::params::{COINBASE_MATURITY, DECOY_MIN_AGE_BLOCKS};
+use kostacon_core::storage::{FinalityHaltRecord, Storage};
+use kostacon_core::types::{Block, Hash32};
 use kostacon_core::CoreError;
-use kostacon_crypto::hash::{hex_decode_32, hex_encode};
+use kostacon_crypto::hash::{decompress_non_identity, hex_decode_32, hex_encode};
+use kostacon_crypto::{BulletproofRangeProof, Commitment, RangeProof, RangeProofScheme};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const SCHEMA_VERSION: &str = "2";
-/// Schema version written by KoStacon v0.1.0. Such databases are rejected with
-/// an explicit migration error rather than silently misread.
+/// Current storage schema version written by v0.3.0.
+pub const SCHEMA_VERSION: &str = "3";
+/// Schema version written by KoStacon v0.2.0. Migrated explicitly with
+/// [`SqliteStorage::migrate_v2_to_v3`]; never opened directly.
+pub const SCHEMA_VERSION_V0_2: &str = "2";
+/// Schema version written by KoStacon v0.1.0. Rejected with an explicit error.
 pub const SCHEMA_VERSION_V0_1: &str = "1";
+/// Suffix of archived v0.2.0 chain tables created by `migrate_v2_to_v3`.
+pub const V2_ARCHIVE_SUFFIX: &str = "_v2_archive";
+
+/// Outcome of [`SqliteStorage::migrate_v2_to_v3`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub archived_blocks: u64,
+    pub archived_transactions: u64,
+    pub archived_canonical: u64,
+    pub archived_outputs: u64,
+    pub archived_key_images: u64,
+    /// True if the v2 database carried a finality halt record (preserved under
+    /// the `finality_halt_v2_archive` meta key).
+    pub archived_finality_halt: bool,
+    /// Operator meta keys preserved verbatim across the migration.
+    pub preserved_meta_keys: Vec<String>,
+}
 
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
@@ -32,6 +75,109 @@ pub struct SqliteStorage {
 
 fn storage_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Storage(e.to_string())
+}
+
+const V3_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS blocks (
+    hash TEXT PRIMARY KEY,
+    height INTEGER NOT NULL,
+    parent_hash TEXT NOT NULL,
+    data BLOB NOT NULL,
+    pouw_root BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000'
+);
+CREATE TABLE IF NOT EXISTS transactions (
+    block_hash TEXT NOT NULL,
+    tx_index INTEGER NOT NULL,
+    txid TEXT NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (block_hash, tx_index)
+);
+CREATE TABLE IF NOT EXISTS canonical (
+    height INTEGER PRIMARY KEY,
+    hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outputs (
+    txid TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    stealth_pub BLOB NOT NULL,
+    commitment BLOB NOT NULL,
+    height INTEGER NOT NULL,
+    coinbase INTEGER NOT NULL,
+    unlock_height INTEGER NOT NULL,
+    enc_amount BLOB NOT NULL DEFAULT X'',
+    range_proof BLOB,
+    PRIMARY KEY (txid, idx)
+);
+CREATE TABLE IF NOT EXISTS key_images (
+    key_image BLOB PRIMARY KEY,
+    txid TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS finality_halt (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    reason TEXT NOT NULL,
+    block_hash TEXT,
+    height INTEGER,
+    detected_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blocks_height ON blocks(height);
+CREATE INDEX IF NOT EXISTS idx_blocks_parent ON blocks(parent_hash);
+-- Partial index over PoUW blocks (non-zero pouw_root).
+CREATE INDEX IF NOT EXISTS idx_blocks_pouw ON blocks(height) WHERE pouw_root != X'0000000000000000000000000000000000000000000000000000000000000000';
+CREATE INDEX IF NOT EXISTS idx_transactions_txid ON transactions(txid);
+CREATE INDEX IF NOT EXISTS idx_outputs_height ON outputs(height);
+CREATE INDEX IF NOT EXISTS idx_outputs_unlock_height ON outputs(unlock_height, height);
+CREATE INDEX IF NOT EXISTS idx_outputs_height_unlock ON outputs(height, unlock_height);
+CREATE INDEX IF NOT EXISTS idx_outputs_commitment ON outputs(commitment);
+CREATE INDEX IF NOT EXISTS idx_key_images_txid ON key_images(txid);
+"#;
+
+const V2_INDEXES_TO_DROP: &[&str] = &[
+    "idx_blocks_height",
+    "idx_blocks_parent",
+    "idx_transactions_txid",
+    "idx_outputs_height",
+    "idx_outputs_commitment",
+    "idx_key_images_txid",
+];
+
+const V2_CHAIN_TABLES: &[&str] = &[
+    "blocks",
+    "transactions",
+    "canonical",
+    "outputs",
+    "key_images",
+];
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, CoreError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .map_err(storage_err)
+}
+
+fn table_row_count(conn: &Connection, name: &str) -> Result<u64, CoreError> {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {name}"), [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|v| v as u64)
+    .map_err(storage_err)
+}
+
+fn read_schema_version(conn: &Connection) -> Result<Option<String>, CoreError> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key='schema_version'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(storage_err)
+}
+
+fn create_v3_objects(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(V3_SCHEMA_SQL).map_err(storage_err)
 }
 
 impl SqliteStorage {
@@ -62,9 +208,6 @@ impl SqliteStorage {
             .conn
             .lock()
             .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
-        // Version check before touching any table: an existing v0.1.0 database
-        // stores blocks/commitments/proofs in the old consensus format, so it
-        // must never be reopened as if it were v0.2.0.
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -74,88 +217,486 @@ impl SqliteStorage {
             "#,
         )
         .map_err(storage_err)?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key='schema_version'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(storage_err)?;
-        if let Some(version) = existing.as_deref() {
-            if version != SCHEMA_VERSION {
-                return Err(CoreError::Storage(if version == SCHEMA_VERSION_V0_1 {
-                    format!(
-                        "storage schema version 1 belongs to KoStacon v0.1.0 and is incompatible with v0.2.0 \
-                         (commitments, CLSAG signatures, Bulletproofs and header hashes changed); \
-                         export nothing from this DB and resync from the v0.2.0 genesis, restoring wallets from \
-                         their BIP39 seed phrase. Refusing to open {version} as {SCHEMA_VERSION}."
-                    )
-                } else {
-                    format!(
-                        "unsupported storage schema version {version} (this build supports {SCHEMA_VERSION})"
-                    )
-                }));
+        let existing = read_schema_version(&conn)?;
+        match existing.as_deref() {
+            None => {
+                // A database with chain tables but no schema_version is not a
+                // database this build created; refuse to guess its format.
+                if table_exists(&conn, "blocks")? {
+                    return Err(CoreError::Storage(
+                        "database has no schema_version meta key but already contains chain tables; refusing to open (export/resync from genesis)".into(),
+                    ));
+                }
+                create_v3_objects(&conn)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
+                    params![SCHEMA_VERSION],
+                )
+                .map_err(storage_err)?;
+            }
+            Some(SCHEMA_VERSION) => {
+                create_v3_objects(&conn)?;
+            }
+            Some(SCHEMA_VERSION_V0_2) => {
+                return Err(CoreError::Storage(format!(
+                    "storage schema version 2 belongs to KoStacon v0.2.0 and cannot be opened directly by v0.3.0 \
+                     (genesis, transaction format and header hash domain changed); run the explicit migration \
+                     `SqliteStorage::migrate_v2_to_v3(path)` (kostacond `--migrate-storage`) which archives the \
+                     v0.2.0 chain tables to `*{V2_ARCHIVE_SUFFIX}` and lets the node resync from the v0.3.0 genesis; \
+                     wallet.json is upgraded separately on load"
+                )));
+            }
+            Some(SCHEMA_VERSION_V0_1) => {
+                return Err(CoreError::Storage(format!(
+                    "storage schema version 1 belongs to KoStacon v0.1.0 and is incompatible with v0.3.0 \
+                     (commitments, CLSAG signatures, Bulletproofs, header hashes and genesis changed); \
+                     there is no in-place migration: remove the old database, resync from the v0.3.0 genesis \
+                     and restore wallets from their BIP39 seed phrase"
+                )));
+            }
+            Some(other) => {
+                return Err(CoreError::Storage(format!(
+                    "unsupported storage schema version {other} (this build supports {SCHEMA_VERSION})"
+                )));
             }
         }
+        Ok(())
+    }
+
+    /// Explicit schema migration from KoStacon v0.2.0 (schema 2) to v0.3.0
+    /// (schema 3). Runs in a single SQLite transaction. See the module docs for
+    /// details; returns the row counts of the archived v2 tables.
+    pub fn migrate_v2_to_v3(path: impl AsRef<Path>) -> Result<MigrationReport, CoreError> {
+        let mut conn = Connection::open(path.as_ref()).map_err(storage_err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(storage_err)?;
         conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS blocks (
-                hash TEXT PRIMARY KEY,
-                height INTEGER NOT NULL,
-                parent_hash TEXT NOT NULL,
-                data BLOB NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS transactions (
-                block_hash TEXT NOT NULL,
-                tx_index INTEGER NOT NULL,
-                txid TEXT NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY (block_hash, tx_index)
-            );
-            CREATE TABLE IF NOT EXISTS canonical (
-                height INTEGER PRIMARY KEY,
-                hash TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS outputs (
-                txid TEXT NOT NULL,
-                idx INTEGER NOT NULL,
-                stealth_pub BLOB NOT NULL,
-                commitment BLOB NOT NULL,
-                height INTEGER NOT NULL,
-                coinbase INTEGER NOT NULL,
-                unlock_height INTEGER NOT NULL,
-                PRIMARY KEY (txid, idx)
-            );
-            CREATE TABLE IF NOT EXISTS key_images (
-                key_image BLOB PRIMARY KEY,
-                txid TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_blocks_height ON blocks(height);
-            CREATE INDEX IF NOT EXISTS idx_blocks_parent ON blocks(parent_hash);
-            CREATE INDEX IF NOT EXISTS idx_transactions_txid ON transactions(txid);
-            CREATE INDEX IF NOT EXISTS idx_outputs_height ON outputs(height);
-            CREATE INDEX IF NOT EXISTS idx_outputs_commitment ON outputs(commitment);
-            CREATE INDEX IF NOT EXISTS idx_key_images_txid ON key_images(txid);
-            "#,
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .map_err(storage_err)?;
-        conn.execute(
+        let version = read_schema_version(&conn)?;
+        match version.as_deref() {
+            Some(SCHEMA_VERSION_V0_2) => {}
+            Some(SCHEMA_VERSION) => {
+                return Err(CoreError::Storage(
+                    "database is already at storage schema version 3; nothing to migrate".into(),
+                ))
+            }
+            Some(SCHEMA_VERSION_V0_1) => {
+                return Err(CoreError::Storage(
+                    "storage schema version 1 (v0.1.0) has no in-place migration; resync from the v0.3.0 genesis".into(),
+                ))
+            }
+            other => {
+                return Err(CoreError::Storage(format!(
+                    "expected storage schema version 2 for migration, found {other:?}"
+                )))
+            }
+        }
+        let tx = conn.transaction().map_err(storage_err)?;
+        let mut report = MigrationReport::default();
+        // Drop v2 index names first: SQLite keeps index names attached to
+        // renamed tables and the v3 schema reuses those names.
+        for idx in V2_INDEXES_TO_DROP {
+            tx.execute_batch(&format!("DROP INDEX IF EXISTS {idx};"))
+                .map_err(storage_err)?;
+        }
+        for table in V2_CHAIN_TABLES {
+            if !table_exists(&tx, table)? {
+                continue;
+            }
+            let archive = format!("{table}{V2_ARCHIVE_SUFFIX}");
+            if table_exists(&tx, &archive)? {
+                return Err(CoreError::Storage(format!(
+                    "cannot migrate: archive table {archive} already exists"
+                )));
+            }
+            let count = table_row_count(&tx, table)?;
+            match *table {
+                "blocks" => report.archived_blocks = count,
+                "transactions" => report.archived_transactions = count,
+                "canonical" => report.archived_canonical = count,
+                "outputs" => report.archived_outputs = count,
+                "key_images" => report.archived_key_images = count,
+                _ => {}
+            }
+            tx.execute_batch(&format!("ALTER TABLE {table} RENAME TO {archive};"))
+                .map_err(storage_err)?;
+        }
+        // Create the fresh v3 schema (blocks/outputs no longer exist here).
+        create_v3_objects(&tx)?;
+        // Preserve operator meta keys; drop chain-state keys and archive the
+        // v2 finality halt record rather than carrying a halt into a chain that
+        // is about to be resynced from genesis.
+        let meta_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT key, value FROM meta WHERE key != 'schema_version'")
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(storage_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(storage_err)?);
+            }
+            out
+        };
+        for (key, value) in meta_rows {
+            match key.as_str() {
+                "tip_hash" | "tip_height" | "chain_id" => {
+                    tx.execute("DELETE FROM meta WHERE key=?1", params![key])
+                        .map_err(storage_err)?;
+                }
+                "finality_halt" if !value.trim().is_empty() => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES('finality_halt_v2_archive', ?1)",
+                        params![value],
+                    )
+                    .map_err(storage_err)?;
+                    tx.execute("DELETE FROM meta WHERE key='finality_halt'", [])
+                        .map_err(storage_err)?;
+                    report.archived_finality_halt = true;
+                }
+                "finality_halt" => {
+                    tx.execute("DELETE FROM meta WHERE key='finality_halt'", [])
+                        .map_err(storage_err)?;
+                }
+                other => report.preserved_meta_keys.push(other.to_string()),
+            }
+        }
+        tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
             params![SCHEMA_VERSION],
         )
         .map_err(storage_err)?;
-        Ok(())
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_migrated_from', ?1)",
+            params![SCHEMA_VERSION_V0_2],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_migration_archive_suffix', ?1)",
+            params![V2_ARCHIVE_SUFFIX],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(report)
     }
 
-    /// Run SQLite's `PRAGMA integrity_check` (diagnostics RPC helper).
+    /// Run SQLite's `PRAGMA integrity_check` plus v0.3.0 semantic checks over
+    /// every stored block, output commitment, Bulletproof range proof, key
+    /// image and the persistent finality halt row. Returns `"ok"` only when
+    /// all checks pass.
     pub fn check_integrity(&self) -> Result<String, CoreError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
-        conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-            .map_err(storage_err)
+        // 1. SQLite structural integrity.
+        let pragma: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA integrity_check").map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(storage_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(storage_err)?);
+            }
+            out
+        };
+        if pragma.len() != 1 || pragma[0] != "ok" {
+            return Err(CoreError::Storage(format!(
+                "sqlite integrity_check failed: {}",
+                pragma.join("; ")
+            )));
+        }
+        // 2. Schema version.
+        let version = read_schema_version(&conn)?;
+        if version.as_deref() != Some(SCHEMA_VERSION) {
+            return Err(CoreError::Storage(format!(
+                "schema_version is {version:?}, expected {SCHEMA_VERSION}"
+            )));
+        }
+        // 3. Blocks: serialized block hash/height/parent/pouw_root must match
+        // the denormalized columns, and the JSON must round-trip as a Block.
+        {
+            let mut stmt = conn
+                .prepare("SELECT hash, height, parent_hash, data, pouw_root FROM blocks")
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                })
+                .map_err(storage_err)?;
+            for row in rows {
+                let (hash, height, parent, data, pouw_root) = row.map_err(storage_err)?;
+                if pouw_root.len() != 32 {
+                    return Err(CoreError::Storage(format!(
+                        "block {hash}: pouw_root column has {} bytes, expected 32",
+                        pouw_root.len()
+                    )));
+                }
+                let block: Block = serde_json::from_slice(&data).map_err(|e| {
+                    CoreError::Storage(format!("block {hash}: undecodable block data: {e}"))
+                })?;
+                if hex_encode(&block.hash()) != hash {
+                    return Err(CoreError::Storage(format!(
+                        "block {hash}: stored hash does not match header hash {}",
+                        hex_encode(&block.hash())
+                    )));
+                }
+                if block.header.height as i64 != height {
+                    return Err(CoreError::Storage(format!(
+                        "block {hash}: stored height {height} != header height {}",
+                        block.header.height
+                    )));
+                }
+                if hex_encode(&block.header.prev_hash) != parent {
+                    return Err(CoreError::Storage(format!(
+                        "block {hash}: stored parent_hash does not match header prev_hash"
+                    )));
+                }
+                if block.header.pouw_root.as_slice() != pouw_root.as_slice() {
+                    return Err(CoreError::Storage(format!(
+                        "block {hash}: stored pouw_root does not match header pouw_root"
+                    )));
+                }
+            }
+        }
+        // 4. Canonical chain: contiguous heights starting at 0, every hash in
+        // blocks, count consistent with meta tip_height.
+        {
+            let mut stmt = conn
+                .prepare("SELECT height, hash FROM canonical ORDER BY height ASC")
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(storage_err)?;
+            let mut expected = 0i64;
+            let mut count = 0i64;
+            for row in rows {
+                let (height, hash) = row.map_err(storage_err)?;
+                if height != expected {
+                    return Err(CoreError::Storage(format!(
+                        "canonical table is not contiguous: expected height {expected}, found {height}"
+                    )));
+                }
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM blocks WHERE hash=?1",
+                        params![hash],
+                        |r| r.get(0),
+                    )
+                    .map_err(storage_err)?;
+                if exists != 1 {
+                    return Err(CoreError::Storage(format!(
+                        "canonical height {height} references missing block {hash}"
+                    )));
+                }
+                expected += 1;
+                count += 1;
+            }
+            let tip_height: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key='tip_height'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(storage_err)?;
+            if let Some(t) = tip_height {
+                let tip: i64 = t.parse().map_err(|_| {
+                    CoreError::Storage(format!("meta tip_height is not a number: {t}"))
+                })?;
+                if tip + 1 != count {
+                    return Err(CoreError::Storage(format!(
+                        "canonical height count mismatch: meta tip_height={tip} but canonical has {count} rows"
+                    )));
+                }
+            }
+        }
+        // 5. Outputs: commitments decode to non-identity Ristretto points, range
+        // proofs are well formed and verify against those commitments, unlock
+        // height follows the v0.3.0 maturity rule.
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT txid, idx, stealth_pub, commitment, height, coinbase, unlock_height, enc_amount, range_proof \
+                     FROM outputs ORDER BY height ASC, txid ASC, idx ASC",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Vec<u8>>(7)?,
+                        r.get::<_, Option<Vec<u8>>>(8)?,
+                    ))
+                })
+                .map_err(storage_err)?;
+            for row in rows {
+                let (
+                    txid,
+                    idx,
+                    stealth_pub,
+                    commitment,
+                    height,
+                    coinbase,
+                    unlock_height,
+                    enc_amount,
+                    range_proof,
+                ) = row.map_err(storage_err)?;
+                let label = format!("output {txid}:{idx}");
+                if stealth_pub.len() != 32 {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: stealth_pub has {} bytes, expected 32",
+                        stealth_pub.len()
+                    )));
+                }
+                if enc_amount.len() != 8 {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: enc_amount has {} bytes, expected 8",
+                        enc_amount.len()
+                    )));
+                }
+                if !(0..=1).contains(&coinbase) {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: coinbase flag {coinbase} is not 0/1"
+                    )));
+                }
+                let expected_unlock = height.saturating_add(COINBASE_MATURITY as i64);
+                if unlock_height != expected_unlock {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: unlock_height {unlock_height} != height {height} + {COINBASE_MATURITY}"
+                    )));
+                }
+                if commitment.len() != 32 {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: commitment has {} bytes, expected 32",
+                        commitment.len()
+                    )));
+                }
+                let mut cbytes = [0u8; 32];
+                cbytes.copy_from_slice(&commitment);
+                decompress_non_identity(&cbytes).map_err(|e| {
+                    CoreError::Storage(format!("{label}: invalid commitment point: {e}"))
+                })?;
+                let Some(rp_bytes) = range_proof else {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: missing range proof"
+                    )));
+                };
+                let proof: RangeProof = serde_json::from_slice(&rp_bytes).map_err(|e| {
+                    CoreError::Storage(format!("{label}: undecodable range proof: {e}"))
+                })?;
+                if !proof.is_well_formed() {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: range proof is not well formed"
+                    )));
+                }
+                let comm = Commitment::from_bytes(cbytes);
+                if !BulletproofRangeProof::verify(&comm, &proof) {
+                    return Err(CoreError::Storage(format!(
+                        "{label}: range proof does not verify against commitment"
+                    )));
+                }
+            }
+        }
+        // 6. Key images: 32 bytes, valid non-identity Ristretto points, each
+        // referenced by a stored transaction that actually contains it.
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT k.key_image, k.txid, t.data FROM key_images k \
+                     LEFT JOIN transactions t ON t.txid = k.txid AND t.block_hash IN (SELECT hash FROM canonical)",
+                )
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                })
+                .map_err(storage_err)?;
+            for row in rows {
+                let (ki, txid, tx_data) = row.map_err(storage_err)?;
+                if ki.len() != 32 {
+                    return Err(CoreError::Storage(format!(
+                        "key image for txid {txid} has {} bytes, expected 32",
+                        ki.len()
+                    )));
+                }
+                let mut kbytes = [0u8; 32];
+                kbytes.copy_from_slice(&ki);
+                decompress_non_identity(&kbytes).map_err(|e| {
+                    CoreError::Storage(format!(
+                        "key image {}: invalid point: {e}",
+                        hex_encode(&kbytes)
+                    ))
+                })?;
+                let Some(tx_data) = tx_data else {
+                    return Err(CoreError::Storage(format!(
+                        "key image {} references transaction {txid} missing from the canonical chain",
+                        hex_encode(&kbytes)
+                    )));
+                };
+                let tx_obj: kostacon_core::types::Transaction =
+                    serde_json::from_slice(&tx_data).map_err(|e| {
+                        CoreError::Storage(format!(
+                            "key image {}: transaction {txid} undecodable: {e}",
+                            hex_encode(&kbytes)
+                        ))
+                    })?;
+                if !tx_obj.inputs.iter().any(|i| i.key_image == kbytes) {
+                    return Err(CoreError::Storage(format!(
+                        "key image {} not found in transaction {txid}",
+                        hex_encode(&kbytes)
+                    )));
+                }
+            }
+        }
+        // 7. Finality halt table: at most one row (id = 1 enforced by CHECK)
+        // and it must decode into a FinalityHaltRecord.
+        {
+            let row: Option<(String, Option<String>, Option<i64>, i64)> = conn
+                .query_row(
+                    "SELECT reason, block_hash, height, detected_at FROM finality_halt WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(storage_err)?;
+            if let Some((reason, _, height, detected_at)) = row {
+                if reason.trim().is_empty() {
+                    return Err(CoreError::Storage(
+                        "finality_halt row has an empty reason".into(),
+                    ));
+                }
+                if height.is_some_and(|h| h < 0) {
+                    return Err(CoreError::Storage(
+                        "finality_halt row has a negative height".into(),
+                    ));
+                }
+                if detected_at < 0 {
+                    return Err(CoreError::Storage(
+                        "finality_halt row has a negative detected_at".into(),
+                    ));
+                }
+            }
+        }
+        Ok("ok".into())
     }
 
     /// Prune non-canonical side-branch blocks (and their transactions) below
@@ -205,6 +746,81 @@ impl SqliteStorage {
         })
         .map(|v| v as u64)
         .map_err(storage_err)
+    }
+
+    /// Decoy-selection helper backed by `idx_outputs_unlock_height`: returns
+    /// `(txid, output_index, height)` for canonical outputs that are mature
+    /// at `tip_height` (age >= `min_age_blocks`, never below
+    /// `DECOY_MIN_AGE_BLOCKS`, and unlocked). Spent outputs are kept (as
+    /// consensus decoys require) вЂ” callers exclude real inputs themselves.
+    pub fn decoy_candidates(
+        &self,
+        tip_height: u64,
+        min_age_blocks: u64,
+    ) -> Result<Vec<(String, u32, u64)>, CoreError> {
+        let min_age = min_age_blocks.max(DECOY_MIN_AGE_BLOCKS);
+        if tip_height < min_age {
+            return Ok(Vec::new());
+        }
+        let max_height = (tip_height - min_age) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT txid, idx, height FROM outputs \
+                 WHERE height <= ?1 AND unlock_height <= ?2 \
+                 ORDER BY height ASC, txid ASC, idx ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![max_height, tip_height as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (txid, idx, height) = row.map_err(storage_err)?;
+            out.push((txid, idx as u32, height as u64));
+        }
+        Ok(out)
+    }
+
+    /// Return the persisted finality halt record (from the `finality_halt`
+    /// table), if any.
+    pub fn finality_halt_record(&self) -> Result<Option<FinalityHaltRecord>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        conn.query_row(
+            "SELECT reason, block_hash, height, detected_at FROM finality_halt WHERE id = 1",
+            [],
+            |r| {
+                Ok(FinalityHaltRecord {
+                    reason: r.get(0)?,
+                    block_hash: r.get(1)?,
+                    height: r.get::<_, Option<i64>>(2)?.map(|h| h.max(0) as u64),
+                    detected_at: r.get::<_, i64>(3)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(storage_err)
+    }
+
+    /// True if the database is at schema version 3.
+    pub fn schema_version(&self) -> Result<Option<String>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        read_schema_version(&conn)
     }
 }
 
@@ -258,8 +874,14 @@ impl Storage for SqliteStorage {
             .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
         let tx = conn.transaction().map_err(storage_err)?;
         tx.execute(
-            "INSERT OR IGNORE INTO blocks(hash, height, parent_hash, data) VALUES(?1, ?2, ?3, ?4)",
-            params![hash, block.header.height as i64, parent, data],
+            "INSERT OR IGNORE INTO blocks(hash, height, parent_hash, data, pouw_root) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                hash,
+                block.header.height as i64,
+                parent,
+                data,
+                block.header.pouw_root.as_slice()
+            ],
         )
         .map_err(storage_err)?;
         for (idx, tx_obj) in block.transactions.iter().enumerate() {
@@ -303,14 +925,13 @@ impl Storage for SqliteStorage {
                 let txid_hex = hex_encode(&tx_obj.txid());
                 let coinbase = tx_obj.is_coinbase();
                 for (i, out) in tx_obj.outputs.iter().enumerate() {
-                    let unlock_height = if coinbase {
-                        block.header.height.saturating_add(COINBASE_MATURITY)
-                    } else {
-                        block.header.height
-                    };
+                    // v0.3.0: all outputs (coinbase and regular) unlock after
+                    // COINBASE_MATURITY (10) blocks.
+                    let unlock_height = block.header.height.saturating_add(COINBASE_MATURITY);
+                    let range_proof = serde_json::to_vec(&out.range_proof).map_err(storage_err)?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO outputs(txid, idx, stealth_pub, commitment, height, coinbase, unlock_height)
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        "INSERT OR REPLACE INTO outputs(txid, idx, stealth_pub, commitment, height, coinbase, unlock_height, enc_amount, range_proof)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![
                             txid_hex,
                             i as i64,
@@ -318,7 +939,9 @@ impl Storage for SqliteStorage {
                             out.commitment.as_bytes().as_slice(),
                             block.header.height as i64,
                             if coinbase { 1i64 } else { 0i64 },
-                            unlock_height as i64
+                            unlock_height as i64,
+                            out.enc_amount.as_slice(),
+                            range_proof
                         ],
                     )
                     .map_err(storage_err)?;
@@ -387,8 +1010,71 @@ impl Storage for SqliteStorage {
         .map_err(storage_err)?;
         Ok(())
     }
-}
 
-// Unused import guard: OutPoint is referenced by the schema documentation.
-#[allow(dead_code)]
-fn _outpoint_type_hint(_: &OutPoint) {}
+    fn save_finality_halt(&self, record: &FinalityHaltRecord) -> Result<(), CoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let json = serde_json::to_string(record)
+            .map_err(|e| CoreError::Storage(format!("serialize finality halt: {e}")))?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO finality_halt(id, reason, block_hash, height, detected_at) VALUES(1, ?1, ?2, ?3, ?4)",
+            params![
+                record.reason,
+                record.block_hash,
+                record.height.map(|h| h as i64),
+                record.detected_at as i64
+            ],
+        )
+        .map_err(storage_err)?;
+        // Mirror the record under the meta key so operators inspecting the DB
+        // or alternative backends see the same JSON representation.
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('finality_halt', ?1)",
+            params![json],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn load_finality_halt(&self) -> Result<Option<FinalityHaltRecord>, CoreError> {
+        // The table is authoritative for SQLite; fall back to the meta key if
+        // a record was written by an older code path before the table existed.
+        if let Some(record) = self.finality_halt_record()? {
+            return Ok(Some(record));
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let value: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='finality_halt'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(storage_err)?;
+        match value {
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| CoreError::Storage(format!("parse finality halt record: {e}"))),
+            _ => Ok(None),
+        }
+    }
+
+    fn clear_finality_halt(&self) -> Result<(), CoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        tx.execute("DELETE FROM finality_halt WHERE id = 1", [])
+            .map_err(storage_err)?;
+        tx.execute("DELETE FROM meta WHERE key='finality_halt'", [])
+            .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+}

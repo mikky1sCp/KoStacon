@@ -1,4 +1,4 @@
-//! JSON-RPC backend exposing the node service (v0.2.0).
+//! JSON-RPC backend exposing the node service (v0.3.0, RPC API version 3).
 //!
 //! Required methods: `getblockcount`, `getblock`, `getrawtransaction`,
 //! `sendrawtransaction`, `getbalance`, `getnewaddress`, `scanoutputs`.
@@ -8,6 +8,12 @@
 //! `getbestblockhash`, `getmempoolinfo`, `getrawmempool`, `ping`, `help`.
 //! v0.2.0 additions: `getdiagnostics`, `getnetworkinfo`, `gethealth`,
 //! `getmetrics`, `validateaddress`, `encryptwallet`, `setringsize`.
+//! v0.3.0 additions (`docs/RPC.md`):
+//! * wallet: `exportwallet`, `importwallet`, `getseed` (password-confirmed),
+//!   `getsubaddresses`, `gethistory` (JSON or CSV), `restorewallet`
+//!   (mnemonic + optional `start_height`);
+//! * finality: `resetfinalityhalt` (requires confirmation phrase
+//!   [`crate::service::FINALITY_HALT_RESET_PHRASE`]).
 //!
 //! All chain-facing responses go through [`crate::rpc_format`] which only
 //! serializes public chain data. Plaintext amounts/addresses/blindings leave
@@ -15,7 +21,7 @@
 //! the explicit local-wallet helpers.
 
 use crate::rpc_format;
-use crate::service::{NodeService, ScanOutput, AGENT};
+use crate::service::{NodeService, ScanOutput, AGENT, FINALITY_HALT_RESET_PHRASE};
 use kostacon_core::error::CoreError;
 use kostacon_core::params::{
     block_subsidy, COINBASE_MATURITY, FINALITY_DEPTH, INITIAL_SUBSIDY, MAX_FEE_TIER, MAX_RING_SIZE,
@@ -655,6 +661,199 @@ impl NodeRpcBackend {
         serde_json::to_value(outputs).map_err(|e| RpcError::server(e.to_string()))
     }
 
+    fn handle_resetfinalityhalt(&self, params: &Value) -> Result<Value, RpcError> {
+        let confirm = match params {
+            Value::Array(a) => a.first().and_then(|v| v.as_str()).map(|s| s.to_string()),
+            Value::Object(o) => o
+                .get("confirm")
+                .or_else(|| o.get("confirmation"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "resetfinalityhalt requires the confirmation phrase \"{FINALITY_HALT_RESET_PHRASE}\""
+            ))
+        })?;
+        let previous = self
+            .service
+            .reset_finality_halt(&confirm)
+            .map_err(map_core_error)?;
+        Ok(json!({
+            "reset": true,
+            "was_halted": previous.is_some(),
+            "previous": previous,
+            "note": "in-memory and persisted halt cleared; the node stays on its current active chain — verify against an independent source before mining or accepting funds (docs/TESTNET.md)",
+        }))
+    }
+
+    fn handle_getseed(&self, params: &Value) -> Result<Value, RpcError> {
+        let (password, confirmation) = match params {
+            Value::Object(o) => (
+                o.get("password")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                o.get("confirmation")
+                    .or_else(|| o.get("confirm"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+            ),
+            Value::Array(a) => (
+                a.first()
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                a.get(1).and_then(|v| v.as_str()).map(|s| s.to_string()),
+            ),
+            Value::String(s) if !s.is_empty() => (Some(s.clone()), None),
+            _ => (None, None),
+        };
+        let reveal = self
+            .service
+            .wallet_reveal_seed(password.as_deref(), confirmation.as_deref())
+            .map_err(map_core_error)?;
+        let mut obj = match serde_json::to_value(&reveal).map_err(|e| RpcError::server(e.to_string()))? {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        obj.insert(
+            "warning".into(),
+            json!("the seed/mnemonic is a bearer secret: anyone who obtains it can spend all funds; never share or log it"),
+        );
+        Ok(Value::Object(obj))
+    }
+
+    fn handle_getsubaddresses(&self) -> Result<Value, RpcError> {
+        let views = self.service.wallet_subaddresses().map_err(map_core_error)?;
+        serde_json::to_value(views).map_err(|e| RpcError::server(e.to_string()))
+    }
+
+    fn handle_gethistory(&self, params: &Value) -> Result<Value, RpcError> {
+        let format = match params {
+            Value::Object(o) => o
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("json")
+                .to_ascii_lowercase(),
+            Value::Array(a) => a
+                .first()
+                .and_then(|v| v.as_str())
+                .unwrap_or("json")
+                .to_ascii_lowercase(),
+            Value::String(s) => s.to_ascii_lowercase(),
+            _ => "json".to_string(),
+        };
+        match format.as_str() {
+            "csv" => {
+                let csv = self.service.wallet_history_csv().map_err(map_core_error)?;
+                Ok(json!({"format": "csv", "csv": csv}))
+            }
+            "json" => {
+                let records = self.service.wallet_history().map_err(map_core_error)?;
+                Ok(json!({"format": "json", "records": records}))
+            }
+            other => Err(RpcError::invalid_params(format!(
+                "gethistory format must be 'json' or 'csv', got '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_exportwallet(&self, params: &Value) -> Result<Value, RpcError> {
+        let password = match params {
+            Value::Array(a) => a.first().and_then(|v| v.as_str()),
+            Value::Object(o) => o.get("password").and_then(|v| v.as_str()),
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::invalid_params("exportwallet requires a backup password string"))?;
+        let backup = self.service.wallet_export(password).map_err(map_core_error)?;
+        let p = kostacon_wallet::Argon2Params::default_v3();
+        Ok(json!({
+            "format": "kostacon-wallet-encrypted-v3",
+            "version": kostacon_wallet::WALLET_FILE_VERSION,
+            "cipher": kostacon_wallet::ENCRYPTED_WALLET_CIPHER,
+            "kdf": kostacon_wallet::ENCRYPTED_WALLET_KDF,
+            "argon2": {"m_cost_kib": p.m_cost_kib, "t_cost": p.t_cost, "p_cost": p.p_cost},
+            "backup": backup,
+            "warning": "the backup is encrypted with the supplied password; anyone holding both can spend all wallet funds",
+        }))
+    }
+
+    fn handle_importwallet(&self, params: &Value) -> Result<Value, RpcError> {
+        let (backup, password) = match params {
+            Value::Object(o) => (
+                o.get("backup").and_then(|v| v.as_str()),
+                o.get("password").and_then(|v| v.as_str()),
+            ),
+            Value::Array(a) => (
+                a.first().and_then(|v| v.as_str()),
+                a.get(1).and_then(|v| v.as_str()),
+            ),
+            _ => (None, None),
+        };
+        let backup = backup
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| RpcError::invalid_params("importwallet requires the encrypted backup string"))?;
+        let password = password
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_params("importwallet requires the backup password"))?;
+        let info = self
+            .service
+            .wallet_import(backup, password)
+            .map_err(map_core_error)?;
+        Ok(json!({
+            "imported": true,
+            "address_count": info.address_count,
+            "restore_height": info.restore_height,
+            "ring_size": info.ring_size,
+            "has_mnemonic": info.has_mnemonic,
+            "note": "embedded wallet replaced and re-saved with the node's current wallet persistence mode; old wallet is not recoverable unless exported separately",
+        }))
+    }
+
+    fn handle_restorewallet(&self, params: &Value) -> Result<Value, RpcError> {
+        let (mnemonic, passphrase, start_height) = match params {
+            Value::Object(o) => (
+                o.get("mnemonic")
+                    .or_else(|| o.get("phrase"))
+                    .and_then(|v| v.as_str()),
+                o.get("passphrase").and_then(|v| v.as_str()).unwrap_or(""),
+                match o.get("start_height").or_else(|| o.get("restore_height")) {
+                    None | Some(Value::Null) => 0u64,
+                    Some(v) => parse_u64_param(v, "start_height")?,
+                },
+            ),
+            Value::Array(a) => (
+                a.first().and_then(|v| v.as_str()),
+                a.get(1).and_then(|v| v.as_str()).unwrap_or(""),
+                match a.get(2) {
+                    None | Some(Value::Null) => 0u64,
+                    Some(v) => parse_u64_param(v, "start_height")?,
+                },
+            ),
+            Value::String(s) => (Some(s.as_str()), "", 0u64),
+            _ => (None, "", 0u64),
+        };
+        let mnemonic = mnemonic
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| RpcError::invalid_params("restorewallet requires a BIP39 mnemonic string"))?;
+        let fingerprint = self
+            .service
+            .wallet_restore_from_mnemonic_at(mnemonic, passphrase, start_height)
+            .map_err(map_core_error)?;
+        Ok(json!({
+            "restored": true,
+            "fingerprint": hex_encode(&fingerprint),
+            "start_height": start_height,
+            "scan_mode": if start_height == 0 { "full scan from genesis" } else { "scan from start_height" },
+            "note": "wallet replaced and re-saved; call getnewaddress (if needed) and getwalletoutputs to rescan",
+        }))
+    }
+
     fn handle_generateblocks(&self, params: &Value) -> Result<Value, RpcError> {
         let (count_value, address_value) = match params {
             Value::Object(obj) => {
@@ -730,13 +929,34 @@ impl NodeRpcBackend {
             "tip_difficulty_bits": tip_bits,
             "next_difficulty_bits": self.service.next_difficulty_bits(),
             "engine": self.service.engine_name(),
+            "engine_pouw": self.service.engine_is_pouw(),
             "mempool_size": self.service.mempool_len(),
             "mempool_bytes": self.service.mempool_bytes(),
             "peer_count": self.service.peer_count(),
             "wallet_address_count": self.service.wallet_address_count(),
             "balance": balances,
-            "wallet_warning": WALLET_PLAINTEXT_WARNING,
+            "wallet_encrypted": self.service.wallet_is_encrypted(),
+            "wallet_warning": if self.service.wallet_is_encrypted() {
+                Value::Null
+            } else {
+                json!(WALLET_PLAINTEXT_WARNING)
+            },
+            "wallet_kdf": if self.service.wallet_is_encrypted() {
+                json!({
+                    "kdf": kostacon_wallet::ENCRYPTED_WALLET_KDF,
+                    "cipher": kostacon_wallet::ENCRYPTED_WALLET_CIPHER,
+                    "argon2": {
+                        "m_cost_kib": kostacon_wallet::ARGON2_M_COST_KIB,
+                        "t_cost": kostacon_wallet::ARGON2_T_COST,
+                        "p_cost": kostacon_wallet::ARGON2_P_COST,
+                    },
+                    "file_version": kostacon_wallet::WALLET_FILE_VERSION,
+                })
+            } else {
+                Value::Null
+            },
             "finality_halt": self.service.finality_halt(),
+            "finality_halt_record": self.service.finality_halt_record(),
             "privacy": {
                 "ring_signature": "CLSAG (linkable, compact)",
                 "ring_size": self.service.wallet_ring_size(),
@@ -751,11 +971,23 @@ impl NodeRpcBackend {
                 "hidden": ["sender", "recipient", "amount"],
                 "addresses": "main kst1 addresses and Monero-style ksub1 subaddresses",
                 "fee": "hidden in a Pedersen commitment plus a fee-tier range proof; fees are burned",
-                "tx_relay": "Dandelion++ (StemTx along one outbound peer, then FluffTx diffusion)",
+                "tx_relay": "Dandelion++ with epochs (time or block rotation), per-hop p_fluff=0.1, stem then FluffTx diffusion",
+                "decoy_selection": "gamma(k=19.28, theta=1.0) over outputs matured >= 10 blocks; real inputs excluded",
+                "cover_traffic": {
+                    "compiled": NodeService::cover_traffic_compiled(),
+                    "default": "off (opt-in via --cover-traffic / config cover_traffic = true)",
+                    "sent": self.service.cover_traffic_stats().0,
+                    "skipped": self.service.cover_traffic_stats().1,
+                },
             },
             "consensus": {
+                "engine": self.service.engine_name(),
                 "pow": self.service.engine_name(),
-                "difficulty": "LWMA (window 20, solvetime clamp 1..=6x target)",
+                "difficulty": if self.service.engine_is_pouw() {
+                    "cost-aware LWMA (window 10, solvetime clamp 1..=6x target 10s, D = 2^bits * DIM^3)"
+                } else {
+                    "LWMA (window 20, solvetime clamp 1..=6x target 2s)"
+                },
                 "finality_depth": FINALITY_DEPTH,
                 "coinbase_maturity": COINBASE_MATURITY,
                 "initial_subsidy": INITIAL_SUBSIDY,
@@ -784,10 +1016,51 @@ impl NodeRpcBackend {
             "best_block_hash": hex_encode(&self.service.tip_hash()),
             "engine": self.service.engine_name(),
             "finality_halt": halt,
+            "finality_halt_record": self.service.finality_halt_record(),
             "mempool_size": self.service.mempool_len(),
             "peer_count": self.service.peer_count(),
+            "wallet_encrypted": self.service.wallet_is_encrypted(),
         });
         (healthy, body)
+    }
+
+    /// Readiness for `GET /ready`: the process is up, not finality-halted and
+    /// storage reports integrity `"ok"`. Syncing peers do not make a node
+    /// unready (it can serve blocks from genesis); a broken database or a
+    /// finality halt does. HTTP status is 200 when ready, 503 otherwise.
+    fn ready_body(&self) -> (bool, Value) {
+        let (healthy, health) = self.health_body();
+        let integrity = self.service.storage_integrity_check();
+        let storage_ok = matches!(&integrity, Ok(s) if s == "ok");
+        let ready = healthy && storage_ok;
+        let reasons: Vec<&str> = {
+            let mut r = Vec::new();
+            if !healthy {
+                r.push("finality_halt");
+            }
+            if !storage_ok {
+                r.push("storage_integrity");
+            }
+            r
+        };
+        let body = json!({
+            "ready": ready,
+            "status": if ready { "ready" } else { "not_ready" },
+            "reasons": reasons,
+            "height": self.service.height(),
+            "best_block_hash": hex_encode(&self.service.tip_hash()),
+            "engine": self.service.engine_name(),
+            "storage_integrity": match &integrity {
+                Ok(s) => json!(s),
+                Err(e) => json!(format!("error: {e}")),
+            },
+            "storage_schema_version": self.service.storage_schema_version().ok().flatten(),
+            "finality_halt": self.service.finality_halt(),
+            "peer_count": self.service.peer_count(),
+            "uptime_secs": self.service.uptime_secs(),
+            "health": health,
+        });
+        (ready, body)
     }
 
     fn diagnostics_json(&self) -> Value {
@@ -815,6 +1088,7 @@ impl NodeRpcBackend {
                 "side_tips": self.service.side_tip_count(),
                 "finality_depth": FINALITY_DEPTH,
                 "finality_halt": self.service.finality_halt(),
+                "finality_halt_record": self.service.finality_halt_record(),
             },
             "storage": {
                 "schema_version": storage_schema.as_ref().ok().cloned().flatten(),
@@ -840,7 +1114,37 @@ impl NodeRpcBackend {
                 "address_count": self.service.wallet_address_count(),
                 "ring_size": self.service.wallet_ring_size(),
                 "encrypted_at_rest": self.service.wallet_is_encrypted(),
-                "plaintext_warning": WALLET_PLAINTEXT_WARNING,
+                "plaintext_warning": if self.service.wallet_is_encrypted() {
+                    Value::Null
+                } else {
+                    json!(WALLET_PLAINTEXT_WARNING)
+                },
+                "kdf": if self.service.wallet_is_encrypted() {
+                    json!(kostacon_wallet::ENCRYPTED_WALLET_KDF)
+                } else {
+                    Value::Null
+                },
+            },
+            "privacy": {
+                "cover_traffic": {
+                    "compiled": NodeService::cover_traffic_compiled(),
+                    "default": "off",
+                    "sent": self.service.cover_traffic_stats().0,
+                    "skipped": self.service.cover_traffic_stats().1,
+                },
+                "dandelion": {
+                    "enabled": net_stats.as_ref().map(|s| s.dandelion_enabled).unwrap_or(true),
+                    "epoch": net_stats.as_ref().map(|s| s.dandelion_epoch).unwrap_or(0),
+                    "epoch_rotations": net_stats.as_ref().map(|s| s.epoch_rotations).unwrap_or(0),
+                    "epoch_secs": net_stats.as_ref().map(|s| s.epoch_secs).unwrap_or(0),
+                    "epoch_blocks": net_stats.as_ref().map(|s| s.epoch_blocks).unwrap_or(0),
+                    "per_hop_fluff_probability_percent": net_stats
+                        .as_ref()
+                        .map(|s| s.per_hop_fluff_probability_percent)
+                        .unwrap_or(0),
+                    "hop_fluffs": net_stats.as_ref().map(|s| s.hop_fluffs).unwrap_or(0),
+                    "transport": net_stats.as_ref().map(|s| s.transport.clone()),
+                },
             },
         })
     }
@@ -1039,6 +1343,70 @@ impl NodeRpcBackend {
             "kostacon_wallet_addresses {}\n",
             self.service.wallet_address_count()
         ));
+        // ---- v0.3.0 metrics: Dandelion++ epochs, transport, cover traffic ----
+        let (transport, epoch, rotations, epoch_secs, epoch_blocks, p_fluff, hop_fluffs, hs_fail) =
+            match &net {
+                Some(s) => (
+                    s.transport.as_str(),
+                    s.dandelion_epoch,
+                    s.epoch_rotations,
+                    s.epoch_secs,
+                    s.epoch_blocks,
+                    s.per_hop_fluff_probability_percent,
+                    s.hop_fluffs,
+                    s.handshake_failures,
+                ),
+                None => ("none", 0, 0, 0, 0, 0, 0, 0),
+            };
+        out.push_str("# HELP kostacon_p2p_transport Active P2P transport (tcp or tor).\n# TYPE kostacon_p2p_transport gauge\n");
+        out.push_str(&format!(
+            "kostacon_p2p_transport{{transport=\"{transport}\"}} 1\n"
+        ));
+        out.push_str("# HELP kostacon_dandelion_epoch Current Dandelion++ epoch number.\n# TYPE kostacon_dandelion_epoch gauge\n");
+        out.push_str(&format!("kostacon_dandelion_epoch {epoch}\n"));
+        out.push_str("# HELP kostacon_dandelion_epochs_total Dandelion++ epoch rotations performed.\n# TYPE kostacon_dandelion_epochs_total counter\n");
+        out.push_str(&format!("kostacon_dandelion_epochs_total {rotations}\n"));
+        out.push_str("# HELP kostacon_dandelion_epoch_seconds Configured time-based epoch length in seconds.\n# TYPE kostacon_dandelion_epoch_seconds gauge\n");
+        out.push_str(&format!("kostacon_dandelion_epoch_seconds {epoch_secs}\n"));
+        out.push_str("# HELP kostacon_dandelion_epoch_blocks Configured block-based epoch length.\n# TYPE kostacon_dandelion_epoch_blocks gauge\n");
+        out.push_str(&format!("kostacon_dandelion_epoch_blocks {epoch_blocks}\n"));
+        out.push_str("# HELP kostacon_dandelion_per_hop_fluff_probability Configured per-hop fluff probability (percent).\n# TYPE kostacon_dandelion_per_hop_fluff_probability gauge\n");
+        out.push_str(&format!(
+            "kostacon_dandelion_per_hop_fluff_probability {p_fluff}\n"
+        ));
+        out.push_str("# HELP kostacon_p2p_hop_fluffs_total Stem transactions fluffed at an intermediate hop.\n# TYPE kostacon_p2p_hop_fluffs_total counter\n");
+        out.push_str(&format!("kostacon_p2p_hop_fluffs_total {hop_fluffs}\n"));
+        out.push_str("# HELP kostacon_p2p_handshake_failures_total Peer handshakes rejected (protocol/chain mismatch, malformed).\n# TYPE kostacon_p2p_handshake_failures_total counter\n");
+        out.push_str(&format!(
+            "kostacon_p2p_handshake_failures_total {hs_fail}\n"
+        ));
+        let (cover_sent, cover_skipped) = self.service.cover_traffic_stats();
+        out.push_str("# HELP kostacon_cover_traffic_compiled 1 when the binary was built with the cover_traffic feature.\n# TYPE kostacon_cover_traffic_compiled gauge\n");
+        out.push_str(&format!(
+            "kostacon_cover_traffic_compiled {}\n",
+            if NodeService::cover_traffic_compiled() {
+                1
+            } else {
+                0
+            }
+        ));
+        out.push_str("# HELP kostacon_cover_traffic_sent_total Cover-traffic self-transfer transactions emitted.\n# TYPE kostacon_cover_traffic_sent_total counter\n");
+        out.push_str(&format!(
+            "kostacon_cover_traffic_sent_total {cover_sent}\n"
+        ));
+        out.push_str("# HELP kostacon_cover_traffic_skipped_total Cover-traffic ticks skipped (disabled, reserve, immature outputs, halted).\n# TYPE kostacon_cover_traffic_skipped_total counter\n");
+        out.push_str(&format!(
+            "kostacon_cover_traffic_skipped_total {cover_skipped}\n"
+        ));
+        let integrity_ok = matches!(self.service.storage_integrity_check(), Ok(s) if s == "ok");
+        out.push_str("# HELP kostacon_storage_integrity_ok 1 when the storage integrity check passes.\n# TYPE kostacon_storage_integrity_ok gauge\n");
+        out.push_str(&format!(
+            "kostacon_storage_integrity_ok {}\n",
+            if integrity_ok { 1 } else { 0 }
+        ));
+        out.push_str("# HELP kostacon_storage_schema_version Expected storage schema version.\n# TYPE kostacon_storage_schema_version gauge\n");
+        let schema_num: u64 = kostacon_storage::SCHEMA_VERSION.parse().unwrap_or(0);
+        out.push_str(&format!("kostacon_storage_schema_version {schema_num}\n"));
         // Deliberately no balance, amount, address or key metrics: Prometheus
         // scrapes must not become a privacy leak.
         out
@@ -1062,8 +1430,13 @@ impl NodeRpcBackend {
                 "getdiagnostics", "getnetworkinfo", "gethealth", "getmetrics",
                 "validateaddress", "encryptwallet", "setringsize"
             ],
+            "v3_additions": [
+                "exportwallet", "importwallet", "getseed", "getsubaddresses",
+                "gethistory", "restorewallet", "resetfinalityhalt"
+            ],
             "units": "amounts are atomic u64; 1 KST = 100000000 atomic",
             "privacy": "on-chain RPC responses never include plaintext amounts, addresses, or keys",
+            "security": "getseed requires password confirmation; resetfinalityhalt requires the confirmation phrase; protect POST / with KOSTACOND_RPC_TOKEN and TLS",
         })
     }
 }
@@ -1135,7 +1508,31 @@ impl RpcBackend for NodeRpcBackend {
                 );
                 obj.insert("ring_size".into(), json!(self.service.wallet_ring_size()));
                 obj.insert("encrypted_at_rest".into(), json!(encrypted));
-                obj.insert("warning".into(), json!(WALLET_PLAINTEXT_WARNING));
+                obj.insert(
+                    "warning".into(),
+                    if encrypted {
+                        Value::Null
+                    } else {
+                        json!(WALLET_PLAINTEXT_WARNING)
+                    },
+                );
+                obj.insert(
+                    "kdf".into(),
+                    if encrypted {
+                        json!({
+                            "kdf": kostacon_wallet::ENCRYPTED_WALLET_KDF,
+                            "cipher": kostacon_wallet::ENCRYPTED_WALLET_CIPHER,
+                            "argon2": {
+                                "m_cost_kib": kostacon_wallet::ARGON2_M_COST_KIB,
+                                "t_cost": kostacon_wallet::ARGON2_T_COST,
+                                "p_cost": kostacon_wallet::ARGON2_P_COST,
+                            },
+                            "file_version": kostacon_wallet::WALLET_FILE_VERSION,
+                        })
+                    } else {
+                        Value::Null
+                    },
+                );
                 Ok(Value::Object(obj))
             }
             "encryptwallet" => {
@@ -1158,8 +1555,13 @@ impl RpcBackend for NodeRpcBackend {
                     "encrypted": true,
                     "cipher": kostacon_wallet::ENCRYPTED_WALLET_CIPHER,
                     "kdf": kostacon_wallet::ENCRYPTED_WALLET_KDF,
-                    "iterations": kostacon_wallet::DEFAULT_KDF_ITERATIONS,
-                    "note": "wallet file re-saved encrypted; on restart set KOSTACOND_WALLET_PASSWORD in the environment",
+                    "argon2": {
+                        "m_cost_kib": kostacon_wallet::ARGON2_M_COST_KIB,
+                        "t_cost": kostacon_wallet::ARGON2_T_COST,
+                        "p_cost": kostacon_wallet::ARGON2_P_COST,
+                    },
+                    "file_version": kostacon_wallet::WALLET_FILE_VERSION,
+                    "note": "wallet file re-saved encrypted with Argon2id + AES-256-GCM; on restart set KOSTACOND_WALLET_PASSWORD in the environment",
                 }))
             }
             "setringsize" => {
@@ -1213,18 +1615,41 @@ impl RpcBackend for NodeRpcBackend {
             "getdiagnostics" => Ok(self.diagnostics_json()),
             "getnetworkinfo" => {
                 let p2p = self.service.network_stats();
+                let dd = kostacon_net::network::DandelionConfig::default();
+                let cover = self.service.cover_traffic_stats();
                 Ok(json!({
                     "p2p_protocol_version": P2P_PROTOCOL_VERSION,
                     "dandelion": {
                         "enabled": p2p.as_ref().map(|s| s.dandelion_enabled).unwrap_or(true),
-                        "stem_hops": p2p.as_ref().map(|s| s.stem_hops).unwrap_or(0),
+                        "stem_hops": p2p.as_ref().map(|s| s.stem_hops).unwrap_or(dd.stem_hops),
                         "stem_sent": p2p.as_ref().map(|s| s.stem_sent).unwrap_or(0),
                         "fluff_sent": p2p.as_ref().map(|s| s.fluff_sent).unwrap_or(0),
                         "stem_received": self.service.p2p_node_stats().stem_received,
                         "stem_forwarded": self.service.p2p_node_stats().stem_forwarded,
                         "fluff_received": self.service.p2p_node_stats().fluff_received,
                         "fluff_relayed": self.service.p2p_node_stats().fluff_relayed,
+                        "epoch": p2p.as_ref().map(|s| s.dandelion_epoch).unwrap_or(0),
+                        "epoch_rotations": p2p.as_ref().map(|s| s.epoch_rotations).unwrap_or(0),
+                        "epoch_secs": p2p.as_ref().map(|s| s.epoch_secs).unwrap_or(dd.epoch_secs),
+                        "epoch_blocks": p2p.as_ref().map(|s| s.epoch_blocks).unwrap_or(dd.epoch_blocks),
+                        "per_hop_fluff_probability_percent": p2p
+                            .as_ref()
+                            .map(|s| s.per_hop_fluff_probability_percent)
+                            .unwrap_or(dd.per_hop_fluff_probability_percent),
+                        "fluff_probability_percent": dd.fluff_probability_percent,
+                        "hop_fluffs": p2p.as_ref().map(|s| s.hop_fluffs).unwrap_or(0),
                     },
+                    "privacy": {
+                        "tx_relay": "Dandelion++ with epochs (time or block rotation), per-hop p_fluff=0.1, stem then FluffTx diffusion",
+                        "decoy_selection": "gamma(k=19.28, theta=1.0) over outputs matured >= 10 blocks; real inputs excluded",
+                        "cover_traffic": {
+                            "compiled": NodeService::cover_traffic_compiled(),
+                            "default": "off",
+                            "sent": cover.0,
+                            "skipped": cover.1,
+                        },
+                    },
+                    "transport": p2p.as_ref().map(|s| s.transport.clone()).unwrap_or_else(|| "tcp".to_string()),
                     "eclipse_protection": {
                         "max_outbound": p2p.as_ref().map(|s| s.max_outbound),
                         "max_inbound": p2p.as_ref().map(|s| s.max_inbound),
@@ -1240,9 +1665,17 @@ impl RpcBackend for NodeRpcBackend {
                 }))
             }
             "gethealth" => Ok(self.health_body().1),
+            "getready" => Ok(self.ready_body().1),
             "getmetrics" => {
                 Ok(json!({"format": "prometheus_text", "content": self.metrics_text()}))
             }
+            "resetfinalityhalt" => self.handle_resetfinalityhalt(&params),
+            "getseed" => self.handle_getseed(&params),
+            "getsubaddresses" => self.handle_getsubaddresses(),
+            "gethistory" => self.handle_gethistory(&params),
+            "exportwallet" => self.handle_exportwallet(&params),
+            "importwallet" => self.handle_importwallet(&params),
+            "restorewallet" => self.handle_restorewallet(&params),
             "getnewaddress" => {
                 let (index, addr) = self.service.wallet_new_address().map_err(map_core_error)?;
                 eprintln!("[rpc] getnewaddress -> index={index} address={addr}");
@@ -1302,6 +1735,10 @@ impl RpcBackend for NodeRpcBackend {
 
     fn health(&self) -> (bool, Value) {
         self.health_body()
+    }
+
+    fn ready(&self) -> (bool, Value) {
+        self.ready_body()
     }
 
     fn metrics(&self) -> String {

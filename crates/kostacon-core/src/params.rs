@@ -1,16 +1,27 @@
-//! Consensus and economic parameters for KoStacon v0.2.0.
+//! Consensus and economic parameters for KoStacon v0.3.0.
 //!
 //! Amounts are atomic units with 8 decimals: 1 KST = 100_000_000 atomic units.
+//!
+//! v0.3.0 bumps every consensus-visible version so v0.2.0 artifacts are
+//! rejected explicitly instead of being reinterpreted:
+//! * transaction format v3 (hash domains `/v3`),
+//! * block header v3 (adds `pouw_root`, hash domain `/v3`),
+//! * protocol 0.3.0, P2P wire protocol 3,
+//! * coinbase maturity raised from 5 to 10 blocks (also the minimum decoy age),
+//! * new embedded genesis (the v0.2.0 genesis is intentionally incompatible).
 
-/// Version of the transaction format (v0.2.0: CLSAG, Bulletproofs, fee tiers).
-pub const TX_VERSION: u8 = 2;
-/// Version of the block header format (v0.2.0 binds header hashing domain /v2).
-pub const BLOCK_VERSION: u32 = 2;
+/// Version of the transaction format (v0.3.0).
+pub const TX_VERSION: u8 = 3;
+/// Version of the block header format (v0.3.0 binds header hashing domain /v3
+/// and carries the PoUW result commitment `pouw_root`).
+pub const BLOCK_VERSION: u32 = 3;
 /// Human-readable protocol version reported by RPC/diagnostics.
-pub const PROTOCOL_VERSION: &str = "0.2.0";
+pub const PROTOCOL_VERSION: &str = "0.3.0";
 
 /// Number of confirmations before a coinbase output can be spent.
-pub const COINBASE_MATURITY: u64 = 5;
+/// v0.3.0 raises this from 5 to 10 and reuses the value as the minimum age of
+/// any decoy used in a ring signature.
+pub const COINBASE_MATURITY: u64 = 10;
 
 /// Default ring size (8: one real output + seven decoys). Consensus accepts
 /// any size in `MIN_RING_SIZE..=MAX_RING_SIZE`, so wallets/nodes can configure
@@ -35,6 +46,30 @@ pub const MIN_FEE: u64 = 1_000_000;
 pub const FEE_TIER_MULTIPLIERS: [u64; 5] = [1, 2, 5, 10, 100];
 pub const MAX_FEE_TIER: u8 = (FEE_TIER_MULTIPLIERS.len() - 1) as u8;
 
+// ---------------------------------------------------------------------------
+// Decoy selection (gamma distribution, Monero-style)
+// ---------------------------------------------------------------------------
+
+/// Shape `k` of the gamma distribution used for decoy selection.
+/// `k = 19.28` with mean gap `theta = 1.0` block gives a distribution whose
+/// mode is at about 18 blocks; combined with [`DECOY_MIN_AGE_BLOCKS`] it
+/// strongly favours recent, already-unlocked outputs while keeping a long tail
+/// of older outputs.
+pub const DECOY_GAMMA_K: f64 = 19.28;
+/// Scale `theta` (mean gap in blocks) of the decoy gamma distribution.
+pub const DECOY_GAMMA_THETA: f64 = 1.0;
+/// Minimum age (in blocks) of an output before it may be selected as a decoy.
+/// Equal to [`COINBASE_MATURITY`]; consensus validation enforces the same
+/// bound through `OutputMeta::unlock_height` for coinbase outputs.
+pub const DECOY_MIN_AGE_BLOCKS: u64 = COINBASE_MATURITY;
+/// Deterministic cap on the gamma sampler (in gaps) so a pathological RNG draw
+/// can never push a decoy past the tip.
+pub const DECOY_GAMMA_MAX_GAP: u64 = 1_000_000;
+
+// ---------------------------------------------------------------------------
+// Proof of Work (SHA-256)
+// ---------------------------------------------------------------------------
+
 /// Initial PoW difficulty in leading zero bits of SHA-256(header).
 pub const INITIAL_DIFFICULTY_BITS: u32 = 12;
 pub const MIN_DIFFICULTY_BITS: u32 = 4;
@@ -47,6 +82,27 @@ pub const LWMA_MAX_SOLVETIME_FACTOR: u64 = 6;
 /// Kept for source compatibility with v0.1.0 tooling; LWMA adjusts every block.
 pub const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 1;
 
+// ---------------------------------------------------------------------------
+// Proof of Useful Work (matmul PoUW, Pearl-like)
+// ---------------------------------------------------------------------------
+
+/// Side length of the square matrices multiplied per PoUW evaluation.
+/// Testnet/dev parameter: 32x32 over GF(2^31-1) = 32^3 = 32,768 modular
+/// multiply-adds per attempt. Production parameters and a comparison with
+/// Pearl's NTT-based matmul are documented in `docs/SPEC.md`.
+pub const POUW_MATRIX_DIM: usize = 32;
+/// Field modulus: the Mersenne prime 2^31 - 1.
+pub const POUW_MODULUS: u32 = 0x7FFF_FFFF;
+/// Initial PoUW difficulty (leading zero bits of the Blake3 target hash).
+pub const POUW_INITIAL_DIFFICULTY_BITS: u32 = 8;
+pub const POUW_MIN_DIFFICULTY_BITS: u32 = 4;
+pub const POUW_MAX_DIFFICULTY_BITS: u32 = 24;
+/// Target block time for the PoUW chain (matmul work is expensive compared to
+/// a single SHA-256 hash, so blocks are spaced further apart).
+pub const POUW_TARGET_BLOCK_TIME_SECS: u64 = 10;
+/// Number of recent blocks in the cost-aware PoUW LWMA window.
+pub const POUW_LWMA_WINDOW: usize = 10;
+
 /// Maximum timestamp ahead of local wall clock accepted for a new tip.
 pub const MAX_FUTURE_DRIFT_SECS: u64 = 120;
 
@@ -54,8 +110,8 @@ pub const MAX_FUTURE_DRIFT_SECS: u64 = 120;
 /// tip halts the node instead of switching automatically.
 pub const FINALITY_DEPTH: u64 = 12;
 
-/// P2P wire protocol version (v0.2.0: headers-first + Dandelion++).
-pub const P2P_PROTOCOL_VERSION: u32 = 2;
+/// P2P wire protocol version (v0.3.0: TxProof/SPV messages, epoch Dandelion++).
+pub const P2P_PROTOCOL_VERSION: u32 = 3;
 
 /// Timestamp of the embedded genesis block (2026-01-01T00:00:00Z).
 pub const GENESIS_TIMESTAMP: u64 = 1_767_225_600;
