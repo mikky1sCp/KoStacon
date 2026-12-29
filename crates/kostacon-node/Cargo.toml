@@ -41,6 +41,7 @@ cover_traffic = []
 
 [dev-dependencies]
 kostacon-storage = { path = "../kostacon-storage" }
+kostacon-test-utils = { path = "../kostacon-test-utils" }
 proptest.workspace = true
 rcgen.workspace = true
 rusqlite.workspace = true

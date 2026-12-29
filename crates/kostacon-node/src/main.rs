@@ -1,4 +1,4 @@
-//! `kostacond` — KoStacon v0.3.0 full node daemon.
+//! `kostacond` — KoStacon v0.4.0 full node daemon.
 //!
 //! Wires together: embedded genesis, SQLite storage (schema v3, with explicit
 //! v2 -> v3 migration via `--migrate-storage`), chain service (CLSAG rings,
@@ -51,7 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "\
-kostacond 0.3.0 — KoStacon private blockchain full node
+ kostacond 0.4.0 — KoStacon private blockchain full node
 
 USAGE:
     kostacond [OPTIONS]

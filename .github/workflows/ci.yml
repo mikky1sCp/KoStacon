@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PROPTEST_RNG_ALGORITHM: chacha
+  PROPTEST_RNG_SEED: "1729"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Lockfile and version-pin regression check
+        run: python3 scripts/check_lockfile.py
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy (all features, all targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  tests:
+    name: tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: workspace default
+            command: cargo test --locked --workspace --all-targets
+          - name: core pouw-only
+            command: cargo test --locked -p kostacon-core --no-default-features --features pouw
+          - name: node pouw-only
+            command: cargo test --locked -p kostacon-node --no-default-features --features pouw
+          - name: node pouw on pow
+            command: cargo test --locked -p kostacon-node --features pouw --test pouw_feature
+          - name: tor
+            command: cargo test --locked -p kostacon-net --features tor
+          - name: rpc tls
+            command: cargo test --locked -p kostacon-rpc --features tls
+          - name: node tls
+            command: cargo test --locked -p kostacon-node --features tls --test tls_integration
+          - name: cover traffic
+            command: cargo test --locked -p kostacon-node --features cover_traffic --test v2_features
+          - name: all features compile
+            command: cargo check --locked --workspace --all-targets --all-features
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.command }}
+
+  property:
+    name: property and differential tests (fixed seed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Crypto properties and differential verifiers
+        run: |
+          cargo test --locked -p kostacon-crypto --test properties
+          cargo test --locked -p kostacon-crypto --test hardening_properties
+          cargo test --locked -p kostacon-crypto --test differential
+      - name: Consensus and parser properties
+        run: |
+          cargo test --locked -p kostacon-core --test consensus_properties
+          cargo test --locked -p kostacon-core --test parser_properties
+          cargo test --locked -p kostacon-core --no-default-features --features pouw --test consensus_properties
+          cargo test --locked -p kostacon-net --test parser_properties
+      - name: Decoy properties and statistical tests
+        run: cargo test --locked -p kostacon-wallet --test decoy_properties
+
+  coverage:
+    name: coverage (llvm-cov, line/branch/function gates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Workspace coverage
+        run: |
+          cargo llvm-cov --locked --workspace --all-features --branch \
+            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)' \
+            --lcov --output-path target/lcov.info
+      - name: Enforce workspace and crypto thresholds
+        run: python3 scripts/check_coverage.py target/lcov.info
+      - name: Crypto-only coverage
+        run: |
+          cargo llvm-cov --locked -p kostacon-crypto --all-features --branch \
+            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)' \
+            --lcov --output-path target/lcov-crypto.info
+      - name: Enforce crypto thresholds
+        run: |
+          python3 scripts/check_coverage.py target/lcov-crypto.info \
+            --global-line 0 --global-branch 0 --global-function 0
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: |
+            target/lcov.info
+            target/lcov-crypto.info
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: target/lcov.info,target/lcov-crypto.info
+          flags: unittests
+          fail_ci_if_error: false
+
+  load:
+    name: load/bench (release, bounded)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build benchmark with both engines
+        run: cargo build --locked --release -p kostacon-node --features pouw --example bench
+      - name: PoW load scenario (<= 10 min)
+        run: |
+          timeout 600 target/release/examples/bench --engine pow --blocks 18 \
+            --validations 200 --report target/load-pow.txt
+          cat target/load-pow.txt
+      - name: PoUW load scenario (<= 10 min)
+        run: |
+          timeout 600 target/release/examples/bench --engine pouw --blocks 18 \
+            --validations 200 --report target/load-pouw.txt
+          cat target/load-pouw.txt
+      - name: Upload load reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-reports
+          path: target/load-*.txt

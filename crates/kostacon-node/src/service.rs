@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const AGENT: &str = "kostacond/0.3.0";
+pub const AGENT: &str = "kostacond/0.4.0";
 pub const SYNC_BATCH: u32 = 64;
 /// Confirmation phrase required by `resetfinalityhalt` and
 /// [`NodeService::reset_finality_halt`]. Operators must type it explicitly

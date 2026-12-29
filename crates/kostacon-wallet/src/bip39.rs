@@ -59,7 +59,7 @@ fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     let mut outer = Sha512::new();
     let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
     outer.update(&opad);
-    outer.update(&inner_digest);
+    outer.update(inner_digest);
     let result = outer.finalize();
     let mut out = [0u8; 64];
     out.copy_from_slice(&result);
@@ -78,7 +78,7 @@ pub fn normalize_mnemonic(phrase: &str) -> String {
 /// Encode `entropy` (16, 20, 24, 28 or 32 bytes) as a BIP39 mnemonic.
 pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, CoreError> {
     let bits = entropy.len() * 8;
-    if entropy.len() < 16 || entropy.len() > 32 || bits % 32 != 0 {
+    if entropy.len() < 16 || entropy.len() > 32 || !bits.is_multiple_of(32) {
         return Err(CoreError::Wallet(format!(
             "BIP39 entropy must be 16..=32 bytes in 4-byte steps, got {} bytes",
             entropy.len()

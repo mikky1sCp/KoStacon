@@ -158,8 +158,11 @@ pub fn is_valid_peer_addr(addr: &str, allow_onion: bool) -> bool {
     let Some((host, _port)) = split_host_port(addr) else {
         return false;
     };
-    if is_onion_host(&host) {
-        return allow_onion;
+    // Never fall through to DNS for an onion-looking name. A malformed v3
+    // label must be rejected locally; resolving it could leak the lookup to a
+    // clearnet resolver and stall peer validation on DNS timeouts.
+    if host.to_ascii_lowercase().ends_with(".onion") {
+        return is_onion_host(&host) && allow_onion;
     }
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;

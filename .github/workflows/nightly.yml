@@ -1,0 +1,76 @@
+name: Nightly fuzz and mutation
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: cargo-fuzz ${{ matrix.target }} (1 hour)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [tx_json, block_json, frame, rpc, storage, spv, onion]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Generate at least 1000 deterministic corpus inputs
+        run: python3 scripts/generate_fuzz_corpus.py --count 1000 --targets ${{ matrix.target }}
+      - name: Fuzz for one hour
+        working-directory: fuzz
+        run: |
+          cargo fuzz run ${{ matrix.target }} generated_corpus/${{ matrix.target }} -- \
+            -max_total_time=3600 -rss_limit_mb=4096 -timeout=30
+      - name: Upload fuzz artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            fuzz/artifacts/${{ matrix.target }}
+            fuzz/generated_corpus/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  mutation:
+    name: mutation score ${{ matrix.package }} (>= 80%)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: kostacon-crypto
+            label: crypto
+          - package: kostacon-core
+            label: consensus-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+      - name: Run mutation campaign
+        run: |
+          cargo mutants --package ${{ matrix.package }} --all-features \
+            --timeout 180 --output target/mutants-${{ matrix.label }}
+      - name: Enforce mutation score
+        run: |
+          python3 scripts/check_mutants.py target/mutants-${{ matrix.label }} 80
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-${{ matrix.label }}
+          path: target/mutants-${{ matrix.label }}
+          if-no-files-found: ignore

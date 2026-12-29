@@ -1,4 +1,11 @@
-# KoStacon v0.3.0 — Protocol Invariants and Verification Notes
+# KoStacon v0.4.0 — Protocol Invariants and Verification Notes
+
+> **v0.4.0 status.** This is the Test Coverage & Hardening release. The
+> protocol is unchanged from v0.3.0: transaction/block version 3, P2P protocol
+> 3, RPC API 3, storage schema `"3"` and wallet file v3. The invariants below
+> are therefore unchanged; v0.4.0 adds measurable tests, differential
+> verifiers, fuzz targets and the traceability matrix in
+> [TRACEABILITY.md](TRACEABILITY.md). No formal-verification claim is added.
 
 This document records the protocol invariants that the v0.3.0 code is intended
 to preserve, where each is enforced, the manual proof sketch or assumption
@@ -228,3 +235,50 @@ names. For the invariant table above, the test names are the ones used by
 `cargo test -- --list`; cfg-gated tests (`pouw`, `tor`, `tls`,
 `cover_traffic`) require the corresponding feature when not enabled by
 default.
+
+## 5. v0.4.0 verification update
+
+The v0.4.0 hardening suite adds positive and negative evidence for every
+invariant without changing its enforcement. The exact test-to-invariant matrix
+is maintained in [TRACEABILITY.md](TRACEABILITY.md) §2; the short form is:
+
+| ID | Positive evidence added/confirmed | Negative evidence added/confirmed |
+|---|---|---|
+| INV-1 | `logarithmic_range_proof_accepts_boundaries_and_is_compact`; `prop_bulletproof_accepts_boundaries_and_rejects_shifted_value` | `tampering_wrong_commitment_and_replay_against_shifted_commitment_fail`; `prop_bulletproof_rejects_every_component_tamper`; `forged_range_proof_fee_tier_and_balance_are_rejected` |
+| INV-2 | `prop_pedersen_additive_homomorphism`; `differential_pedersen_and_schnorr_match_direct_group_equations` | `forged_range_proof_fee_tier_and_balance_are_rejected`; `double_spend_in_mempool_and_tampered_amount_are_rejected` |
+| INV-3 | `coinbase_proof_binds_height_subsidy_and_pubkey`; `prop_coinbase_schnorr_binds_height_subsidy_key_and_proof` | `block_with_extra_coinbase_or_bad_merkle_root_is_rejected`; coinbase tamper assertions |
+| INV-4 | `key_image_is_deterministic_and_rerandomized_input_does_not_change_it`; `prop_key_image_deterministic_linkable_and_key_bound` | `second_transaction_spending_the_same_output_is_rejected_by_mempool`; `signer_must_know_real_spend_key_and_commitment_delta` |
+| INV-5 | `prop_clsag_valid_for_rings_8_to_16`; `differential_clsag_matches_reference_on_valid_and_tampered_signatures` | `prop_clsag_rejects_noncanonical_scalar_and_identity_points`; `tampering_with_response_or_ring_is_rejected`; `fixture_transaction_is_valid_and_ring_policy_edges_are_rejected` |
+| INV-6 | `select_decoys_empirical_distribution_matches_gamma`; `gamma_sampler_ks_test_against_gamma_cdf_with_twenty_thousand_samples`; `sampled_decoy_age_chi_square_against_truncated_gamma_cdf` | `prop_immature_and_future_outputs_have_zero_weight`; `prop_selection_never_returns_real_inputs`; `prop_selection_fails_when_pool_is_too_small` |
+| INV-7 | `configurable_ring_size_and_higher_fee_tier` | `forged_range_proof_fee_tier_and_balance_are_rejected` |
+| INV-8 | `dandelion_stem_chain_then_fluff_hides_origin`; `dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers` | `per_hop_fluff_probability_one_hundred_always_fluffs_and_zero_never_does`; origin/observer assertions in the 5-node test |
+| INV-9 | `deep_reorg_halts_and_shallow_reorg_succeeds`; `finality_halt_survives_restart_and_needs_confirmed_reset` | wrong reset phrase/refused import/mining assertions in the same tests; `finality_halt_is_persisted_in_its_table_and_survives_reopen` |
+| INV-10 | `persists_blocks_canonical_outputs_key_images_and_pouw_root_across_reopen`; `reorg_rebuilds_canonical_state_and_rolls_back_invalid_chain` | `extended_integrity_detects_corrupted_commitment_range_proof_and_key_image`; `storage_v3_mutated_block_rows_are_rejected_without_panicking` |
+| INV-11 | `pouw_matmul_is_a_valid_ring_product`; `prop_pouw_matmul_is_distributive`; `shared_engine_contract_pow_and_pouw` | `pouw_verify_detects_tampering_of_every_bound_field`; `prop_pouw_verify_binds_every_static_header_field`; `pouw_engine_mines_verifies_and_rejects_tampered_headers` |
+| INV-12 | `mnemonic_restore_and_argon2id_encrypted_wallet`; `subaddress_payment_seed_restore_and_encrypted_wallet_restart` | `default_argon2id_parameters_are_strong_and_enforced`; `legacy_v2_pbkdf2_wallet_is_readable_and_upgrades`; `assert_no_private_keys` in node integration |
+| INV-13 | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`; `prop_merkle_root_depends_on_every_leaf_and_is_deterministic` | tampered proof/txid/root/foreign-wallet assertions in SPV integration; `rejects_tampered_branch_index_or_count` |
+| INV-14 | `embedded_genesis_is_valid_and_stable`; `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain` | `schema_v1_database_is_rejected_with_explicit_migration_error`; `handshake_rejects_wrong_chain_id_and_protocol_version`; `reject_old_tx_version`/`reject_old_block_version`; `rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size` |
+| INV-15 | `cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart` | `cover_traffic_is_unavailable_without_the_feature`; reserve/finality-halt assertions in the cover-traffic test |
+| INV-16 | `wallet_rpc_export_import_seed_history_and_subaddresses_roundtrip`; `finality_halt_survives_restart_and_needs_confirmed_reset` | wrong password/wrong reset phrase assertions in those tests; `every_registered_rpc_method_handles_empty_and_malformed_params` |
+
+The new `hardening_properties.rs`, `consensus_properties.rs`,
+`parser_properties.rs` and `decoy_properties.rs` suites contain 10+ property
+tests per module family. `crypto/tests/differential.rs` compares the
+implementation with independent equation-level verifiers and requires exact
+agreement on valid and tampered inputs. `old_mature_decoy_weights_do_not_underflow_to_zero`
+is the regression test for the v0.4.0 numerical finding described in
+[CHANGELOG.md](../CHANGELOG.md).
+
+**Ring-size clarification.** The CLSAG primitive accepts 2..=16 members and
+consensus policy accepts 8..=16. The requested "ring 32" case is tested as an
+explicit **rejection**, not accepted: accepting it would change the v0.3.0
+consensus rule and is therefore out of scope for this no-new-features release.
+`prop_clsag_policy_boundaries` and
+`fixture_transaction_is_valid_and_ring_policy_edges_are_rejected` cover the
+1/2/17/32 boundaries.
+
+**Measurement status.** Numeric coverage, mutation and fuzz-campaign results
+are produced by CI (`docs/TEST_PLAN.md` §2 and `.github/workflows/`). The
+offline preparation environment lacked the external cargo tools and network,
+so this document does not claim measured percentages. Formal tool status
+(§3) is unchanged: no Kani/Prusti/Creusot proof was run.

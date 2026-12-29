@@ -1,7 +1,9 @@
-# KoStacon v0.3.0 — Architecture
+# KoStacon v0.4.0 — Architecture (protocol v0.3.0)
 
-KoStacon is a privacy-focused proof-of-work blockchain implemented as an
-eight-crate Rust workspace. v0.3.0 is an **audit-ready release candidate for a
+KoStacon is a privacy-focused proof-of-work blockchain implemented as a
+nine-crate Rust workspace (eight product crates plus the test-only
+`kostacon-test-utils`). The protocol remains v0.3.0; v0.4.0 is the test
+coverage and hardening release. It is an **audit-ready release candidate for a
 test network**, not an audited or mainnet-ready system. "Audit-ready" means that
 the code boundaries, specifications, invariants, threat model, tests and
 reproduction instructions are assembled for an independent reviewer; it does
@@ -82,8 +84,9 @@ process are inside it.
 | `kostacon-rpc` | Dependency-free HTTP/JSON-RPC server and client with TLS, bearer auth, mTLS admin gate, per-IP rate limiting | HTTP parsing, auth ordering, TLS configuration, rate-limit bypass set, request limits |
 | `kostacon-node` | Wiring: chain tree and fork choice, finality guard, wallet operations, mining, P2P callbacks, RPC backend, daemon | Reorg/halt transitions, persistence ordering, RPC method authorization and privacy formatting, SPV proofs |
 | `kostacon-spv` | Header-only SPV client and proof/view-key scanning | Header continuity/PoW/difficulty, Merkle branch, proof-bound transaction validation, documented limits |
+| `kostacon-test-utils` | Test-only fixtures, mock storage/transport, property harness, fuzz corpus | No product code; deterministic interfaces reviewed by its own contract tests |
 
-All eight library crates, the daemon binary and the benchmark example carry
+All nine library crates, the daemon binary and the benchmark example carry
 `#![forbid(unsafe_code)]`. No workspace source uses an `unsafe` block. Third-party
 dependencies are still trusted code and are listed in `Cargo.lock`.
 

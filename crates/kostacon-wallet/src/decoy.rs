@@ -1,4 +1,4 @@
-﻿//! Gamma-distributed decoy selection for ring signatures (v0.3.0).
+//! Gamma-distributed decoy selection for ring signatures (v0.3.0).
 //!
 //! ## Distribution
 //! Every eligible decoy at chain age `age = next_height - output.height`
@@ -72,7 +72,19 @@ pub fn gamma_pdf(x: f64, k: f64, theta: f64) -> f64 {
         return 0.0;
     }
     let log_p = (k - 1.0) * x.ln() - x / theta - k * theta.ln() - ln_gamma(k);
-    log_p.exp()
+    if !log_p.is_finite() {
+        return 0.0;
+    }
+    // The gamma density is positive on the whole positive half-line. `exp`
+    // underflows to zero for old outputs (age >~ 800 at k=19.28), which would
+    // silently remove them from the weighted pool. Clamp a finite log-density
+    // to the smallest positive subnormal instead, preserving strict
+    // positivity while keeping the probability numerically negligible.
+    if log_p >= f64::MIN_POSITIVE.ln() {
+        log_p.exp()
+    } else {
+        f64::from_bits(1)
+    }
 }
 
 /// Decoy weight for an output mined at `height`, evaluated for a transaction
@@ -129,7 +141,7 @@ pub fn sample_decoy_age<R: Rng + ?Sized>(rng: &mut R) -> u64 {
             continue;
         }
         let age = g as u64;
-        if age >= DECOY_MIN_AGE_BLOCKS && age <= DECOY_GAMMA_MAX_GAP {
+        if (DECOY_MIN_AGE_BLOCKS..=DECOY_GAMMA_MAX_GAP).contains(&age) {
             return age;
         }
     }
@@ -346,8 +358,9 @@ mod tests {
     #[test]
     fn select_decoys_excludes_real_inputs_and_is_unique() {
         let next_height = 500u64;
-        let candidates: Vec<DecoyCandidate> =
-            (10..=60u64).map(|age| candidate(age, next_height)).collect();
+        let candidates: Vec<DecoyCandidate> = (10..=60u64)
+            .map(|age| candidate(age, next_height))
+            .collect();
         let mut exclude = HashSet::new();
         // Real inputs at various ages, including the most likely decoy ages.
         for age in [11u64, 18, 19, 25, 40] {
@@ -373,9 +386,8 @@ mod tests {
         }
         assert!(select_decoys(few, &excl2, 7, next_height, &mut rng).is_err());
         // Immature candidates (ages 1..=9) are never selectable.
-        let immature: Vec<DecoyCandidate> = (1..=9u64)
-            .map(|age| candidate(age, next_height))
-            .collect();
+        let immature: Vec<DecoyCandidate> =
+            (1..=9u64).map(|age| candidate(age, next_height)).collect();
         for c in &immature {
             assert_eq!(decoy_weight(c.height, next_height), 0.0);
         }

@@ -1,0 +1,11 @@
+/target/
+**/target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/generated_corpus/
+/mutants.out/
+*.log
+*.err
+.DS_Store
+__pycache__/
+*.pyc

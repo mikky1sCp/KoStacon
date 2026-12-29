@@ -1,8 +1,8 @@
-# KoStacon v0.3.0 — External Audit Package
+# KoStacon v0.4.0 — External Audit Package
 
 ## 1. Purpose and status
 
-This package is the entry point for an independent review of KoStacon v0.3.0,
+This package is the entry point for an independent review of KoStacon v0.4.0,
 an **audit-ready release candidate for a test network**. It is not evidence
 that an audit has occurred. No external audit, independent cryptographic
 review, machine-checked proof or production soak test has been completed for
@@ -10,7 +10,8 @@ this release. The package exists so a reviewer can find the claims, code,
 tests, threat assumptions and known gaps without reverse-engineering the
 repository.
 
-Release identity: workspace version `0.3.0`; transaction/block version 3;
+Release identity: workspace version `0.4.0`; protocol version `0.3.0`;
+transaction/block version 3;
 `PROTOCOL_VERSION = "0.3.0"`; P2P protocol 3; RPC API 3; storage schema
 `"3"`; wallet file v3. Repository root: the KoStacon workspace containing
 `Cargo.toml`, `crates/`, `docs/`, `fuzz/` and `.github/workflows/ci.yml`.
@@ -24,6 +25,8 @@ Release identity: workspace version `0.3.0`; transaction/block version 3;
 | [THREAT_MODEL.md](THREAT_MODEL.md) | Assets, adversaries, trust boundaries, cryptographic assumptions, attack catalogue and mitigations/residual risks for double spends, inflation, decoys, Dandelion++, cover traffic, finality, eclipse, Tor, wallet, RPC, PoUW, SPV, storage, parser DoS, mempool, version migration |
 | [INVARIANTS.md](INVARIANTS.md) | Invariant register with IDs, enforcement points, manual proof sketches for value conservation, coinbase, key-image uniqueness, decoy selection, PoUW binding, finality persistence, storage and wallet encryption; explicit formal-tool gaps |
 | [TRACEABILITY.md](TRACEABILITY.md) | Acceptance-criteria/requirement-to-code-to-test matrix, commands, and known verification gaps |
+| [TEST_PLAN.md](TEST_PLAN.md) | v0.4.0 test strategy, categories, coverage/mutation/fuzz procedures, gates, determinism rules and entry/exit criteria |
+| [CHANGELOG.md](../CHANGELOG.md) | v0.4.0 fixed findings (severity + regression test), added test infrastructure and verification status |
 | [MIGRATION.md](MIGRATION.md) | v0.2.0 → v0.3.0 breakages, archival schema migration, wallet upgrade/restore, RPC/P2P client migration, pitfalls |
 | [TESTNET.md](TESTNET.md) | Reproducible operator/test scenarios: two-node PoW, PoUW, subaddress payment, Dandelion/cover traffic, Tor, TLS/mTLS, wallet export/seed/restore, SPV, finality recovery |
 | [PERFORMANCE.md](PERFORMANCE.md) + [bench/](bench/) | Methodology, release-build results, raw reports, environment and explicit limits of the measurements |
@@ -45,8 +48,10 @@ Code review entry points:
 | RPC/TLS | `crates/kostacon-rpc/src/lib.rs`, `crates/kostacon-node/src/rpc_backend.rs`, `tests/tls_integration.rs` |
 | Daemon/config/migration | `crates/kostacon-node/src/main.rs`, `src/genesis.rs`, `genesis.json` |
 | Fuzz corpus | `fuzz/corpus/` and `crates/kostacon-node/tests/fuzz_corpus.rs` |
+| Test infrastructure | `crates/kostacon-test-utils/`; property/differential suites listed in [TEST_PLAN.md](TEST_PLAN.md) §4–5 |
 
-All library crates, the daemon and benchmarks forbid `unsafe` code.
+All library crates, the daemon and benchmarks forbid `unsafe` code. The
+test-only `kostacon-test-utils` crate is also `#![forbid(unsafe_code)]`.
 
 ## 3. Claims and non-claims
 
@@ -189,6 +194,85 @@ The repository is offline-buildable with the pinned dependencies in
 Tor, Kani) are optional and documented as such. `cargo-fuzz` lives in the
 separate `fuzz/` workspace so the default offline build does not fetch it.
 
+## 7. v0.4.0 test infrastructure and metrics
+
+### 7.1 New test-only crate
+
+`crates/kostacon-test-utils` is a non-published crate used by tests. Its public
+interfaces are:
+
+| Interface | Purpose | Contract test |
+|---|---|---|
+| `TestFixture` | Fixed seed/keys, synthetic mature blocks, valid wallet transaction and mined next-block helper | `fixture_is_deterministic_and_builds_a_consensus_valid_transaction`; `fixture_mined_block_validates_and_advances_state` |
+| `MockStorage` | In-memory `Storage` with injectable save/canonical/meta/integrity failures | `mock_storage_roundtrips_blocks_finality_and_injected_failures` |
+| `MockTransport` | Shared in-memory `Transport`/`Connection`/`Listener` with onion switch and dial log | `mock_transport_binds_dials_and_moves_bytes_both_ways` |
+| `PropertyTestHarness` | Fixed-seed ChaCha proptest config/runner | `property_harness_is_reproducible` |
+| `FuzzCorpus` | Recursive loader, deterministic mutator, synthetic 1000-input corpus and replay | `fuzz_corpus_loads_synthetic_mutates_deterministically_and_replays` |
+
+### 7.2 New test suites and fuzz targets
+
+* Crypto: `hardening_properties.rs` (13 properties, ring sizes 8..=16,
+  non-canonical/identity/tamper cases), `differential.rs` (independent
+  CLSAG/Bulletproofs/Pedersen/Schnorr equation verifiers; valid and mutated
+  inputs must agree 100%).
+* Consensus: `consensus_properties.rs` (8 default + 5 PoUW properties:
+  LWMA steady state/bounds/fast-slow, PoW predicate/mine/verify, block work,
+  header binding, PoUW matmul/root/LWMA/header binding).
+* Parsers: `core/tests/parser_properties.rs` (10), `net/tests/parser_properties.rs`
+  (10: frames, chunking, malformed JSON, `.onion`/host-port).
+* Decoy: `decoy_properties.rs` (11 properties, 20,000-sample KS and chi-square,
+  gamma CDF closed-form check, old-age underflow regression).
+* Security/integration: `node/tests/hardening.rs` (5 tests: ring policy,
+  duplicate ring member, forged range/fee/balance, mempool key-image double
+  spend, extra coinbase/bad Merkle, wrong difficulty/timestamp) and
+  `node/tests/rpc_methods.rs` (all registered methods with empty/malformed
+  params; read-only response shapes).
+* Fuzz targets: existing `tx_json`, `block_json`, `frame` plus `rpc`, `storage`,
+  `spv`, `onion`. `scripts/generate_fuzz_corpus.py` creates 1,000 deterministic
+  seeds per target; nightly CI runs each for 3,600 s.
+* CI: `.github/workflows/ci.yml` (fmt, clippy all features, feature-matrix
+  tests, fixed-seed property, coverage with thresholds, bounded load) and
+  `.github/workflows/nightly.yml` (fuzz and mutation).
+
+### 7.3 Metrics and current evidence
+
+| Metric | Gate | Measurement | Current evidence |
+|---|---:|---|---|
+| Workspace line coverage | >= 90% | `cargo-llvm-cov --branch --lcov` + `scripts/check_coverage.py` | CI job `coverage`; local offline tool unavailable, not claimed |
+| Workspace branch coverage | >= 85% | same | same |
+| Workspace function coverage | >= 95% | same | same |
+| Crypto line coverage | >= 95% | crypto-only llvm-cov run | same |
+| Crypto branch coverage | >= 90% | crypto-only llvm-cov run | same |
+| Crypto mutation score | >= 80% | `cargo-mutants` + `scripts/check_mutants.py` | nightly job `mutation`; not run locally, not claimed |
+| Core/consensus mutation score | >= 80% | same | same |
+| Property tests | >= 10 per family | named suites above | local runs pass; counts in §7.2 |
+| Differential agreement | 100% | `crypto/tests/differential.rs` | local run passes (36 CLSAG cases, >=40 Bulletproofs cases, Pedersen/Schnorr) |
+| Fuzz campaign | 0 crashes, 3600 s, 1000 seeds/target | nightly cargo-fuzz matrix | workflow added; campaign not yet evidenced |
+| Load | <= 10 min/scenario | release `bench`, CI `load` | methodology/results in `PERFORMANCE.md`; single-host initial-difficulty only |
+
+The numeric coverage/mutation/fuzz gates are deliberately reported as
+**pending CI evidence**, not as measured values. A release is not accepted
+until those jobs are green and the artifacts (LCOV, mutation report, fuzz
+artifacts) are attached. This is the same fail-closed rule used in
+`docs/TEST_PLAN.md`.
+
+### 7.4 Fixed findings
+
+See [CHANGELOG.md](../CHANGELOG.md) for severity and regression tests:
+
+1. **High, build/reproducibility:** missing lockfile + yanked `serde 1.0.229`;
+   fixed with `serde = 1.0.230`, committed `Cargo.lock`, and `--locked` CI.
+2. **Low, decoy numerics:** gamma density underflow removed old mature
+   outputs from the weighted pool at age ~830; fixed with a positive-subnormal
+   clamp and regression tests.
+3. **Medium, P2P privacy/DoS:** malformed `.onion` peer names fell through to
+   DNS resolution instead of local rejection; fixed to reject any
+   `.onion`-suffixed host that is not a valid v3 onion, with no DNS lookup.
+   Regression test: `prop_invalid_onion_labels_are_rejected`.
+
+No protocol/API/schema-breaking bug was found in v0.4.0; the v0.3.0 protocol
+and audit claims remain subject to the existing external-audit gaps.
+
 ## 6. Known gap register (release-blocking for mainnet)
 
 | Gap | Severity for mainnet | Current status |
@@ -204,7 +288,7 @@ separate `fuzz/` workspace so the default offline build does not fetch it.
 | RPC exposed beyond loopback without TLS/token is unsafe; per-IP rate limit only; no per-method auth beyond mTLS admin | High | TLS/mTLS/token/limits available |
 | Wallet keys in process memory, direct non-atomic save, no zeroization/secure element | High | Argon2id/AES-GCM at rest |
 | SPV/wallet/e2e performance; load benchmark is single-host and small-chain | Medium | Documented benchmark only |
-| Fuzzing is deterministic offline, no coverage-guided CI campaign | Medium | Corpus + cargo-fuzz targets |
+| Fuzzing is deterministic offline; nightly coverage-guided campaign added | Medium | Seven cargo-fuzz targets + 1,000-seed generator + nightly workflow; campaign result pending |
 | No Kani/formal verification; manual proofs not machine-checked | Medium | Manual invariant document |
 | No checkpoints, fee market, peer reputation/banning, Ban list, UTXO pruning | Medium | Out of scope |
 | No multi-engine testnet/fork-choice cross-check beyond core/trait tests | Medium | Shared contract + two-node PoUW sync |

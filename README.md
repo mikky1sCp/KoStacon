@@ -1,4 +1,8 @@
-# KoStacon v0.3.0
+# KoStacon v0.4.0
+
+[![CI](https://github.com/mikky1sCp/KoStacon/actions/workflows/ci.yml/badge.svg)](https://github.com/mikky1sCp/KoStacon/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/mikky1sCp/KoStacon/branch/main/graph/badge.svg)](https://codecov.io/gh/mikky1sCp/KoStacon)
+[![nightly fuzz + mutation](https://github.com/mikky1sCp/KoStacon/actions/workflows/nightly.yml/badge.svg)](https://github.com/mikky1sCp/KoStacon/actions/workflows/nightly.yml)
 
 KoStacon is a privacy-focused proof-of-work blockchain written in Rust: a full
 node, embedded wallet, P2P network, pluggable consensus, SQLite storage,
@@ -6,7 +10,8 @@ JSON-RPC server and SPV client. It is an **audit-ready release candidate for a
 test network**; it has **not** been independently audited and is not safe for
 real value.
 
-The workspace has eight crates, pinned offline dependencies, no async runtime
+The workspace has nine crates (including the non-published `kostacon-test-utils`),
+pinned offline dependencies, no async runtime
 and no workspace `unsafe` code (`#![forbid(unsafe_code)]` in every library,
 daemon and benchmark). See [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) for
 the complete review entry point and explicit non-claims.
@@ -68,8 +73,36 @@ zones are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `kostacon-rpc` | HTTP/1.1 JSON-RPC 2.0 API v3, optional rustls TLS/mTLS, bearer auth, per-IP rate limiting, `/health`, `/ready`, `/metrics` |
 | `kostacon-node` | Wiring: chain tree/fork choice/finality guard, wallet/mining operations, P2P callbacks, RPC backend, CLI daemon, optional cover traffic |
 | `kostacon-spv` | Header-only SPV client with PoW/PoUW/difficulty validation, Merkle inclusion proofs, transaction validation without UTXO set, view-key output scanning |
+| `kostacon-test-utils` | Test-only fixtures, in-memory storage/transport mocks, fixed-seed property harness and deterministic fuzz-corpus utilities |
 
-## What is new in v0.3.0 (from v0.2.0)
+## What is new in v0.4.0 (from v0.3.0)
+
+v0.4.0 is the **Test Coverage & Hardening Release**: no protocol, API, schema
+or wallet-format changes. The protocol remains `0.3.0` (P2P protocol 3, RPC API
+3, transaction/block version 3, storage schema `"3"`).
+
+* `kostacon-test-utils` with `TestFixture`, `MockStorage`, `MockTransport`,
+  `PropertyTestHarness` and `FuzzCorpus`.
+* 10+ fixed-seed property tests per crypto/consensus/decoy/parser family,
+  independent differential verifiers for CLSAG, Bulletproofs, Pedersen and
+  Schnorr, and a 20,000-sample gamma KS/chi-square suite.
+* Fuzz targets for transactions, blocks, P2P frames, RPC, storage, SPV and
+  `.onion`; deterministic 1,000-seed-per-target corpus generator.
+* CI jobs for fmt, clippy, feature matrix, property, coverage
+  (`cargo-llvm-cov`, line >= 90% / branch >= 85% / function >= 95%; crypto
+  line >= 95% / branch >= 90%), bounded release load, plus nightly fuzz
+  (one hour per target) and mutation (>= 80%).
+* Fixed: missing lockfile/yanked `serde` pin, and gamma-density underflow that
+  dropped old mature decoy candidates. See [CHANGELOG.md](CHANGELOG.md).
+* Ring sizes 8 and 16 are accepted; 1, 2, 17 and 32 are explicitly rejected
+  (accepting 32 would change the v0.3.0 consensus policy).
+
+Read [docs/TEST_PLAN.md](docs/TEST_PLAN.md) for the full strategy and
+[docs/TRACEABILITY.md](docs/TRACEABILITY.md) for the positive/negative
+invariant matrix. Numeric coverage/mutation/fuzz results are CI artifacts and
+are not claimed from the offline preparation environment.
+
+## What was new in v0.3.0 (from v0.2.0)
 
 | Area | v0.2.0 | v0.3.0 |
 |------|--------|--------|
@@ -283,7 +316,22 @@ cargo test --offline -p kostacon-node --features cover_traffic --test v2_feature
 
 # Formatting/lints (CI also runs these).
 cargo fmt --all -- --check
-cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo clippy --offline --workspace --all-targets --all-features -- -D warnings
+
+# v0.4.0 property/differential suites (fixed seed in CI).
+cargo test --offline -p kostacon-crypto --test hardening_properties --test differential
+cargo test --offline -p kostacon-core --test consensus_properties --test parser_properties
+cargo test --offline -p kostacon-wallet --test decoy_properties
+cargo test --offline -p kostacon-net --test parser_properties
+
+# Coverage (requires cargo-llvm-cov + llvm-tools-preview; CI enforces thresholds).
+cargo llvm-cov --workspace --all-features --branch --lcov --output-path target/lcov.info
+python scripts/check_coverage.py target/lcov.info
+
+# Nightly fuzz/mutation procedures (requires cargo-fuzz/cargo-mutants).
+python scripts/generate_fuzz_corpus.py --count 1000
+cargo mutants --package kostacon-crypto --all-features --output target/mutants-crypto
+python scripts/check_mutants.py target/mutants-crypto 80
 ```
 
 Coverage highlights:
@@ -303,11 +351,13 @@ Coverage highlights:
 * deterministic fuzz replay/mutation of a v3 chain, private transaction,
   coinbase, blocks, RPC formatter/parser and all v3 P2P frames including
   `GetHeaders`, `Headers`, `GetTxProof`, `TxProof`;
-* optional cargo-fuzz targets in the separate `fuzz/` workspace.
+* coverage-guided cargo-fuzz targets in the separate `fuzz/` workspace, with a
+  deterministic corpus generator (1,000 seeds per target) and nightly
+  one-hour jobs.
 
-The offline harness is deterministic mutation, not coverage-guided libFuzzer;
-libFuzzer targets require external crates/network. See
-[fuzz/README.md](fuzz/README.md).
+The offline harness is deterministic mutation; the coverage-guided campaign
+runs in the nightly workflow (requires external crates/network). See
+[fuzz/README.md](fuzz/README.md) and [docs/TEST_PLAN.md](docs/TEST_PLAN.md).
 
 ### Performance
 
@@ -329,7 +379,7 @@ single-host initial-difficulty measurements, not network TPS or mainnet
 capacity. Methodology, raw reports, caveats and limits are in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [`docs/bench/`](docs/bench/).
 
-## Acceptance criteria (v0.3.0)
+## Acceptance criteria (v0.3.0 baseline, still applicable)
 
 | # | Criterion | Where | Status |
 |---|-----------|-------|--------|
@@ -349,6 +399,21 @@ capacity. Methodology, raw reports, caveats and limits are in
 
 Full code and test traceability is in [docs/TRACEABILITY.md](docs/TRACEABILITY.md).
 
+### v0.4.0 acceptance criteria
+
+| # | Criterion | Evidence / gate | Status |
+|---|---|---|---|
+| 1 | Coverage: line >= 90%, branch >= 85%, function >= 95%; crypto line >= 95%, branch >= 90% | `CI / coverage` + `scripts/check_coverage.py` | Workflow added; numeric result pending CI |
+| 2 | Mutation score >= 80% for crypto and core/consensus | `Nightly / mutation` + `scripts/check_mutants.py` | Workflow added; numeric result pending nightly |
+| 3 | >= 10 property tests per crypto/consensus/decoy/parser family | suites listed in `docs/TRACEABILITY.md` §4.1 | Implemented; local runs pass |
+| 4 | Fuzz: 0 crashes, >= 1 hour, >= 1000 seeds | `Nightly / fuzz` + `scripts/generate_fuzz_corpus.py` | Workflow added; campaign pending |
+| 5 | Differential: 100% agreement | `crypto/tests/differential.rs` | Local run passes |
+| 6 | Every invariant has positive + negative tests | `docs/TRACEABILITY.md` §4 | Implemented |
+| 7 | All found bugs fixed with regression tests | [CHANGELOG.md](CHANGELOG.md) | Three fixes + regression/CI checks |
+| 8 | CI green including nightly | `.github/workflows/{ci,nightly}.yml` | Remote runs not available in offline preparation |
+| 9 | Audit package updated | `TEST_PLAN`, `TRACEABILITY`, `INVARIANTS`, `THREAT_MODEL`, `AUDIT_PACKAGE`, `CHANGELOG` | Updated |
+| 10 | No new features; protocol/API unchanged | version/protocol constants + feature matrix | Protocol/API unchanged; software version 0.4.0 |
+
 ## Documentation
 
 * [Audit package index](docs/AUDIT_PACKAGE.md) — scope, claims/non-claims, review order, gap register.
@@ -357,6 +422,8 @@ Full code and test traceability is in [docs/TRACEABILITY.md](docs/TRACEABILITY.m
 * [Threat model](docs/THREAT_MODEL.md) — assets, adversaries, attack catalogue, mitigations and residual risks.
 * [Invariants](docs/INVARIANTS.md) — invariant register, manual proofs, formal-tool gaps.
 * [Traceability](docs/TRACEABILITY.md) — requirements → implementation → tests.
+* [Test plan](docs/TEST_PLAN.md) — v0.4.0 strategy, gates, procedures and CI layout.
+* [Changelog](CHANGELOG.md) — v0.4.0 fixes with severity and regression tests.
 * [Migration](docs/MIGRATION.md) — v0.2.0 → v0.3.0 operator/wallet/storage/RPC migration.
 * [Testnet runbook](docs/TESTNET.md) — commands, scenarios, finality-halt recovery.
 * [Performance](docs/PERFORMANCE.md) — measurements, raw reports, caveats.
@@ -403,16 +470,17 @@ Full code and test traceability is in [docs/TRACEABILITY.md](docs/TRACEABILITY.m
   requires a new v3 genesis/resync; old coins are not migrated. SQLite is
   unencrypted public chain data. No automatic repair/backup; integrity checks
   detect only checked classes.
-* **Fuzzing/CI:** offline deterministic fuzz corpus, not coverage-guided
-  libFuzzer in CI; real-Tor and multi-host/soak load are not in CI. The
-  benchmark is single-workstation initial difficulty.
+* **Fuzzing/CI:** deterministic offline corpus plus nightly coverage-guided
+  cargo-fuzz jobs (not run in the offline preparation environment); real-Tor
+  and multi-host/soak load are not in CI. The benchmark is single-workstation
+  initial difficulty.
 * **Deferred features:** ZK-SNARK/STARK, GUI, mobile clients, hardware
   wallets, secure elements, checkpoints/signed finality, peer reputation/
   banning, production fee market, Monero-compatible wire/Base58 formats,
   Bulletproofs+ aggregation/batch verification, ring sizes > 16, P2P
   encryption/authentication, full formal verification.
 
-Do not use v0.3.0 with real funds. For a testnet trial, follow
+Do not use v0.4.0 with real funds. For a testnet trial, follow
 [docs/TESTNET.md](docs/TESTNET.md) and report security findings through the
 project's private disclosure channel (none is configured in this repository;
 do not publish exploit details).

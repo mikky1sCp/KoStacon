@@ -1,4 +1,10 @@
-# KoStacon v0.3.0 — Requirements-to-Implementation-and-Test Traceability
+# KoStacon v0.4.0 — Requirements-to-Implementation-and-Test Traceability
+
+> **v0.4.0 note.** The protocol and API remain v0.3.0. Sections 1–3 retain the
+> v0.3.0 requirement matrix; section 4 adds the v0.4.0 positive/negative
+> invariant matrix, and section 5 lists the new test infrastructure and
+> quality gates. Numeric coverage/mutation/fuzz results are CI artifacts, not
+> local claims; see [TEST_PLAN.md](TEST_PLAN.md) §2.
 
 This matrix maps the v0.3.0 release requirements and acceptance criteria to
 source boundaries and the tests that exercise them. Test names are Rust test
@@ -174,3 +180,70 @@ Known gaps explicitly not claimed as passed: independent external audit;
 coverage-guided libFuzzer campaign in CI (offline corpus only); Kani/Prusti
 proofs; real-Tor integration (mock SOCKS5 only); real hardware diversity/
 multi-host load; production mainnet genesis/economics.
+
+> **v0.4.0 update:** nightly workflows now define one-hour cargo-fuzz jobs and
+> mutation campaigns. They were not executed in the offline preparation
+> environment, so the gap remains "not yet evidenced by a completed run" until
+> the nightly jobs are green. Coverage and mutation thresholds are enforced by
+> scripts and fail closed.
+
+## 4. v0.4.0 invariant traceability — positive and negative tests
+
+Each invariant from [INVARIANTS.md](INVARIANTS.md) has at least one test that
+exercises the permitted behaviour and one that attempts the forbidden
+behaviour. Some tests contain both branches; the specific negative assertion
+is named in the last column where helpful. Tests are Rust function names
+(`cargo test -- --list`), feature-gated where noted.
+
+| ID | Positive test(s) | Negative test(s) |
+|---|---|---|
+| INV-1 | `logarithmic_range_proof_accepts_boundaries_and_is_compact`; `prop_bulletproof_accepts_boundaries_and_rejects_shifted_value` | `tampering_wrong_commitment_and_replay_against_shifted_commitment_fail`; `prop_bulletproof_rejects_every_component_tamper`; `forged_range_proof_fee_tier_and_balance_are_rejected` |
+| INV-2 | `prop_pedersen_additive_homomorphism`; `differential_pedersen_and_schnorr_match_direct_group_equations`; `scan_balance_and_private_transaction_to_subaddress_validate` | `forged_range_proof_fee_tier_and_balance_are_rejected`; `double_spend_in_mempool_and_tampered_amount_are_rejected` |
+| INV-3 | `coinbase_proof_binds_height_subsidy_and_pubkey`; `prop_coinbase_schnorr_binds_height_subsidy_key_and_proof`; `embedded_genesis_is_valid_and_stable` | `block_with_extra_coinbase_or_bad_merkle_root_is_rejected`; `coinbase_proof_binds_height_subsidy_and_pubkey` (height/subsidy/key tamper assertions) |
+| INV-4 | `key_image_is_deterministic_and_rerandomized_input_does_not_change_it`; `prop_key_image_deterministic_linkable_and_key_bound` | `second_transaction_spending_the_same_output_is_rejected_by_mempool`; `double_spend_in_mempool_and_tampered_amount_are_rejected`; `signer_must_know_real_spend_key_and_commitment_delta` |
+| INV-5 | `valid_clsag_verifies_for_default_and_configured_ring_sizes`; `prop_clsag_valid_for_rings_8_to_16`; `differential_clsag_matches_reference_on_valid_and_tampered_signatures` | `tampering_with_response_or_ring_is_rejected`; `prop_clsag_rejects_noncanonical_scalar_and_identity_points`; `fixture_transaction_is_valid_and_ring_policy_edges_are_rejected` |
+| INV-6 | `select_decoys_empirical_distribution_matches_gamma`; `gamma_sampler_ks_test_against_gamma_cdf_with_twenty_thousand_samples`; `sampled_decoy_age_chi_square_against_truncated_gamma_cdf`; `prop_selection_is_reproducible_for_a_fixed_seed` | `prop_immature_and_future_outputs_have_zero_weight`; `prop_selection_never_returns_real_inputs`; `prop_selection_fails_when_pool_is_too_small`; `old_mature_decoy_weights_do_not_underflow_to_zero` |
+| INV-7 | `configurable_ring_size_and_higher_fee_tier`; `prop_clsag_valid_for_rings_8_to_16` (fee-bearing fixture path) | `forged_range_proof_fee_tier_and_balance_are_rejected` |
+| INV-8 | `dandelion_stem_chain_then_fluff_hides_origin`; `dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers` | `per_hop_fluff_probability_one_hundred_always_fluffs_and_zero_never_does`; origin/observer assertions in `dandelion_stem_chain_then_fluff_hides_origin` (E sees only fluff) |
+| INV-9 | `deep_reorg_halts_and_shallow_reorg_succeeds`; `finality_halt_survives_restart_and_needs_confirmed_reset`; `finality_halt_is_persisted_in_its_table_and_survives_reopen` | wrong reset phrase, refused import/mining and health/ready assertions in `finality_halt_survives_restart_and_needs_confirmed_reset`; deep-reorg refusal in `deep_reorg_halts_and_shallow_reorg_succeeds` |
+| INV-10 | `persists_blocks_canonical_outputs_key_images_and_pouw_root_across_reopen`; `reorg_rebuilds_canonical_state_and_rolls_back_invalid_chain` | `extended_integrity_detects_corrupted_commitment_range_proof_and_key_image`; `storage_v3_mutated_block_rows_are_rejected_without_panicking`; `mock_storage_roundtrips_blocks_finality_and_injected_failures` (failed canonical update preserves tip) |
+| INV-11 | `pouw_matmul_is_a_valid_ring_product`; `prop_pouw_matmul_is_distributive`; `prop_pouw_matmul_matches_independent_wide_reference`; `shared_engine_contract_pow_and_pouw` | `pouw_verify_detects_tampering_of_every_bound_field`; `prop_pouw_verify_binds_every_static_header_field`; `pouw_engine_mines_verifies_and_rejects_tampered_headers` |
+| INV-12 | `mnemonic_restore_and_argon2id_encrypted_wallet`; `subaddress_payment_seed_restore_and_encrypted_wallet_restart`; `wallet_rpc_export_import_seed_history_and_subaddresses_roundtrip` | `default_argon2id_parameters_are_strong_and_enforced`; `legacy_v2_pbkdf2_wallet_is_readable_and_upgrades`; `assert_no_private_keys` (node integration) |
+| INV-13 | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`; `prop_merkle_root_depends_on_every_leaf_and_is_deterministic` | tampered proof/txid/root/foreign-wallet assertions in `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`; `rejects_tampered_branch_index_or_count` |
+| INV-14 | `embedded_genesis_is_valid_and_stable`; `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain` | `schema_v1_database_is_rejected_with_explicit_migration_error`; `handshake_rejects_wrong_chain_id_and_protocol_version`; `reject_old_tx_version`; `reject_old_block_version`; `rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size` |
+| INV-15 | `cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart` (`--features cover_traffic`) | `cover_traffic_is_unavailable_without_the_feature`; reserve/finality-halt assertions in the feature test |
+| INV-16 | `wallet_rpc_export_import_seed_history_and_subaddresses_roundtrip`; `finality_halt_survives_restart_and_needs_confirmed_reset` | wrong-password/wrong-phrase assertions in those tests; `every_registered_rpc_method_handles_empty_and_malformed_params` |
+
+### 4.1 Additional v0.4.0 test files
+
+| File | Role |
+|---|---|
+| `crates/kostacon-test-utils/src/lib.rs` | `TestFixture`, `MockStorage`, `MockTransport`, `PropertyTestHarness`, `FuzzCorpus` |
+| `crates/kostacon-test-utils/tests/interfaces.rs` | Contract tests for the five interfaces |
+| `crates/kostacon-crypto/tests/hardening_properties.rs` | 13 crypto properties (rings, tamper, hiding, stealth, subaddress, Schnorr) |
+| `crates/kostacon-crypto/tests/differential.rs` | Independent CLSAG/Bulletproofs/Pedersen/Schnorr verifiers |
+| `crates/kostacon-core/tests/consensus_properties.rs` | 8 default + 5 PoUW consensus properties |
+| `crates/kostacon-core/tests/parser_properties.rs` | 10 header/transaction/block/JSON/merkle properties |
+| `crates/kostacon-net/tests/parser_properties.rs` | 10 frame/onion/host-port properties |
+| `crates/kostacon-wallet/tests/decoy_properties.rs` | 11 decoy properties, KS/chi-square, underflow regression |
+| `crates/kostacon-node/tests/hardening.rs` | Consensus/mempool/range/fee/coinbase/ring regression tests |
+| `crates/kostacon-node/tests/rpc_methods.rs` | Every registered RPC method with empty/malformed params + read-only shapes |
+| `fuzz/fuzz_targets/{rpc,storage,spv,onion}.rs` | New parser fuzz targets |
+| `scripts/generate_fuzz_corpus.py` | Deterministic 1,000 seeds/target |
+
+## 5. v0.4.0 quality metrics and CI evidence
+
+| Area | Gate | CI job | Local offline result |
+|---|---:|---|---|
+| Workspace line / branch / function | 90% / 85% / 95% | `coverage` | Not measured (tool absent); gate in `check_coverage.py` |
+| `kostacon-crypto` line / branch | 95% / 90% | `coverage` (crypto-only run) | Not measured; gate in `check_coverage.py` |
+| Crypto mutation score | >= 80% | `Nightly / mutation` | Not measured; gate in `check_mutants.py` |
+| Core/consensus mutation score | >= 80% | `Nightly / mutation` | Not measured; gate in `check_mutants.py` |
+| Property tests per module family | >= 10 | `property` | 13 crypto, 8+5 consensus, 10 core parsers, 10 net parsers, 11 decoy |
+| Fuzz | 0 crashes / 3600 s / 1000 seeds per target | `Nightly / fuzz` | Not run (tool absent); deterministic corpus/replay tests pass |
+| Differential | 100% agreement | `property` | 3 tests, 36 CLSAG + >=40 Bulletproofs + Pedersen/Schnorr cases pass |
+| Load | <= 10 min per scenario | `load` | Reproduce locally with release `bench`; see `PERFORMANCE.md` |
+
+The v0.4.0 gate is not satisfied until the coverage, mutation and fuzz jobs
+have completed successfully on the release commit and their reports are
+attached. This table deliberately does not fabricate those numbers.

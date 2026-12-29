@@ -1,4 +1,4 @@
-# Fuzzing KoStacon v0.3.0
+# Fuzzing KoStacon v0.4.0
 
 The offline test suite does not depend on `cargo-fuzz`, `libfuzzer-sys` or
 `arbitrary` (those crates are not in the offline registry used by this
@@ -64,6 +64,37 @@ not contain an HTTP server fuzz target. RPC parsing is exercised via the
 backend `call` path. Mutation is deterministic, not a coverage-guided
 campaign; repeated runs use the same PRNG seed, and mutation failures are not
 minimized automatically.
+
+## v0.4.0 coverage-guided targets
+
+The v0.4.0 nightly workflow adds four parser targets to the three above:
+
+| Target | Parser boundary |
+|---|---|
+| `tx_json` | Transaction JSON, txid, weight, sighash |
+| `block_json` | Block JSON, header/merkle hashes, txids |
+| `frame` | P2P length-prefixed frame reader, cap checks, JSON message decode |
+| `rpc` | JSON-RPC method/params through the real `NodeRpcBackend` in a temp datadir |
+| `storage` | Block JSON through SQLite schema-v3 `save_block`/load/integrity |
+| `spv` | SPV `validate_spv_transaction` and transaction hashing |
+| `onion` | `.onion`/host:port syntax helpers (no DNS resolution) |
+
+`scripts/generate_fuzz_corpus.py --count 1000` expands the checked-in seeds to
+1,000 deterministic inputs per target. `.github/workflows/nightly.yml` runs
+each target for 3,600 seconds with `-rss_limit_mb=4096 -timeout=30`; a crash,
+panic, OOM or timeout fails the job and uploads the artifact/corpus. The
+generated corpus is a CI artifact and is not committed (it is roughly 100 MB
+for all seven targets).
+
+```bash
+python3 scripts/generate_fuzz_corpus.py --count 1000
+cd fuzz
+cargo fuzz run rpc generated_corpus/rpc -- -max_total_time=3600 -rss_limit_mb=4096 -timeout=30
+```
+
+The offline preparation environment did not have `cargo-fuzz` or network
+access, so the one-hour campaign result is **not claimed here**. The
+deterministic replay/mutation suite remains the offline smoke test.
 
 ## Optional coverage-guided cargo-fuzz targets
 

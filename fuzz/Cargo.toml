@@ -11,6 +11,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 kostacon-core = { path = "../crates/kostacon-core" }
 kostacon-net = { path = "../crates/kostacon-net" }
+kostacon-node = { path = "../crates/kostacon-node" }
+kostacon-rpc = { path = "../crates/kostacon-rpc" }
+kostacon-spv = { path = "../crates/kostacon-spv" }
+kostacon-storage = { path = "../crates/kostacon-storage" }
 serde_json = "1.0"
 
 [[bin]]
@@ -28,6 +32,30 @@ doc = false
 [[bin]]
 name = "frame"
 path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rpc"
+path = "fuzz_targets/rpc.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "storage"
+path = "fuzz_targets/storage.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "spv"
+path = "fuzz_targets/spv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "onion"
+path = "fuzz_targets/onion.rs"
 test = false
 doc = false
 

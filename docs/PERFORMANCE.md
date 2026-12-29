@@ -1,4 +1,11 @@
-# KoStacon v0.3.0 — Release-Candidate Performance Measurements
+# KoStacon v0.4.0 — Load and Performance Measurements
+
+> **v0.4.0 note.** No consensus parameter or transaction format changed, so
+> the v0.3.0 measurements below remain the reference baseline. v0.4.0 adds a
+> bounded `CI / load` job that runs the same release benchmark for PoW and
+> PoUW with a 10-minute timeout per engine. The numbers below are from the
+> recorded Windows workstation, not from the CI runner; rerun the commands at
+> the end on the target host before making capacity claims.
 
 These are **single-machine engineering measurements** of the v0.3.0 release
 candidate. They are not a mainnet capacity guarantee, not a comparison with
@@ -131,6 +138,39 @@ separate sampled run; the two engines were not sampled simultaneously.
 * Memory was not sampled under a long-running chain or 64 MiB Argon2id wallet
   derivation. Wallet creation/opening has a deliberate memory-hard cost.
 * No long-duration soak or fuzz-campaign runtime was measured.
+
+### 3.5 v0.4.0 verification run
+
+After the version bump and test-infrastructure changes, one fresh release run
+per engine was executed on the same workstation with
+`--blocks 18 --validations 200`; raw reports are
+[`bench/bench-pow-v040.txt`](bench/bench-pow-v040.txt) and
+[`bench/bench-pouw-v040.txt`](bench/bench-pouw-v040.txt). Protocol parameters
+and consensus code are unchanged from v0.3.0, so these numbers differ from the
+medians above only by run-to-run variation.
+
+| Metric (single run) | SHA-256 PoW | Matmul PoUW |
+|---|---:|---:|
+| Raw mine average at initial difficulty | 1.641 ms | 9.846 ms |
+| Raw verify average | <0.001 ms | 0.046 ms |
+| Node block-production average, 18 blocks | 39.478 ms | 49.210 ms |
+| Node block-production rate | 25.33 blocks/s | 20.32 blocks/s |
+| Full validation throughput, ring-8 1-in/2-out tx | 28.47 tx/s | 27.43 tx/s |
+| Workload wall time | 7.879 s | 8.361 s |
+
+Separate hold-mode samples (raw reports
+[`bench-pow-sampled-v040.txt`](bench/bench-pow-sampled-v040.txt),
+[`bench-pouw-sampled-v040.txt`](bench/bench-pouw-sampled-v040.txt)) gave:
+
+| Resource | SHA-256 PoW | Matmul PoUW |
+|---|---:|---:|
+| CPU time at sample / workload wall time | 7.641 s / 7.792 s = 98.1% of one core | 7.641 s / 7.682 s = 99.5% of one core |
+| Working set at sample (peak) | 6.43 MiB | 6.45 MiB |
+
+The CPU and memory samples are single-host, small-chain measurements taken
+while the process was holding its state; they are not mainnet or long-soak
+capacity claims. The CI `load` job repeats the no-hold scenario under a
+10-minute timeout per engine and uploads the reports as artifacts.
 
 ## 4. Reproduce
 

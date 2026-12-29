@@ -1,4 +1,12 @@
-# KoStacon v0.3.0 — Threat Model
+# KoStacon v0.4.0 — Threat Model
+
+> **v0.4.0 scope.** No protocol or API mitigation changed in v0.4.0. This
+> release adds tests, fuzzing, coverage/mutation gates and fixes three
+> non-protocol defects (yanked dependency/lockfile; gamma weight underflow;
+> malformed `.onion` names falling through to DNS).
+> The attack catalogue below remains the v0.3.0 model. Section 8 maps each
+> mitigation area to the tests that exercise it; operational mitigations are
+> marked manual.
 
 ## 0. Status and scope
 
@@ -729,3 +737,46 @@ secret isolation for RPC; secure key storage; memory-hard KDF benchmarking;
 coverage-guided fuzzing in CI; multi-host load/soak testing; and a complete
 external audit of the audit package and implementation. None of these is
 claimed complete in v0.3.0.
+
+## 8. v0.4.0 mitigation-to-test map
+
+The table maps each threat-model measure to a positive test and a negative or
+abuse test. Test names are `cargo test -- --list` names; feature-gated tests
+require the named feature. CI coverage, mutation and nightly fuzz jobs are
+additional evidence gates (`docs/TEST_PLAN.md` §2); they were not run in the
+offline preparation environment.
+
+| Threat area | Measure | Positive test | Negative / abuse test |
+|---|---|---|---|
+| §4.1 Double spend | Key image deterministic; mempool/chain duplicate rejection | `key_image_is_deterministic_and_rerandomized_input_does_not_change_it`; `prop_key_image_deterministic_linkable_and_key_bound` | `second_transaction_spending_the_same_output_is_rejected_by_mempool`; `double_spend_in_mempool_and_tampered_amount_are_rejected` |
+| §4.2 Inflation/range/fee/coinbase | 64-bit range proofs, balance equation, fee threshold, one coinbase | `logarithmic_range_proof_accepts_boundaries_and_is_compact`; `coinbase_proof_binds_height_subsidy_and_pubkey` | `forged_range_proof_fee_tier_and_balance_are_rejected`; `block_with_extra_coinbase_or_bad_merkle_root_is_rejected` |
+| §4.3 Chain analysis | Gamma decoys, maturity, exclusion, stealth/subaddress recognition | `select_decoys_empirical_distribution_matches_gamma`; `prop_stealth_roundtrip_and_foreign_key_rejection` | `prop_selection_never_returns_real_inputs`; `other_wallet_cannot_recognize_or_decrypt` |
+| §4.4 Dandelion++ | Epoch stem peers, p_fluff, no source fields, 5-node origin hiding | `dandelion_stem_chain_then_fluff_hides_origin`; `dandelion_epochs_rotate_by_blocks_and_use_epoch_stem_peers` | `per_hop_fluff_probability_one_hundred_always_fluffs_and_zero_never_does`; fluff-only observer assertions in the 5-node test |
+| §4.5 Cover traffic | Feature + runtime opt-in, valid self-transfer, reserve | `cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart` (`cover_traffic`) | `cover_traffic_is_unavailable_without_the_feature`; reserve/finality-halt checks |
+| §4.6 Deep reorg/finality halt | Refuse > finality, persist halt, require phrase, survive restart | `deep_reorg_halts_and_shallow_reorg_succeeds`; `finality_halt_survives_restart_and_needs_confirmed_reset` | wrong phrase/refused mining/import/health/ready assertions in the restart test; `finality_halt_is_persisted_in_its_table_and_survives_reopen` |
+| §4.7 Eclipse/discovery | Outbound/inbound caps, per-IP cap, bounded deduplicated peer pool | `max_outbound_and_max_inbound_caps_are_enforced`; `discovered_peer_pool_is_bounded_and_deduplicated` | `per_ip_outbound_limit_blocks_single_host_eclipse`; `handshake_rejects_wrong_chain_id_and_protocol_version` |
+| §4.8 Tor | `.onion` validation, SOCKS5 domain connect, TCP refuses onion | `tor_transport_bootstraps_and_connects_to_onion_seed_through_mock_socks5` (`tor`) | `tcp_transport_refuses_onion_addresses_with_explicit_error`; `prop_invalid_onion_labels_are_rejected`; proxy-failure test |
+| §4.9 Wallet secrets | Argon2id + AEAD, tamper/wrong-password failure, seed disclosure gate | `mnemonic_restore_and_argon2id_encrypted_wallet`; `wallet_rpc_export_import_seed_history_and_subaddresses_roundtrip` | `default_argon2id_parameters_are_strong_and_enforced`; `legacy_v2_pbkdf2_wallet_is_readable_and_upgrades`; `assert_no_private_keys` |
+| §4.10 RPC exposure | TLS/mTLS, bearer auth, rate limit, admin gate, API version | `tls_listener_serves_https_and_refuses_plaintext`; `node_rpc_over_tls_with_admin_mtls_end_to_end` | `mtls_is_required_for_admin_methods_only`; `bearer_auth_protects_rpc_metrics_and_ready_but_not_health`; `rate_limit_returns_429_with_retry_after_and_health_bypasses_it`; `every_registered_rpc_method_handles_empty_and_malformed_params` |
+| §4.11 PoUW | Matmul root/target binding, Blake3, cost-aware LWMA, engine separation | `pouw_matmul_is_a_valid_ring_product`; `prop_pouw_matmul_is_distributive`; `shared_engine_contract_pow_and_pouw` | `pouw_verify_detects_tampering_of_every_bound_field`; `prop_pouw_verify_binds_every_static_header_field`; `pouw_engine_mines_verifies_and_rejects_tampered_headers` |
+| §4.12 SPV | Header/proof/Merkle binding, view scan, full-node integration | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output` | tampered proof/root/txid/foreign-wallet assertions in that test; `rejects_tampered_branch_index_or_count`; `prop_invalid_json_is_rejected_but_never_panics` |
+| §4.13 Storage | Schema boundary, explicit migration, atomic canonical update, integrity checks | `persists_blocks_canonical_outputs_key_images_and_pouw_root_across_reopen`; `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain` | `schema_v1_database_is_rejected_with_explicit_migration_error`; `extended_integrity_detects_corrupted_commitment_range_proof_and_key_image`; `storage_v3_mutated_block_rows_are_rejected_without_panicking` |
+| §4.14 Parser DoS | Frame caps, JSON errors, no panic on malformed input | `prop_message_frame_roundtrip`; `prop_frame_reader_handles_arbitrary_chunking` | `prop_frame_reader_rejects_oversized_and_zero_length`; `prop_invalid_json_is_rejected_but_never_panics`; `rejects_zero_and_oversized_lengths_and_unknown_messages`; nightly `cargo-fuzz` targets |
+| §4.15 Mempool | Bounded pool, TTL, fee priority, duplicate rejection | `prop_selection_returns_requested_count_without_replacement` (policy core); mempool unit tests | `second_transaction_spending_the_same_output_is_rejected_by_mempool`; forged range/fee tests |
+| §4.16 Version/mixed engine | Explicit version boundaries, engine predicates, v2 migration | `embedded_genesis_is_valid_and_stable`; `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain` | `handshake_rejects_wrong_chain_id_and_protocol_version`; `reject_old_tx_version`; `reject_old_block_version`; `rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size` |
+
+### 8.1 Residual-risk updates
+
+* The v0.3.0 residual risk "no coverage-guided fuzzing in CI" is now addressed
+  by `.github/workflows/nightly.yml` (seven targets, 3,600 s each, 1,000
+  generated seeds per target). A completed green campaign is still required
+  before the release gate is considered evidenced.
+* Coverage and mutation thresholds are enforced fail-closed by
+  `scripts/check_coverage.py` and `scripts/check_mutants.py`; they do not
+  replace independent review.
+* The gamma underflow fix changes only numerically negligible tail weights and
+  is covered by a regression test; it does not change decoy policy or
+  protocol.
+* Ring size 32 remains unsupported by design (consensus maximum 16). A test
+  explicitly asserts rejection rather than silently accepting an out-of-policy
+  ring.

@@ -1,4 +1,4 @@
-﻿//! Deterministic embedded wallet (v0.3.0): BIP39 seed phrases, Argon2id-encrypted
+//! Deterministic embedded wallet (v0.3.0): BIP39 seed phrases, Argon2id-encrypted
 //! storage, Monero-style subaddresses, gamma-distributed decoy selection,
 //! scanning, balance, private tx building and history export.
 //!
@@ -485,8 +485,7 @@ impl Wallet {
             serde_json::from_slice(&data).map_err(|e| wallet_err(format!("parse wallet: {e}")))?;
         let version = value.get("version").and_then(|v| v.as_u64());
         match version {
-            Some(v)
-                if v == WALLET_FILE_VERSION as u64 || v == WALLET_V2_FILE_VERSION as u64 => {}
+            Some(v) if v == WALLET_FILE_VERSION as u64 || v == WALLET_V2_FILE_VERSION as u64 => {}
             Some(1) => return Err(wallet_err(WALLET_V1_MIGRATION)),
             Some(other) => {
                 return Err(wallet_err(format!(
@@ -652,7 +651,8 @@ impl Wallet {
     pub fn load_encrypted(path: impl AsRef<Path>, password: &str) -> Result<Self, CoreError> {
         let data =
             std::fs::read(path.as_ref()).map_err(|e| wallet_err(format!("read wallet: {e}")))?;
-        let text = String::from_utf8(data).map_err(|e| wallet_err(format!("wallet not UTF-8: {e}")))?;
+        let text =
+            String::from_utf8(data).map_err(|e| wallet_err(format!("wallet not UTF-8: {e}")))?;
         Self::decrypt_json(&text, password)
     }
 
@@ -926,7 +926,7 @@ impl Wallet {
             .iter()
             .filter(|o| o.spendable_at(next_height))
             .collect();
-        spendable.sort_by(|a, b| b.amount.cmp(&a.amount));
+        spendable.sort_by_key(|o| std::cmp::Reverse(o.amount));
         let mut selected: Vec<&OwnedOutput> = Vec::new();
         let mut total_in: u64 = 0;
         for o in spendable {
@@ -1348,7 +1348,9 @@ mod tests {
         assert!(err.contains("decryption failed"), "unexpected: {err}");
 
         // In-memory export/import round-trip (used by exportwallet/importwallet).
-        let exported = w.encrypt_json_with_params("export-pw", &fast_params()).unwrap();
+        let exported = w
+            .encrypt_json_with_params("export-pw", &fast_params())
+            .unwrap();
         let imported = Wallet::decrypt_json(&exported, "export-pw").unwrap();
         assert_eq!(imported.secrets_at(0), w.secrets_at(0));
         assert_eq!(imported.ring_size(), 9);
@@ -1361,10 +1363,10 @@ mod tests {
             r#"{"version":1,"seed":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"next_index":1,"warning":"x"}"#,
         )
         .unwrap();
-        let err = Wallet::load(&old)
-            .err()
-            .expect("v1 wallet must be rejected")
-            .to_string();
+        let Err(err) = Wallet::load(&old) else {
+            panic!("v1 wallet must be rejected");
+        };
+        let err = err.to_string();
         assert!(err.contains("version 1"), "unexpected error: {err}");
         assert!(
             err.contains("from_mnemonic"),
@@ -1479,24 +1481,24 @@ mod tests {
         let tx = alice
             .build_transaction(&blocks, &state, &bob_sub, 10_0000_0000, None, next_height)
             .unwrap();
-        assert!(tx.inputs.len() >= 1);
+        assert!(!tx.inputs.is_empty());
         for input in &tx.inputs {
             assert_eq!(input.ring.len(), RING_SIZE);
             assert_eq!(input.signature.s.len(), RING_SIZE);
             // No decoy may equal any real input outpoint, and all ring members
             // are unique.
-            let real: Vec<&OutPoint> = tx
-                .inputs
-                .iter()
-                .map(|i| &i.ring[0])
-                .collect::<Vec<_>>();
+            let real: Vec<&OutPoint> = tx.inputs.iter().map(|i| &i.ring[0]).collect::<Vec<_>>();
             let _ = real;
             let unique: HashSet<&OutPoint> = input.ring.iter().collect();
             assert_eq!(unique.len(), RING_SIZE);
         }
         let all_real: HashSet<OutPoint> = owned
             .iter()
-            .filter(|o| tx.inputs.iter().any(|i| i.key_image == o.key_image().unwrap()))
+            .filter(|o| {
+                tx.inputs
+                    .iter()
+                    .any(|i| i.key_image == o.key_image().unwrap())
+            })
             .map(|o| o.outpoint.clone())
             .collect();
         assert_eq!(all_real.len(), tx.inputs.len());
@@ -1575,10 +1577,7 @@ mod tests {
                     assert!(unique.insert(op.clone()), "duplicate ring member");
                     let meta = state.outputs.get(op).unwrap();
                     let age = next_height - meta.height;
-                    assert!(
-                        age >= DECOY_MIN_AGE_BLOCKS,
-                        "immature decoy at age {age}"
-                    );
+                    assert!(age >= DECOY_MIN_AGE_BLOCKS, "immature decoy at age {age}");
                     if reals.contains(op) {
                         reals_in_ring += 1;
                     }
