@@ -1,0 +1,28 @@
+[package]
+name = "kostacon-wallet-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KoStacon Wallet CLI with an interactive REPL and scriptable commands (v0.5.0)"
+
+[lib]
+name = "kostacon_wallet_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kostacon-wallet-cli"
+path = "src/main.rs"
+
+[dependencies]
+kostacon-wallet-core = { path = "../kostacon-wallet-core" }
+clap = { version = "=4.6.10", features = ["derive"] }
+dialoguer = { version = "=0.12.1", features = ["completion"] }
+serde.workspace = true
+serde_json.workspace = true
+zeroize = { version = "=1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+kostacon-wallet = { path = "../kostacon-wallet" }
+kostacon-crypto = { path = "../kostacon-crypto" }
+kostacon-wallet-core = { path = "../kostacon-wallet-core", features = ["test-support"] }

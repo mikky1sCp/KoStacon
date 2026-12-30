@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression check for the v0.4.0 reproducibility fix.
+"""Regression check for the reproducible-build fix, updated for v0.5.0.
 
 The v0.3.0 tree had no Cargo.lock and pinned a yanked serde version, so a clean
 offline build could not resolve. This check fails if the lockfile is missing,
@@ -56,6 +56,10 @@ def main() -> int:
         "kostacon-spv",
         "kostacon-node",
         "kostacon-test-utils",
+        "kostacon-wallet-core",
+        "kostacon-wallet-cli",
+        "kostacon-wallet-tui",
+        "kostacon-wallet-gui",
     ):
         found = re.search(
             rf'^name = "{re.escape(package)}"\nversion = "([^"]+)"', lock, re.M

@@ -61,6 +61,10 @@ jobs:
             command: cargo test --locked -p kostacon-node --features tls --test tls_integration
           - name: cover traffic
             command: cargo test --locked -p kostacon-node --features cover_traffic --test v2_features
+          - name: wallet-core UX (integration with test chain)
+            command: cargo test --locked -p kostacon-wallet-core --features test-support
+          - name: wallet GUI (loopback server + API)
+            command: cargo test --locked -p kostacon-wallet-gui
           - name: all features compile
             command: cargo check --locked --workspace --all-targets --all-features
     steps:
@@ -68,6 +72,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ${{ matrix.command }}
+
+  ux_cross_platform:
+    name: UX crates build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI, TUI and GUI wallets
+        run: cargo check --locked -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui
 
   property:
     name: property and differential tests (fixed seed)
@@ -104,8 +122,13 @@ jobs:
           tool: cargo-llvm-cov
       - name: Workspace coverage
         run: |
+          # The v0.4.0 gate remains in force for the protocol, cryptography,
+          # node, storage, SPV and low-level wallet crates. The v0.5.0 UX
+          # crates (wallet-core/cli/tui/gui, including embedded HTML/JS) are
+          # measured separately in ux_coverage so a UI shell cannot dilute the
+          # security coverage gate.
           cargo llvm-cov --locked --workspace --all-features --branch \
-            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)' \
+            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)|[\\/]crates[\\/]kostacon-wallet-(core|cli|tui|gui)[\\/]' \
             --lcov --output-path target/lcov.info
       - name: Enforce workspace and crypto thresholds
         run: python3 scripts/check_coverage.py target/lcov.info
@@ -131,6 +154,34 @@ jobs:
           files: target/lcov.info,target/lcov-crypto.info
           flags: unittests
           fail_ci_if_error: false
+
+  ux_coverage:
+    name: UX coverage report (informational)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Measure wallet-core, CLI, TUI and GUI
+        run: |
+          cargo llvm-cov --locked -p kostacon-wallet-core -p kostacon-wallet-cli \
+            -p kostacon-wallet-tui -p kostacon-wallet-gui --all-features --branch \
+            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)' \
+            --lcov --output-path target/lcov-ux.info
+      - name: Report UX coverage (informational, no threshold yet)
+        run: |
+          python3 scripts/check_coverage.py target/lcov-ux.info \
+            --global-line 0 --global-branch 0 --global-function 0
+      - name: Upload UX coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ux-coverage-lcov
+          path: target/lcov-ux.info
 
   load:
     name: load/bench (release, bounded)

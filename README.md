@@ -1,486 +1,581 @@
-# KoStacon v0.4.0
+# KoStacon v0.5.0 — Wallet & UX Release
 
 [![CI](https://github.com/mikky1sCp/KoStacon/actions/workflows/ci.yml/badge.svg)](https://github.com/mikky1sCp/KoStacon/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/mikky1sCp/KoStacon/branch/main/graph/badge.svg)](https://codecov.io/gh/mikky1sCp/KoStacon)
 [![nightly fuzz + mutation](https://github.com/mikky1sCp/KoStacon/actions/workflows/nightly.yml/badge.svg)](https://github.com/mikky1sCp/KoStacon/actions/workflows/nightly.yml)
 
-KoStacon is a privacy-focused proof-of-work blockchain written in Rust: a full
-node, embedded wallet, P2P network, pluggable consensus, SQLite storage,
-JSON-RPC server and SPV client. It is an **audit-ready release candidate for a
-test network**; it has **not** been independently audited and is not safe for
-real value.
+KoStacon is a privacy-focused proof-of-work blockchain written in Rust. **v0.5.0
+is the Wallet & UX Release**: the v0.4.0 node, protocol `0.3.0`, transaction/block
+format v3, wallet file v3, storage schema `"3"`, cryptography and consensus are
+unchanged. The release adds a shared local wallet engine and three real user
+interfaces on top of it — CLI, TUI and a local desktop-style GUI — plus payment
+URIs/QR, checksummed backups, onboarding, contacts, multi-wallet management and
+backwards-compatible RPC v3 methods.
 
-The workspace has nine crates (including the non-published `kostacon-test-utils`),
-pinned offline dependencies, no async runtime
-and no workspace `unsafe` code (`#![forbid(unsafe_code)]` in every library,
-daemon and benchmark). See [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) for
-the complete review entry point and explicit non-claims.
+> **Testnet only — not audited for real funds.** v0.5.0 introduces no new
+> cryptographic or consensus invariants, so no external cryptography audit is
+> required for this UX release. The software is still an unaudited testnet
+> wallet; do not use it with real value. See [SECURITY.md](SECURITY.md).
+
+## What's new in v0.5.0
+
+| Area | Delivered |
+|------|-----------|
+| Shared wallet engine | New `kostacon-wallet-core` crate on top of the unchanged low-level `kostacon-wallet`: keys/BIP39, Argon2id + AEAD encryption, subaddresses, scanning, local transaction building/signing, history, multi-wallet, contacts, settings, spend confirmations and auto-lock |
+| CLI | `kostacon-wallet-cli`: clap-based non-interactive commands and a REPL with first-run onboarding, completion, tables, optional colour, progress bar and JSON output |
+| TUI | `kostacon-wallet-tui`: Dashboard, Send, Receive (terminal QR), History, Subaddresses, Contacts, Settings, Help and onboarding; keyboard navigation and footer hints |
+| GUI | `kostacon-wallet-gui`: onboarding, dashboard, send, receive (QR), history, subaddresses, contacts, settings, help; EN/RU, dark/light, local-only encryption, loopback HTTP server + embedded SPA |
+| QR / URI | `kostacon:<address>?amount=<KST>&token=kst&label=<name>&message=<text>` parser/serializer, BIP21-style validation, local QR encoder (byte mode, EC level M, versions 1–40), terminal and canvas rendering |
+| Backup / restore | Encrypted `.kbackup` with format version and SHA-256 checksum; mnemonic restore with birth height and an address-discovery gap; tamper/version/wrong-password checks |
+| Address book | Per-wallet contacts with add/list/edit/remove/import/export; checksum-validated addresses; duplicate-address protection |
+| Security UX | Password only in prompts/files/env or `Zeroizing` memory; no plaintext password persisted; zeroized session passphrase; seed only after password re-entry + `SHOW SEED`/`SHOW_SEED` confirmation; explicit `SEND`/`BACKUP`/`DELETE` confirmations; configurable auto-lock; clipboard warnings |
+| RPC v3 | New `contacts_add`, `contacts_list`, `contacts_edit`, `contacts_remove`, `backup_export`, `backup_import`, `seed_export`; existing methods and `RPC_API_VERSION = 3` unchanged |
+| Docs / CI | This README, [USER_GUIDE.md](USER_GUIDE.md), [SECURITY.md](SECURITY.md), updated [CHANGELOG.md](CHANGELOG.md), RPC docs, UX tests, cross-platform UX build job and explicit UX coverage report |
+
+### UI stack note
+
+The environment used to prepare this release was fully offline: `ratatui`,
+`crossterm`, `egui`, `eframe`, `qrcode` and `rustyline` were not present in the
+local Cargo cache and could not be downloaded. Rather than add unbuildable
+dependencies or ship fake "egui/ratatui" code, v0.5.0 uses:
+
+* **TUI:** the cached cross-platform `console` crate for key input and terminal
+  control, plus a small in-crate cell/ANSI renderer. It is a real interactive
+  TUI, not a ratatui application.
+* **GUI:** a local-only loopback HTTP server (std `TcpListener`) serving an
+  embedded HTML/CSS/JS desktop-style SPA, opened in the system browser. There is
+  no web framework, CDN, cloud service or telemetry; all logic still goes
+  through `wallet-core`. It is not an egui/tauri application.
+* **CLI:** `clap` + `dialoguer` (with command completion) are available in the
+  cache and are used; `rustyline` is not used.
+
+This deviation is intentional and documented so the build is reproducible
+offline on Linux, macOS and Windows. A future release can swap the presentation
+layers without changing `wallet-core`.
 
 ## Architecture
 
 ```text
-                    operator / wallet client
-                              |
-             JSON-RPC 2.0 API v3 (+ optional TLS / mTLS, bearer, rate limit)
-                              |
-                 +------------v-------------+
-                 |        kostacon-node     |
-                 | kostacond / NodeService  |
-                 | NodeRpcBackend / RpcServer|
-                 +--+--------+--------+-----+
-                    |        |        |
-          +---------v-+ +----v----+ +-v----------+
-          | wallet    | | storage | | net        |
-          | BIP39,    | | SQLite  | | TCP / Tor  |
-          | keys,     | | schema  | | SOCKS5,    |
-          | gamma     | | v3      | | P2P v3,    |
-          | decoys,   | |         | | Dandelion++,|
-          | Argon2id  | |         | | SPV proofs |
-          +-----+-----+ +----+----+ +-----+------+
-                |              |          |
-                +------+-------+----------+
-                       |
-              +--------v---------+
-              |   kostacon-core  |
-              | types, /v3 hash, |
-              | validation,      |
-              | LWMA, mempool,   |
-              | ConsensusEngine  |
-              | (Sha256Pow /     |
-              |  PouwEngine)     |
-              +--------+---------+
-                       |  (+ kostacon-crypto: Pedersen,
-                       |   CLSAG, Bulletproofs, stealth,
-                       |   subaddress, key images, coinbase)
-              +--------v---------+
-              | kostacon-spv     |
-              | headers, Merkle  |
-              | proofs, view scan|
-              +------------------+
+                        local user (one machine)
+   ┌───────────────────────┬───────────────────────┬───────────────────────┐
+   │  kostacon-wallet-cli  │  kostacon-wallet-tui  │  kostacon-wallet-gui  │
+   │  clap + REPL + JSON   │  console/ANSI + QR    │  127.0.0.1 SPA + API  │
+   └───────────┬───────────┴───────────┬───────────┴───────────┬───────────┘
+               │                       │                       │
+               └───────────────────────┼───────────────────────┘
+                                       │  one shared Rust API
+                              ┌────────v─────────┐
+                              │ kostacon-wallet- │  unlocked session, zeroized passphrase
+                              │      core        │  auto-lock, multi-wallet, history,
+                              │ (new in 0.5.0)   │  contacts, backup, settings, forms,
+                              └───┬─────┬────┬───┘  URI, QR, i18n, chain sync
+                                  │     │    │
+              ┌───────────────────┘     │    └────────────────────┐
+              │                         │                         │
+     ┌────────v─────────┐     ┌─────────v─────────┐     ┌─────────v──────────┐
+     │ kostacon-wallet  │     │ JSON-RPC v3 client│     │ files under        │
+     │ (unchanged v0.5) │     │ getblock/getblock │     │ $KOSTACON_HOME /   │
+     │ BIP39, Argon2id, │     │ count/sendrawtx   │     │ ~/.kostacon        │
+     │ subaddress, scan, │     │ (optional TLS)    │     │ wallets/, settings │
+     │ tx builder, history│    └─────────┬─────────┘     └────────────────────┘
+     └──────────────────┘               │
+                              ┌─────────v─────────┐
+                              │   kostacond node  │  REST of v0.4.0 architecture:
+                              │  (protocol 0.3.0) │  validation, LWMA/PoUW, mempool,
+                              │ RPC API v3 + new  │  storage schema v3, P2P v3, Tor,
+                              │ UX methods        │  Dandelion++, SPV
+                              └───────────────────┘
 ```
 
-`kostacon-rpc` is the HTTP/TLS transport used by `kostacon-node`; the SPV crate
-is a separate header-only client. Detailed boundaries, runtime flows and trust
-zones are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The wallet is **local**: it fetches active-chain blocks over JSON-RPC, scans
+outputs and builds/signs transactions on the user's machine. Private keys never
+go to the node. Only the signed raw transaction is sent. No cloud sync, no
+telemetry, no exchange-rate service. The GUI's browser page is served only on
+`127.0.0.1` and calls only its loopback API.
 
-| Crate | Responsibility |
-|-------|----------------|
-| `kostacon-crypto` | Ristretto255 privacy primitives: Pedersen `C = vH + yG`, CLSAG rings 8..=16, single-value 64-bit Bulletproofs, stealth addresses, `kst1`/`ksub1` subaddresses, key images, confidential-coinbase Schnorr proof |
-| `kostacon-core` | Version-3 types and encodings, validation, LWMA/cost-aware LWMA, mempool, chain state, `ConsensusEngine` (`Sha256Pow`, feature-gated real `PouwEngine`), storage trait |
-| `kostacon-storage` | SQLite schema `"3"`, atomic chain updates, decoy/unlock indexes, persistent finality halt, extended integrity checks, explicit archival v2 → v3 migration |
-| `kostacon-wallet` | BIP39, deterministic main/subaddresses, gamma decoy selection, scanning/balance, private transaction builder, Argon2id + AES-256-GCM v3 wallets, CSV/JSON history, encrypted export/import |
-| `kostacon-net` | `Transport` abstraction (TCP default, Tor SOCKS5 behind feature `tor`), P2P v3 length-prefixed JSON, headers-first sync, epoch Dandelion++ with per-hop `p_fluff`, SPV proof hook, eclipse limits |
-| `kostacon-rpc` | HTTP/1.1 JSON-RPC 2.0 API v3, optional rustls TLS/mTLS, bearer auth, per-IP rate limiting, `/health`, `/ready`, `/metrics` |
-| `kostacon-node` | Wiring: chain tree/fork choice/finality guard, wallet/mining operations, P2P callbacks, RPC backend, CLI daemon, optional cover traffic |
-| `kostacon-spv` | Header-only SPV client with PoW/PoUW/difficulty validation, Merkle inclusion proofs, transaction validation without UTXO set, view-key output scanning |
-| `kostacon-test-utils` | Test-only fixtures, in-memory storage/transport mocks, fixed-seed property harness and deterministic fuzz-corpus utilities |
+### Workspace crates
 
-## What is new in v0.4.0 (from v0.3.0)
+| Crate | Status | Responsibility |
+|-------|--------|----------------|
+| `kostacon-crypto` | unchanged | Ristretto255 primitives: Pedersen, CLSAG, Bulletproofs, stealth/subaddress, key images, coinbase proof |
+| `kostacon-core` | unchanged | v3 types/encodings, validation, LWMA/cost-aware LWMA, mempool, chain state, consensus engines |
+| `kostacon-storage` | unchanged | SQLite schema `"3"`, atomic chain updates, finality halt, migration |
+| `kostacon-wallet` | unchanged | Low-level v3 wallet: BIP39, Argon2id + AES-256-GCM, addresses, gamma decoys, scanning, transaction builder, history export |
+| `kostacon-net` | unchanged | P2P v3, Tor transport feature, Dandelion++ epochs, SPV proof hook, eclipse limits |
+| `kostacon-rpc` | **extended** | Transport/API v3; `ADMIN_METHODS` now also gates `backup_export`, `backup_import`, `seed_export` |
+| `kostacon-node` | **extended** | Adds RPC v3 UX methods; embedded wallet/API otherwise unchanged; software agent `kostacond/0.5.0` |
+| `kostacon-spv` | unchanged | Header sync, PoW/PoUW/difficulty validation, Merkle proofs, view-key scanning |
+| `kostacon-test-utils` | unchanged | Deterministic fixtures, mocks, property harness, fuzz corpus |
+| **`kostacon-wallet-core`** | **new** | Shared local wallet engine: multi-wallet sessions, sync, send, rescan, backup/restore, contacts, settings, forms, URI, QR, i18n |
+| **`kostacon-wallet-cli`** | **new** | CLI + REPL wallet frontend |
+| **`kostacon-wallet-tui`** | **new** | Interactive terminal wallet |
+| **`kostacon-wallet-gui`** | **new** | Local loopback GUI wallet |
 
-v0.4.0 is the **Test Coverage & Hardening Release**: no protocol, API, schema
-or wallet-format changes. The protocol remains `0.3.0` (P2P protocol 3, RPC API
-3, transaction/block version 3, storage schema `"3"`).
+### Wallet data layout
 
-* `kostacon-test-utils` with `TestFixture`, `MockStorage`, `MockTransport`,
-  `PropertyTestHarness` and `FuzzCorpus`.
-* 10+ fixed-seed property tests per crypto/consensus/decoy/parser family,
-  independent differential verifiers for CLSAG, Bulletproofs, Pedersen and
-  Schnorr, and a 20,000-sample gamma KS/chi-square suite.
-* Fuzz targets for transactions, blocks, P2P frames, RPC, storage, SPV and
-  `.onion`; deterministic 1,000-seed-per-target corpus generator.
-* CI jobs for fmt, clippy, feature matrix, property, coverage
-  (`cargo-llvm-cov`, line >= 90% / branch >= 85% / function >= 95%; crypto
-  line >= 95% / branch >= 90%), bounded release load, plus nightly fuzz
-  (one hour per target) and mutation (>= 80%).
-* Fixed: missing lockfile/yanked `serde` pin, and gamma-density underflow that
-  dropped old mature decoy candidates. See [CHANGELOG.md](CHANGELOG.md).
-* Ring sizes 8 and 16 are accepted; 1, 2, 17 and 32 are explicitly rejected
-  (accepting 32 would change the v0.3.0 consensus policy).
+```text
+$KOSTACON_HOME (default ~/.kostacon, override per command with --home <dir>)
+├── settings.json                 node URL, theme, language, auto-lock, colour (no secrets)
+└── wallets/
+    └── <name>/
+        ├── wallet.v3.json        unchanged Argon2id + AES-256-GCM v3 wallet envelope
+        ├── meta.json             public metadata: created_at, restore height, address count
+        └── contacts.json         address book for this wallet
+```
 
-Read [docs/TEST_PLAN.md](docs/TEST_PLAN.md) for the full strategy and
-[docs/TRACEABILITY.md](docs/TRACEABILITY.md) for the positive/negative
-invariant matrix. Numeric coverage/mutation/fuzz results are CI artifacts and
-are not claimed from the offline preparation environment.
+The wallet password is never written to `settings.json`, `meta.json`, backups,
+logs or the address book. Up to 500 subaddresses can be pre-allocated on mnemonic
+restore (`--address-gap`, default 20, plus the main address). Outputs received
+on addresses beyond the gap are not discovered by a default restore; use a
+sufficient gap or rescan a wallet whose addresses were allocated.
 
-## What was new in v0.3.0 (from v0.2.0)
+## Build, test and run
 
-| Area | v0.2.0 | v0.3.0 |
-|------|--------|--------|
-| Decoys | Deterministic newest-eligible outputs | Gamma-weighted sampling (`k = 19.28`, `theta = 1.0`) over outputs at least 10 blocks old; real inputs excluded; without replacement; statistical/property tests |
-| Maturity | Coinbase maturity 5 | Every output locked 10 blocks; decoys must also be >= 10 blocks old |
-| Dandelion++ | Hop-counted stem-then-fluff | Epoch-based stem peer reshuffling (time/block), per-hop `p_fluff` (default 0.1), origin fluff probability, aggregate-only logging; optional valid self-transfer cover traffic (compile + runtime opt-in, off by default) |
-| Network anonymity | Plain TCP only | Feature-gated `TorTransport` for `.onion` peers via local SOCKS5; clearnet peers use direct TCP |
-| Consensus | SHA-256 PoW only; `pouw` placeholder | Real matmul PoUW engine behind one trait and feature flag; runtime `--consensus pow|pouw`; default remains PoW; two-node PoUW sync test |
-| Chain format | Version 2, `/v2` block/tx domains | Version 3 (`pouw_root` header field, `/v3` block/txid/sighash domains), new genesis; no v0.2 compatibility |
-| Wallet at rest | Plaintext unless env password set | Password required by default; Argon2id (64 MiB, t=3, p=4) + AES-256-GCM v3 envelope; legacy v2 PBKDF2 envelopes readable and upgraded; explicit `--no-encryption` dev opt-in |
-| Wallet features | BIP39 restore, subaddresses, scan | Birth-height restore, CSV/JSON history, encrypted `exportwallet`/`importwallet`, password-confirmed `getseed`, `getsubaddresses`, `restorewallet` RPCs |
-| Finality | In-memory halt flag | Halt persisted in SQLite, restored after restart, blocks imports/tx/mining, reflected in health/ready/metrics until exact confirmed `resetfinalityhalt` |
-| Light client | None | `kostacon-spv`: header sync + `GetTxProof`/`TxProof` + view-key scanning; runnable example |
-| RPC | API v2, HTTP, bearer | API v3, HTTP/TLS, optional mTLS admin gate, rate limiting, `/ready`, expanded Prometheus metrics |
-| Storage | Schema 2 | Schema 3: `pouw_root`, encrypted amount/range proof columns, decoy/unlock indexes, `finality_halt`, v2 explicit archival migration |
-| Tests/quality | 51 tests, basic corpus | Expanded property tests (crypto, decoys, PoUW matmul), deterministic fuzz corpus including P2P SPV messages, SPV/TLS/cover-traffic/wallet-RPC/finality-restart/two-node PoUW tests, feature-matrix CI, release benchmark |
-
-Detailed protocol changes are in [docs/MIGRATION.md](docs/MIGRATION.md).
-
-## Quick start
-
-All commands work **offline** with the pinned crates already in the local
-registry.
+Requirements: Rust stable (edition 2021; built locally with rustc 1.99.1) and the
+pinned dependencies cached (the repository ships `Cargo.lock`). All commands
+below work offline.
 
 ```powershell
-# Full default suite (SHA-256 PoW; no optional features).
-cargo test --offline --workspace --all-targets
+# Whole workspace (wallet-core integration tests need --features test-support)
+cargo test --offline --locked --workspace --all-targets
+cargo test --offline --locked -p kostacon-wallet-core --features test-support
 
-# Default node A. A wallet password is required unless --no-encryption is explicit.
-$env:KOSTACOND_WALLET_PASSWORD = "node-a-password"
-$env:KOSTACOND_RPC_TOKEN = "node-a-token"
-cargo run --offline -p kostacon-node --bin kostacond -- `
+# New UX crates individually
+cargo test --offline --locked -p kostacon-wallet-cli
+cargo test --offline --locked -p kostacon-wallet-tui
+cargo test --offline --locked -p kostacon-wallet-gui
+cargo test --offline --locked -p kostacon-node --test ux_rpc
+
+# Release binaries
+cargo build --offline --locked --release -p kostacon-node --bin kostacond
+cargo build --offline --locked --release -p kostacon-wallet-cli
+cargo build --offline --locked --release -p kostacon-wallet-tui
+cargo build --offline --locked --release -p kostacon-wallet-gui
+```
+
+Binaries are written to `target/release/` (`kostacond`, `kostacon-wallet-cli`,
+`kostacon-wallet-tui`, `kostacon-wallet-gui`). In the examples below
+`kostacon-wallet-cli` means that binary (on Windows add `.exe`).
+
+### Start a local node
+
+```powershell
+$env:KOSTACOND_WALLET_PASSWORD = "node-wallet-password-123!"
+$env:KOSTACOND_RPC_TOKEN       = "local-demo-token"
+cargo run --offline --locked -p kostacon-node --bin kostacond -- `
     --datadir node-a --listen 127.0.0.1:18080 --rpc 127.0.0.1:18081
-
-# Node B connected to A (new terminal; set its own password/token as needed).
-cargo run --offline -p kostacon-node --bin kostacond -- `
-    --datadir node-b --listen 127.0.0.1:18082 --rpc 127.0.0.1:18083 `
-    --seed 127.0.0.1:18080
-
-# Help / version.
-cargo run --offline -p kostacon-node --bin kostacond -- --help
 ```
 
-Environment:
+`getblock(..., 0)` is what the wallet uses for sync, so the wallet needs the raw
+block data and the normal RPC access; no wallet-specific node extension is
+required for syncing or sending. `generateblocks` is a testnet mining helper.
 
-* `KOSTACOND_WALLET_PASSWORD` — wallet encryption password. Required by
-  default for new or encrypted wallets; never accepted as a CLI flag.
-  `--no-encryption` is the explicit development-only plaintext opt-in.
-* `KOSTACOND_RPC_TOKEN` — if set, `POST /`, `GET /metrics` and `GET /ready`
-  require `Authorization: Bearer <token>`. `/health` stays unauthenticated.
-* `KOSTACON_TOR_PROXY` — default SOCKS5 endpoint for `--transport tor`
-  (`127.0.0.1:9050` if unset).
+## CLI
 
-### PoUW
+Run `kostacon-wallet-cli --help`, or start the REPL with no subcommand. A
+first-run onboarding wizard appears when the data directory has no wallets:
+create or restore, password strength/confirmation, seed explanation and a
+`SHOW SEED` + password-gated reveal with a "saved on paper" acknowledgement.
+
+### Non-interactive quick start
 
 ```powershell
-cargo test --offline -p kostacon-core --no-default-features --features pouw
-cargo test --offline -p kostacon-node --no-default-features --features pouw
+# Use a dedicated data directory for the demo.
+$home = ".\wallet-data"
+$env:KOSTACON_WALLET_PASSWORD = "my-wallet-passphrase-123!"
 
-cargo run --offline -p kostacon-node --features pouw --bin kostacond -- `
-    --datadir pouw-a --listen 127.0.0.1:19080 --rpc 127.0.0.1:19081 `
-    --consensus pouw
+# Create (24-word BIP39 seed, main address allocated, encrypted v3 file).
+$cli = "target\release\kostacon-wallet-cli"
+$info = & $cli --home $home create --name main --json | ConvertFrom-Json
+$addr = $info.address.address
+$info.wallet.name, $addr
+
+# Receive testnet coins: mine 20 blocks to the CLI address through the node.
+$env:KOSTACON_RPC_TOKEN = "local-demo-token"
+$headers = @{ Authorization = "Bearer $env:KOSTACON_RPC_TOKEN" }
+$body = @{ jsonrpc = "2.0"; id = 1; method = "generateblocks"; params = @(20, $addr) } | ConvertTo-Json
+Invoke-RestMethod -Uri http://127.0.0.1:18081/ -Method Post -ContentType application/json -Headers $headers -Body $body | Out-Null
+
+# Sync locally and show balances.
+& $cli --home $home balance --node http://127.0.0.1:18081
+
+# Fresh receiving subaddress.
+$sub = (& $cli --home $home --json subaddress new | ConvertFrom-Json).address
+
+# Send 5 KST (self-transfer to the new subaddress; in real use this is a recipient).
+& $cli --home $home send --to $sub --amount 5 --node http://127.0.0.1:18081 --yes
+
+# Mine one block including the transaction, then resync and inspect history.
+$body = @{ jsonrpc = "2.0"; id = 2; method = "generateblocks"; params = @(1) } | ConvertTo-Json
+Invoke-RestMethod -Uri http://127.0.0.1:18081/ -Method Post -ContentType application/json -Headers $headers -Body $body | Out-Null
+& $cli --home $home balance --node http://127.0.0.1:18081
+& $cli --home $home history --node http://127.0.0.1:18081 --limit 10
 ```
 
-With both engines compiled, `--consensus pow` (the default) or
-`--consensus pouw` selects the engine; `consensus = "pouw"` does the same in a
-config file. Without the `pouw` feature this is an explicit startup error.
-PoUW is a testnet 32×32 matmul over `GF(2^31 - 1)` with Blake3 root/target and
-cost-aware LWMA; it is not Pearl-compatible and the product has no ML utility.
-See [docs/SPEC.md](docs/SPEC.md) §6.3 and [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+Security rules for the CLI:
 
-### Other features
+* Passwords are read from a hidden prompt, `KOSTACON_WALLET_PASSWORD`,
+  `--password-file` (first line) or `--password-stdin`. There is deliberately no
+  `--password <value>` flag.
+* Backup passphrases use `KOSTACON_BACKUP_PASSWORD` or
+  `--backup-password-file`.
+* `--node`, `--rpc-token`, `--rpc-ca`, `--home`, `--json` and `--no-color` are
+  global flags. `KOSTACON_RPC_TOKEN`, `KOSTACON_RPC_CA` and `NO_COLOR` are also
+  honoured. HTTPS node URLs require `--rpc-ca`.
+* Every command accepts `--json` for automation. Errors go to stderr with a
+  non-zero exit code.
+* For a non-interactive terminal/CI, commands that need interactive input fail
+  with a clear message instead of hanging.
+
+### Commands
+
+| Command | Purpose |
+|---------|---------|
+| `create --name <name>` | Create a new random wallet (24-word BIP39). The seed is not printed automatically; use `export`. |
+| `open --name <name>` / `unlock [--name]` | Decrypt a wallet into the session and make it the default |
+| `close` / `lock` | Drop and zeroize the decrypted session |
+| `wallets` | List wallets, default/active state, address count and restore height |
+| `balance` | Sync with the node and show total/available/immature/spent |
+| `address [--new]` | Show the current receiving address or create a fresh subaddress |
+| `subaddress new` / `subaddress list` | Manage deterministic subaddresses |
+| `history [--filter all\|received\|coinbase\|spent] [--limit N] [--csv]` | Sync and show history (newest first) |
+| `send --to <addr> --amount <KST> [--fee <KST>] [--uri <kostacon:...>]` | Validate, review, confirm with `SEND`, sign locally, broadcast. Non-interactive requires `--yes` |
+| `rescan [--from <height>]` | Scan from a block height with a progress bar |
+| `export [--out <file>] [--confirm "SHOW SEED"]` | Reveal/export the seed phrase after password re-entry and `SHOW SEED` confirmation; files are written mode 0600 on Unix |
+| `backup [--out <file>] [--yes] [--confirm "BACKUP"]` | Write an encrypted, checksummed `.kbackup` |
+| `import --name <name> (--mnemonic-file <file> \| --backup-file <file>) [--start-height N] [--address-gap N]` | Restore from a BIP39 mnemonic or a `.kbackup` |
+| `contacts add <name> <address> [--note <text>]`, `list`, `edit <id> ...`, `remove <id>`, `import <file> [--replace]`, `export [--out <file>]` | Per-wallet address book; works while the wallet is locked |
+| `settings [--node URL] [--theme dark\|light] [--language en\|ru] [--autolock SECS] [--color on\|off]` | Show or update local preferences |
+| `change-password --new-password-file <file>` | Re-encrypt the wallet; current password comes from the normal password source, new from file or `KOSTACON_NEW_WALLET_PASSWORD` |
+| `delete --name <name> --yes` | Permanently remove a wallet directory after password verification |
+| `repl` | Explicitly enter the REPL (same as no subcommand) |
+
+Unlocking is per process/REPL session. A non-interactive command that needs keys
+unlocks the current/default wallet itself using the configured password source;
+`open` in a one-shot invocation therefore mainly verifies the password and
+switches the default wallet. Auto-lock applies inside long-running sessions.
+
+## TUI
 
 ```powershell
-# Tor transport (external Tor/arti SOCKS5 proxy; mock-Tor CI tests).
-cargo test --offline -p kostacon-net --features tor
-cargo run --offline -p kostacon-node --features tor --bin kostacond -- `
-    --datadir tor-node --transport tor --seed "<56-char-onion>.onion:18080"
-
-# TLS RPC (+ optional --tls-client-ca CA.pem --require-mtls-admin).
-cargo test --offline -p kostacon-rpc --features tls
-cargo run --offline -p kostacon-node --features tls --bin kostacond -- `
-    --datadir tls-node --tls-cert rpc.crt --tls-key rpc.key
-
-# Cover traffic (compile-time feature AND runtime opt-in; off by default).
-cargo test --offline -p kostacon-node --features cover_traffic --test v2_features cover_traffic
-cargo run --offline -p kostacon-node --features cover_traffic --bin kostacond -- `
-    --datadir cover-node --cover-traffic --cover-traffic-interval 60
+$env:KOSTACON_RPC_TOKEN = "local-demo-token"
+target\release\kostacon-wallet-tui --home .\wallet-data --node http://127.0.0.1:18081
 ```
 
-### First private transaction
+If the data directory is empty, the onboarding wizard runs first. Otherwise the
+wallet starts locked and asks for the password when a screen needs it.
+
+* Screens: **Dashboard**, **Send**, **Receive**, **History**, **Subaddresses**,
+  **Contacts**, **Settings**, **Help** (plus onboarding and lock/unlock states).
+* `Tab` / `Shift+Tab` cycles screens; number keys jump to a screen; arrow
+  keys move/select; `Enter` opens or submits; `Esc` cancels/returns; `r`
+  refreshes/syncs; `l` locks; `?` opens Help; `q` quits. The footer always shows
+  the keys available on the current screen.
+* Receive shows the current address and a scannable terminal QR rendered as
+  ANSI half-blocks (works on dark and light terminal themes). `Send` validates
+  the address checksum, dust limit, fee and available balance before a separate
+  review/`SEND` step.
+* Settings cover node URL, theme, language (English/Русский), colour, auto-lock
+  and wallet password change. Text fields are masked for passwords.
+
+Full keyboard/flow details are in [USER_GUIDE.md](USER_GUIDE.md). A TUI demo GIF
+is in `docs/demo/` (see [Screenshots and demos](#screenshots-and-demos)).
+
+## GUI
 
 ```powershell
-# A: allocate main address and mine 20 blocks (11 mature coinbases at next height 21).
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":1,"method":"getnewaddress","params":[]}'
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":2,"method":"generateblocks","params":[20]}'
-
-# B: first call = main kst1 address, second = subaddress ksub1...
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":3,"method":"getnewaddress","params":[]}'
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":4,"method":"getnewaddress","params":[]}'
-
-# A: send 5 KST to B's ksub1 address; mine it.
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":5,"method":"sendtransaction","params":{"to":"ksub1...","amount":500000000}}'
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":6,"method":"generateblocks","params":[1]}'
-
-# Inspect on B.
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":7,"method":"getbalance","params":[]}'
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":8,"method":"getwalletoutputs","params":[]}'
+$env:KOSTACON_RPC_TOKEN = "local-demo-token"
+target\release\kostacon-wallet-gui --home .\wallet-data --node http://127.0.0.1:18081
 ```
 
-With a token configured, add `-H "Authorization: Bearer node-a-token"`.
-API v3 examples, TLS, auth, full method list and metrics are in
-[docs/RPC.md](docs/RPC.md). A complete operator runbook (PoUW, Tor, TLS/mTLS,
-cover traffic, export/restore, SPV, finality recovery) is in
-[docs/TESTNET.md](docs/TESTNET.md).
+The binary binds **only** `127.0.0.1` on an ephemeral port, prints the URL and
+opens the system browser (`--no-open` disables that). To use a fixed loopback
+port pass `--port 18443`. The server stops when the process exits.
+In v0.5.0 the GUI expects an `http://` node URL (e.g. a local node on loopback);
+HTTPS with a custom CA is wired in the CLI via `--rpc-ca`/`KOSTACON_RPC_CA`.
 
-### Wallet restore, export and history
+The embedded SPA provides onboarding (create, restore from seed, import backup,
+password strength and seed backup acknowledgement), lock/unlock, dashboard,
+send with review and `SEND` confirmation, receive with locally generated QR,
+history with filters and CSV/JSON export, subaddresses, contacts, settings
+(node, dark/light theme, English/Русский, auto-lock, password change, seed
+export, backup export) and Help. Everything is in English and Russian.
+
+Loopback security:
+
+* A random 256-bit token is generated at startup and injected only into the
+  served page; every `/api/*` call must carry `X-Kostacon-Token`.
+* Requests with a non-loopback `Host` header are rejected (DNS-rebinding guard);
+  state-changing requests with a foreign `Origin` are rejected (CSRF guard).
+* No CORS, no external resources/CDNs/fonts, CSP and `no-store` on API
+  responses. The page is served from the same loopback origin.
+* The wallet password is kept only in the Rust `WalletManager` session, never in
+  the browser's `localStorage`/`sessionStorage` or in URLs. Seed phrases are
+  returned once per explicit password + `SHOW SEED` action and are not stored by
+  the server or the page.
+* Clipboard copy requires a user click and displays a warning modal. Network
+  access is limited to the configured node JSON-RPC endpoint.
+
+The GUI is a loopback web app rather than an egui/tauri desktop shell because
+those crates were unavailable in the offline build environment. See
+[Screenshots and demos](#screenshots-and-demos) for captures.
+
+## End-to-end: create → receive → send → restore
+
+This is the acceptance scenario covered by CLI and wallet-core integration
+tests. `USER_GUIDE.md` gives the same flow with GUI/TUI click paths.
 
 ```powershell
-# Export encrypted portable backup (owner/admin).
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":1,"method":"exportwallet","params":{"password":"backup-password"}}'
+# 1) Fresh data directory, create wallet.
+$home = ".\wallet-data"
+$env:KOSTACON_WALLET_PASSWORD = "my-wallet-passphrase-123!"
+$cli = "target\release\kostacon-wallet-cli"
+& $cli --home $home create --name main
 
-# Password-confirmed seed reveal; never log the response.
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":2,"method":"getseed","params":{"password":"node-a-password"}}'
+# 2) Back up the seed immediately, with explicit confirmation.
+& $cli --home $home export --out .\main.seed --confirm "SHOW SEED"
+# Store .\main.seed offline and delete it after writing the paper backup.
 
-# Restore from BIP39 with birth height (use 0 for full scan).
-curl.exe -s -X POST http://127.0.0.1:18083/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":3,"method":"restorewallet","params":{"mnemonic":"<24 words>","passphrase":"","start_height":0}}'
+# 3) Receive: fund the main address, sync, check balance/history.
+$addr = (& $cli --home $home address --json | ConvertFrom-Json).address
+$env:KOSTACON_RPC_TOKEN = "local-demo-token"
+$headers = @{ Authorization = "Bearer $env:KOSTACON_RPC_TOKEN" }
+$body = @{ jsonrpc = "2.0"; id = 1; method = "generateblocks"; params = @(20, $addr) } | ConvertTo-Json
+Invoke-RestMethod -Uri http://127.0.0.1:18081/ -Method Post -ContentType application/json -Headers $headers -Body $body | Out-Null
+& $cli --home $home balance --node http://127.0.0.1:18081
 
-# Owner history as JSON or CSV.
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":4,"method":"gethistory","params":{"format":"csv"}}'
+# 4) Send to another wallet's address (here: a fresh subaddress of the same wallet).
+$to = (& $cli --home $home --json subaddress new | ConvertFrom-Json).address
+& $cli --home $home send --to $to --amount 5 --node http://127.0.0.1:18081 --yes
+$body = @{ jsonrpc = "2.0"; id = 2; method = "generateblocks"; params = @(1) } | ConvertTo-Json
+Invoke-RestMethod -Uri http://127.0.0.1:18081/ -Method Post -ContentType application/json -Headers $headers -Body $body | Out-Null
+& $cli --home $home balance --node http://127.0.0.1:18081
+
+# 5) Restore from the seed phrase into a new wallet name in the same (or another) data directory.
+& $cli --home $home import --name restored --mnemonic-file .\main.seed `
+    --start-height 0 --address-gap 20 --node http://127.0.0.1:18081
+& $cli --home $home balance --node http://127.0.0.1:18081
+& $cli --home $home history --node http://127.0.0.1:18081 --json
 ```
 
-Restoring starts at address index 1; call `getnewaddress` to re-allocate the
-subaddress indices you need. All wallet crypto domains remain `/v2` so v0.2.0
-BIP39 phrases derive the same addresses on the new chain; old coins do not
-carry over (new genesis). See [docs/MIGRATION.md](docs/MIGRATION.md).
+The restored wallet in the integration tests has the same balance and history
+as the original because the original used the same 20-address discovery gap.
+If you created more than 20 subaddresses before the backup, restore with a
+larger `--address-gap` (up to 500) or rescan after allocating addresses. A
+non-zero `--start-height` skips earlier blocks and is faster, but it must not be
+higher than the first block containing one of the wallet's outputs.
 
-### SPV client
+For the encrypted-backup cycle:
 
 ```powershell
-# Sync headers, verify an inclusion proof and view-scan a confirmed transaction.
-cargo run --offline -p kostacon-spv --example spv_sync -- `
-    --peer 127.0.0.1:18080 --txid <64-hex-txid> `
-    --mnemonic "<24 words>" --addresses 20
+$env:KOSTACON_BACKUP_PASSWORD = "separate-backup-passphrase-99!"
+& $cli --home $home backup --out .\main.kbackup --yes
+
+# Verify by restoring into a new name (checksum/version/wrong-password checks run first).
+& $cli --home $home import --name from-backup --backup-file .\main.kbackup
+
+# Full delete + restore (use --yes only after reading the warning):
+& $cli --home $home delete --name main --yes
+& $cli --home $home import --name main --backup-file .\main.kbackup
 ```
 
-The SPV client stores headers only, verifies PoW/difficulty/continuity and
-Merkle inclusion, validates transaction range proofs/commitments/key images,
-and scans outputs with view keys. It does **not** check CLSAG/ring existence,
-follow forks, or hide requested txids; see
-[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) §4.12.
+`backup` uses its own passphrase and does not store the wallet password. The
+`.kbackup` format (`kostacon-wallet-backup`, version 1) wraps the unchanged v3
+encrypted wallet with a SHA-256 checksum over the envelope. `import` verifies
+format, version and checksum before decrypting; wrong passwords and tampering
+leave existing files untouched.
 
-## Privacy model at a glance
+## Payment URI and QR
 
-* **Stealth outputs:** `P_i = s_i G + B` (main) or `+ D` (subaddress), where
-  `s_i = Hs(rA || i)`; no recipient address appears on chain. The recipient
-  uses the view key to recognize/decrypt and the spend key to spend.
-* **Subaddresses:** deterministic `(C, D, A)` `ksub1` addresses, spend key
-  `b + m`; no public link from a subaddress output to the main address without
-  the view key.
-* **CLSAG:** ring size 8..=16 (default 8), key image `I = x Hp(P)`, fresh
-  re-randomized input commitment; double spends are linkable/rejected in
-  mempool, blocks and SQLite state.
-* **Bulletproofs:** single-value 64-bit IPA (672 bytes per proof), not
-  Bulletproofs+ and not aggregated.
-* **Decoys:** gamma-weighted mature outputs, without replacement, excluding
-  all real inputs of the transaction.
-* **Amounts/fees:** Pedersen commitments plus encrypted amounts; the exact
-  fee is hidden, the fee tier is public.
-* **Confidential coinbase:** Schnorr equality proof binds the output to the
-  height's subsidy.
-* **Dandelion++:** epoch stem-peer reshuffling, per-hop `p_fluff = 0.1` by
-  default, stem then fluff diffusion, aggregate-only network logs.
-* **Tor (optional):** `.onion` peer transport via a local SOCKS5 proxy.
-* **RPC privacy:** chain RPCs and metrics never return plaintext amounts,
-  addresses or keys; wallet history/seed/admin methods are owner surfaces and
-  optionally mTLS-gated.
-
-Anonymity here is probabilistic and heuristic, not formally proven; see the
-threat model for residual analyses (gamma decoys, stem spies/eclipse,
-cover-traffic patterns, Tor correlation, fee tiers, SPV, etc.).
-
-## Testing and quality
-
-```powershell
-# Full default suite: unit + property + integration + deterministic fuzz replay.
-cargo test --offline --workspace --all-targets
-
-# Fuzz corpus replay and mutation only.
-cargo test --offline -p kostacon-node --test fuzz_corpus -- --nocapture
-
-# Feature suites.
-cargo test --offline -p kostacon-core --no-default-features --features pouw
-cargo test --offline -p kostacon-node --no-default-features --features pouw
-cargo test --offline -p kostacon-net --features tor
-cargo test --offline -p kostacon-rpc --features tls
-cargo test --offline -p kostacon-node --features tls --test tls_integration
-cargo test --offline -p kostacon-node --features cover_traffic --test v2_features
-
-# Formatting/lints (CI also runs these).
-cargo fmt --all -- --check
-cargo clippy --offline --workspace --all-targets --all-features -- -D warnings
-
-# v0.4.0 property/differential suites (fixed seed in CI).
-cargo test --offline -p kostacon-crypto --test hardening_properties --test differential
-cargo test --offline -p kostacon-core --test consensus_properties --test parser_properties
-cargo test --offline -p kostacon-wallet --test decoy_properties
-cargo test --offline -p kostacon-net --test parser_properties
-
-# Coverage (requires cargo-llvm-cov + llvm-tools-preview; CI enforces thresholds).
-cargo llvm-cov --workspace --all-features --branch --lcov --output-path target/lcov.info
-python scripts/check_coverage.py target/lcov.info
-
-# Nightly fuzz/mutation procedures (requires cargo-fuzz/cargo-mutants).
-python scripts/generate_fuzz_corpus.py --count 1000
-cargo mutants --package kostacon-crypto --all-features --output target/mutants-crypto
-python scripts/check_mutants.py target/mutants-crypto 80
+```text
+kostacon:<address>?amount=<KST>&token=kst&label=<name>&message=<text>
 ```
 
-Coverage highlights:
+* Address: canonical `kst1...` main address or `ksub1...` subaddress; the
+  checksum is validated.
+* `amount`: decimal KST, up to 8 fractional digits, greater than zero. Parsed
+  to atomic units; no floating point.
+* `token`: only `kst` (case-insensitive) in v0.5.0. Tokens are a v0.6.0+
+  protocol feature; other asset codes are rejected.
+* `label`/`message`: UTF-8, percent-encoded, maximum 100/500 characters;
+  control characters are rejected. Query keys are case-insensitive, duplicate
+  or unknown keys are rejected. There is no token, contract, NFT or governance
+  field.
+* Generator/parser: `kostacon_wallet_core::PaymentUri`; QR:
+  `kostacon_wallet_core::QrCode` (byte mode, EC level M, auto version 1–40,
+  UTF-8, local only). GUI draws the matrix on a canvas; TUI renders ANSI
+  half-blocks; both add the 4-module quiet zone.
 
-* property (`proptest`) tests for CLSAG, single-value Bulletproofs, Pedersen
-  commitments, stealth/subaddresses, key images, gamma decoys and the PoUW
-  matmul kernel;
-* protocol/crypto unit tests for generator/convention checks, proof
-  tampering/replay, identity/non-canonical rejection, ring sizes, BIP39 vectors
-  and wallet encryption;
-* SQLite schema v3, v2 migration, reorg rebuild, `pouw_root` persistence,
-  extended integrity and finality-halt persistence;
-* real loopback TCP/HTTP/SQLite: five-node Dandelion++ origin test, two-node
-  sync/mining/subaddress/double-spend/restart, SPV against a real full node,
-  TLS/admin mTLS RPC, wallet export/import/seed/history, cover traffic,
-  persistent finality halt across service restart;
-* deterministic fuzz replay/mutation of a v3 chain, private transaction,
-  coinbase, blocks, RPC formatter/parser and all v3 P2P frames including
-  `GetHeaders`, `Headers`, `GetTxProof`, `TxProof`;
-* coverage-guided cargo-fuzz targets in the separate `fuzz/` workspace, with a
-  deterministic corpus generator (1,000 seeds per target) and nightly
-  one-hour jobs.
+Try a URI in the GUI's Receive screen, or paste it into Send → "Apply URI" in
+the TUI; the CLI accepts `send --uri "kostacon:..."` (fills `--to`/`--amount`,
+detecting conflicts).
 
-The offline harness is deterministic mutation; the coverage-guided campaign
-runs in the nightly workflow (requires external crates/network). See
-[fuzz/README.md](fuzz/README.md) and [docs/TEST_PLAN.md](docs/TEST_PLAN.md).
+## RPC API v3 extension (backwards compatible)
 
-### Performance
+`RPC_API_VERSION` remains **3**. All existing methods, parameter forms, error
+shapes and admin gating are unchanged. The new methods are additive; the node's
+embedded wallet still exists, but new backup/seed helpers now go through
+`kostacon-wallet-core` formats and logic.
 
-Reproducible release-build benchmark and results:
+| Method | Params | Result |
+|--------|--------|--------|
+| `contacts_add` | `{name, address, note?}` or `[name, address, note?]` | Contact `{id, name, address, note, created_at}` |
+| `contacts_list` | `[]` | `{count, contacts: [...]}` |
+| `contacts_edit` | `{id, name?, address?, note?}` or `[id, name?, address?, note?]` | Updated contact |
+| `contacts_remove` | `[id]` or `{id}` | `{removed: true, contact: {...}}` |
+| `backup_export` | `[password]` or `{password}` | `{exported, format:"kostacon-wallet-backup", format_version:1, wallet_name:"kostacond", checksum, backup, warning}` where `backup` is the full JSON document string |
+| `backup_import` | `{backup, password}` or `[backup, password]` | `{imported, checksum_verified, format_version, address_count, restore_height, ring_size, has_mnemonic, note}` |
+| `seed_export` | `{password}` for encrypted wallets; `{confirmation:"SHOW_SEED"}` for plaintext dev wallets; positional forms too | `{exported:true, seed_hex, mnemonic?, restore_height, encrypted_wallet, warning}` |
 
-```powershell
-cargo build --offline --release -p kostacon-node --features pouw --example bench
-target\release\examples\bench.exe --engine pow --blocks 18 --validations 200
-target\release\examples\bench.exe --engine pouw --blocks 18 --validations 200
+Examples (local node, no token; add `Authorization: Bearer ...` if configured):
+
+```bash
+# Address book
+curl -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"contacts_add","params":{"name":"Alice","address":"kst1...","note":"rent"}}'
+curl -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"contacts_list","params":[]}'
+curl -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"contacts_remove","params":[1]}'
+
+# Checksummed backup (remember the passphrase; never put it in logs)
+curl -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":4,"method":"backup_export","params":{"password":"<backup-passphrase>"}}'
+curl -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":5,"method":"backup_import","params":{"backup":"<full .kbackup JSON string>","password":"<backup-passphrase>"}}'
+
+# Seed export: password-confirmed for encrypted nodes; SHOW_SEED for plaintext dev nodes
+curl -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":6,"method":"seed_export","params":{"password":"<node-wallet-password>"}}'
 ```
 
-On the recorded Windows workstation (Intel i3-12100, 8 logical CPUs, Rust
-1.99.1, release), median PoW raw mining was ~2.09 ms/header, PoUW raw mining
-~8.99 ms/header, node block-production cost ~38 ms (PoW) / ~50 ms (PoUW) at
-initial difficulty, and single-thread full confidential-transaction validation
-was ~30 tx/s for a 1-input/2-output ring-8 transaction. CPU was ~one core
-saturated; working set was about 6.4 MiB for the small-chain benchmark. These are
-single-host initial-difficulty measurements, not network TPS or mainnet
-capacity. Methodology, raw reports, caveats and limits are in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md) and [`docs/bench/`](docs/bench/).
+`backup_export`, `backup_import` and `seed_export` are in `ADMIN_METHODS` (bearer
+plus optional mTLS gate, like `exportwallet`/`importwallet`/`getseed`). Contacts
+are public metadata next to the node wallet (`contacts.json`) and do not require
+unlocking. The full method reference with auth, TLS, metrics and error codes is
+in [docs/RPC.md](docs/RPC.md).
 
-## Acceptance criteria (v0.3.0 baseline, still applicable)
+## Security model (summary)
 
-| # | Criterion | Where | Status |
-|---|-----------|-------|--------|
-| 1 | Gamma decoy selection with statistical tests | `wallet/src/decoy.rs`; decoy tests | Implemented/tested; heuristic |
-| 2 | CLSAG/Bulletproofs/Pedersen/stealth/subaddress reviewed + property tests | `crypto/src/*`, `crypto/tests/properties.rs` | Implemented/tested; **no external audit** |
-| 3 | Dandelion++ epochs + p_fluff + cover traffic + 5-node origin test | `net/src/network.rs`, `node/src/service.rs`; `v2_features` | Implemented/tested; cover traffic off by default |
-| 4 | Tor transport + mock/nodes test | `net/src/transport.rs`; `net/tests/network.rs` (`--features tor`) | Implemented/tested with mock Tor |
-| 5 | Real PoUW end-to-end + two-node sync | `core/src/consensus.rs`, `pouw_feature.rs` | Implemented/tested; testnet parameters, not Pearl |
-| 6 | Default wallet encryption, seed restore, export/import | `wallet/src/lib.rs`, node RPCs; wallet tests | Implemented/tested |
-| 7 | Persistent finality halt across restart | `node/src/service.rs`, SQLite; service tests | Implemented/tested |
-| 8 | SPV headers + proof + output recognition + full-node integration | `spv/src/lib.rs`, `spv/tests/integration.rs` | Implemented/tested; documented limits |
-| 9 | TLS RPC, rate limiting, expanded metrics | `rpc/src/lib.rs`, `rpc_backend.rs`; TLS/rate tests | Implemented/tested |
-| 10 | Schema v3 + v2 migration + extended integrity | `storage/src/lib.rs`, `sqlite.rs` | Implemented/tested (archival migration) |
-| 11 | Property/fuzz/load tests documented | test suites, `fuzz/`, `examples/bench.rs`, `docs/PERFORMANCE.md` | P/F/bench present; single-host load measured |
-| 12 | Audit package | `docs/AUDIT_PACKAGE.md` and linked docs | Package present; external audit not performed |
-| 13 | All tests/CI green | `.github/workflows/ci.yml` | Local default/feature suites pass; remote CI run not performed here |
+* Keys: BIP39 seed → wallet seed → view/spend keys; main/subaddress derivation
+  and transaction cryptography are unchanged. `wallet-core` never invents new
+  cryptographic operations.
+* At rest: v3 wallet files use Argon2id (m=64 MiB, t=3, p=4) + AES-256-GCM;
+  backups wrap that envelope with a separate Argon2id-derived key, SHA-256
+  checksum and version. Wallet files and CLI exports are written with mode 0600
+  on Unix.
+* In memory: unlocked session password is a `Zeroizing<String>` wrapper with
+  redacted `Debug`; it is dropped on lock/close/timeout. Seed export values are
+  zeroizing and redacted in `Debug`. Seed phrases are never logged, persisted in
+  settings/meta or put into QR/URI.
+* Confirmations: `SEND` for broadcast, `SHOW SEED` plus password re-entry for
+  seed disclosure, `BACKUP` for backup export, `DELETE` for deletion. The
+  GUI/TUI/CLI also have their own interactive confirmation flows.
+* Auto-lock: configurable seconds (default 300; 0 disables) checked before
+  operations; locked sessions cannot sync/send/export or allocate addresses.
+* Clipboard: address/seed/contact copy actions show a warning; seed export does
+  not auto-copy. Web copy uses an explicit click and never stores seed in
+  browser storage.
+* Node: new secret-bearing RPC methods are admin-gated. Old methods are not
+  changed. The daemon never logs seed/backup/password contents in the new code
+  paths.
 
-Full code and test traceability is in [docs/TRACEABILITY.md](docs/TRACEABILITY.md).
+Read [SECURITY.md](SECURITY.md) for seed storage, compromise response and
+operational guidance.
 
-### v0.4.0 acceptance criteria
+## Testing and CI
 
-| # | Criterion | Evidence / gate | Status |
-|---|---|---|---|
-| 1 | Coverage: line >= 90%, branch >= 85%, function >= 95%; crypto line >= 95%, branch >= 90% | `CI / coverage` + `scripts/check_coverage.py` | Workflow added; numeric result pending CI |
-| 2 | Mutation score >= 80% for crypto and core/consensus | `Nightly / mutation` + `scripts/check_mutants.py` | Workflow added; numeric result pending nightly |
-| 3 | >= 10 property tests per crypto/consensus/decoy/parser family | suites listed in `docs/TRACEABILITY.md` §4.1 | Implemented; local runs pass |
-| 4 | Fuzz: 0 crashes, >= 1 hour, >= 1000 seeds | `Nightly / fuzz` + `scripts/generate_fuzz_corpus.py` | Workflow added; campaign pending |
-| 5 | Differential: 100% agreement | `crypto/tests/differential.rs` | Local run passes |
-| 6 | Every invariant has positive + negative tests | `docs/TRACEABILITY.md` §4 | Implemented |
-| 7 | All found bugs fixed with regression tests | [CHANGELOG.md](CHANGELOG.md) | Three fixes + regression/CI checks |
-| 8 | CI green including nightly | `.github/workflows/{ci,nightly}.yml` | Remote runs not available in offline preparation |
-| 9 | Audit package updated | `TEST_PLAN`, `TRACEABILITY`, `INVARIANTS`, `THREAT_MODEL`, `AUDIT_PACKAGE`, `CHANGELOG` | Updated |
-| 10 | No new features; protocol/API unchanged | version/protocol constants + feature matrix | Protocol/API unchanged; software version 0.4.0 |
+* `wallet-core`: unit tests for security/zeroized Debug, auto-lock, forms,
+  password strength, contacts, backup tamper/version/wrong-password, URI and QR
+  reference vectors, Fluent catalogs; property tests for URI round-trip/token
+  rejection/QR determinism; integration tests on a funded deterministic chain
+  (create → receive → send → mine → restore; backup → delete → import; rescan
+  progress; auto-lock; contacts; loopback RPC client).
+* CLI: binary-level integration tests (real process, real temp data dirs,
+  loopback JSON-RPC test node) for the full lifecycle, backups, contacts,
+  settings, multi-wallet, weak passwords and unsafe seed/send confirmation
+  refusal.
+* TUI: headless renderer/key-handling tests and scenario tests with the same
+  `wallet-core` and `MemoryChain`.
+* GUI: server auth/Host/CSRF/limit/content-type unit tests and loopback API
+  integration tests against `MemoryChain` (wallet create, sync, QR, contacts,
+  settings, send, backup/seed export, lock), frontend asset checks.
+* RPC: `crates/kostacon-node/tests/ux_rpc.rs` covers new methods, admin list,
+  unchanged API version/old method shapes, tamper/version/password failures and
+  contacts persistence.
+* CI runs fmt, clippy (`-D warnings`), the existing feature/property matrix,
+  new `wallet-core --features test-support`, GUI and wallet-core tests, a
+  cross-platform build of all UX binaries on Ubuntu/macOS/Windows, the v0.4.0
+  security coverage gate for protocol/crypto/node/storage/SPV/low-level wallet
+  crates, and a separate **informational** UX coverage report (no threshold yet;
+  UI shells cannot dilute the security gate). Coverage/mutation/fuzz numeric
+  results remain CI artifacts and are not claimed from this offline environment.
+
+Local verification commands are listed in [Build, test and run](#build-test-and-run).
+In the offline preparation environment the final tree passed
+`cargo test --offline --locked --workspace --all-targets` with **336 passed and
+0 failed**, and workspace-wide `clippy -D warnings` and `cargo fmt --check`
+passed. Remote GitHub Actions runs and coverage/mutation/fuzz numbers are CI
+artifacts and are not claimed from this environment.
+See [docs/TEST_PLAN.md](docs/TEST_PLAN.md), [docs/TRACEABILITY.md](docs/TRACEABILITY.md)
+and [docs/INVARIANTS.md](docs/INVARIANTS.md) for the unchanged protocol test
+strategy and evidence.
+
+## Screenshots and demos
+
+| Asset | Description |
+|-------|-------------|
+| `docs/screenshots/gui-onboarding.png` | GUI onboarding: create/restore, password strength, seed warning |
+| `docs/screenshots/gui-onboarding-create.png` | GUI onboarding create form with password strength meter |
+| `docs/screenshots/gui-dashboard.png` | GUI dashboard: balances, sync status, recent transactions |
+| `docs/screenshots/gui-receive.png` | GUI Receive: address and locally generated QR |
+| `docs/screenshots/gui-send.png` | GUI Send: validation and review form |
+| `docs/screenshots/gui-history.png` | GUI History: filters, statuses and export actions |
+| `docs/screenshots/gui-contacts.png` | GUI address book |
+| `docs/screenshots/gui-settings-light-ru.png` | GUI Settings in light theme and Russian |
+| `docs/demo/tui-demo.gif` | TUI navigation demo (frames from `examples/demo_frames.rs`, rendered by `scripts/tui_frames_to_gif.py`; see [docs/DEMO.md](docs/DEMO.md)) |
+| `docs/demo/tui-dashboard.png` | Poster frame from the real headless TUI demo |
+
+The GUI screens are real captures of the loopback SPA rendered from the release
+binary with a temporary wallet, generated by the offline scripts in
+`scripts/`. If an asset is missing in a source checkout, run the demo script
+from [docs/DEMO.md](docs/DEMO.md) locally; assets are committed under `docs/`.
 
 ## Documentation
 
-* [Audit package index](docs/AUDIT_PACKAGE.md) — scope, claims/non-claims, review order, gap register.
-* [Architecture](docs/ARCHITECTURE.md) — components, changes, flows, trust boundaries.
-* [Protocol specification](docs/SPEC.md) — parameters, structures, cryptography, consensus, Dandelion++, P2P, SPV, storage, wallet.
-* [Threat model](docs/THREAT_MODEL.md) — assets, adversaries, attack catalogue, mitigations and residual risks.
-* [Invariants](docs/INVARIANTS.md) — invariant register, manual proofs, formal-tool gaps.
-* [Traceability](docs/TRACEABILITY.md) — requirements → implementation → tests.
-* [Test plan](docs/TEST_PLAN.md) — v0.4.0 strategy, gates, procedures and CI layout.
-* [Changelog](CHANGELOG.md) — v0.4.0 fixes with severity and regression tests.
-* [Migration](docs/MIGRATION.md) — v0.2.0 → v0.3.0 operator/wallet/storage/RPC migration.
-* [Testnet runbook](docs/TESTNET.md) — commands, scenarios, finality-halt recovery.
-* [Performance](docs/PERFORMANCE.md) — measurements, raw reports, caveats.
-* [RPC](docs/RPC.md) — API v3 methods, TLS/mTLS, rate limits, errors, endpoints, metrics.
-* [Fuzzing](fuzz/README.md) — corpus, replay/mutation, optional libFuzzer targets.
+* [USER_GUIDE.md](USER_GUIDE.md) — step-by-step create, receive, send, restore,
+  contacts, backup and security workflows for CLI, TUI and GUI.
+* [SECURITY.md](SECURITY.md) — seed/password storage, auto-lock, release UX
+  threat notes, what to do if a device or seed is compromised, and testnet
+  limitations.
+* [CHANGELOG.md](CHANGELOG.md) — v0.5.0 changes, security notes and verification.
+* [docs/RPC.md](docs/RPC.md) — full RPC API v3 reference including UX additions.
+* [docs/UX_ARCHITECTURE.md](docs/UX_ARCHITECTURE.md) — v0.5.0 layers, shared
+  traits/API, flows, threat boundaries and implementation phases.
+* [docs/DEMO.md](docs/DEMO.md) — how the real GUI screenshots and TUI GIF are
+  generated offline (and how to regenerate them).
+* [docs/TEST_PLAN.md](docs/TEST_PLAN.md), [docs/TRACEABILITY.md](docs/TRACEABILITY.md),
+  [docs/INVARIANTS.md](docs/INVARIANTS.md) — unchanged protocol test strategy and
+  v0.5.0 UX verification mapping.
+* [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md),
+  [docs/TESTNET.md](docs/TESTNET.md), [docs/MIGRATION.md](docs/MIGRATION.md) —
+  existing node/network/operator documentation (protocol still 0.3.0).
+* [docs/README_v0.4.0.md](docs/README_v0.4.0.md) — archived v0.4.0 README for
+  the previous release's feature matrix and quality gates.
 
-## Known limitations and out of scope (v0.3.0)
+## Out of scope for v0.5.0
 
-* **Not audited; not mainnet-ready.** Independent security audit of crypto,
-  consensus, wallet and networking is required before real value. Formal
-  proofs are manual only; Kani/Prusti were not run.
-* **Testnet-only PoUW.** 32×32 GF(2^31-1) matmul, 10 s target, 8 initial bits;
-  parameters may change in a future hard fork. It is not Pearl and has no
-  ML-training utility. No GPU/ASIC/BLAS/multithreaded miner is included or
-  benchmarked; portable scalar Rust is used.
-* **Anonymity is heuristic.** Gamma decoys with 10-block maturity, ring
-  defaults of 8, and cover traffic (off by default) do not prove anonymity;
-  temporal/chain-reaction/sybil attacks remain. The gamma model is not
-  calibrated to KoStacon's actual spend-age distribution. No post-quantum or
-  ZK-SNARK/STARK privacy.
-* **Dandelion++ simplified vs. research ideal:** epoch stem order is shuffled,
-  but there is no authenticated stem subgraph, per-hop randomized delay or
-  periodic fluff timeout; black-hole stem peers and timing correlation remain.
-  P2P is plaintext TCP by default. Network summaries are aggregate-only.
-* **Tor is optional and external:** feature `tor` uses a local SOCKS5 proxy
-  (system Tor/arti); no embedded Tor client, no onion announce option, mock
-  Tor only in CI. Tor does not defeat global passive correlation. I2P is not
-  implemented.
-* **SPV is weaker than a full node:** no CLSAG/ring existence/maturity or
-  cross-transaction key-image checks, no fork following or multi-peer header
-  selection, plain TCP, txid requests visible to the queried peer. The SPV
-  example uses the SHA-256 PoW engine; the library accepts either engine.
-* **Finality is depth-based, not cryptographic:** depth 12, halt is an
-  operator-controlled persistent flag; reset does not choose a safe branch
-  automatically. No checkpoints/signed finality. No UTXO pruning.
-* **RPC security is opt-in:** no TLS by default; bearer token + per-IP rate
-  limit, mTLS admin gate available. No per-method auth beyond the admin set,
-  CSRF/DNS-rebinding/global-CPU limits; RPC inputs and loopback trust matter.
-  Wallet balances are exposed via owner RPCs (and `getinfo`).
-* **Wallet residual risks:** keys/passwords in process memory, no zeroization/
-  secure element/auto-lock, direct (non-atomic) wallet save, no hardware
-  wallet; weak passwords remain brute-forceable. `--no-encryption` is unsafe.
-* **Storage:** schema v2 migration intentionally archives old chain tables and
-  requires a new v3 genesis/resync; old coins are not migrated. SQLite is
-  unencrypted public chain data. No automatic repair/backup; integrity checks
-  detect only checked classes.
-* **Fuzzing/CI:** deterministic offline corpus plus nightly coverage-guided
-  cargo-fuzz jobs (not run in the offline preparation environment); real-Tor
-  and multi-host/soak load are not in CI. The benchmark is single-workstation
-  initial difficulty.
-* **Deferred features:** ZK-SNARK/STARK, GUI, mobile clients, hardware
-  wallets, secure elements, checkpoints/signed finality, peer reputation/
-  banning, production fee market, Monero-compatible wire/Base58 formats,
-  Bulletproofs+ aggregation/batch verification, ring sizes > 16, P2P
-  encryption/authentication, full formal verification.
+* Tokens, smart contracts, NFTs, governance, exchange/rates integration — no
+  protocol changes here; planned for v0.6.0+ only.
+* Mobile client and hardware wallets — deferred.
+* Cloud sync, telemetry, analytics, external QR/URI services — deliberately not
+  implemented. The GUI/TUI/CLI make no network calls other than JSON-RPC to the
+  node URL you configure.
+* External audit of the UX release — not required because no new cryptographic
+  or consensus invariants were added; the code is tested and reviewed, and the
+  software remains testnet-only.
 
-Do not use v0.4.0 with real funds. For a testnet trial, follow
-[docs/TESTNET.md](docs/TESTNET.md) and report security findings through the
-project's private disclosure channel (none is configured in this repository;
-do not publish exploit details).
+## License
+
+MIT. See [LICENSE](LICENSE) and third-party notices (including the QR encoder
+port attribution) in `crates/kostacon-wallet-core/NOTICE.md`.

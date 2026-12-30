@@ -1,8 +1,10 @@
-# KoStacon JSON-RPC API v3
+# KoStacon JSON-RPC API v3 (v0.5.0)
 
-KoStacon v0.3.0 exposes a dependency-free HTTP/1.1 + JSON-RPC 2.0 server
-(optionally TLS via rustls). API version **3** is not source-compatible with
-v0.2.0 API v2; see `docs/MIGRATION.md`.
+KoStacon exposes a dependency-free HTTP/1.1 + JSON-RPC 2.0 server (optionally
+TLS via rustls). API version **3** is not source-compatible with v0.2.0 API v2;
+see `docs/MIGRATION.md`. **v0.5.0 keeps API version 3 and adds backwards-compatible
+UX methods** (`contacts_*`, `backup_export`, `backup_import`, `seed_export`).
+All v0.3.0/v0.4.0 methods, request forms and response shapes below remain valid.
 
 ## 1. Transport and endpoints
 
@@ -68,7 +70,9 @@ when it is smuggled into a batch; non-admin methods still work. Admin methods:
 | Method | Why admin |
 |--------|-----------|
 | `getseed` | Reveals seed/mnemonic |
+| `seed_export` | Reveals seed/mnemonic (v0.5.0 alias with an explicit `exported` flag and the same password/confirmation gate) |
 | `exportwallet`, `importwallet` | Exports/imports encrypted wallet material; replaces wallet |
+| `backup_export`, `backup_import` | Exports/imports checksummed encrypted backup material; import replaces the wallet |
 | `encryptwallet` | Changes wallet-at-rest encryption/password |
 | `restorewallet` | Replaces embedded wallet from mnemonic |
 | `resetfinalityhalt` | Clears the fail-closed safety halt |
@@ -95,6 +99,7 @@ request/version, `-32601` method not found, `-32602` invalid params,
 |------|---------|
 | `-32001` | Unauthorized (bearer/mTLS/admin) or missing/not-found resource in some helpers |
 | `-32029` | RPC rate limit exceeded (HTTP 429, `Retry-After`) |
+| `-32012` | Wallet/backup failure (wrong password, checksum/format error, refused confirmation, restoring an invalid backup) |
 | `-32000` | Validation/core error; message carries the explicit reason |
 
 Example error: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"..."}}`.
@@ -169,11 +174,80 @@ index 0 is the main address; index > 0 are subaddresses `(major=0, minor=i)`.
 | `importwallet` | `{backup, password}` or `[backup, password]` | Authenticates/decrypts, replaces embedded wallet, persists under current node mode; returns `{imported,address_count,restore_height,ring_size,has_mnemonic,note}`. Wrong password leaves current wallet unchanged |
 | `getseed` | `{password}` or `[password]` for encrypted-at-rest node; `{confirmation:"SHOW_SEED"}` for plaintext dev wallet | `{seed_hex, mnemonic?, restore_height, encrypted_wallet, warning}`. Requires constant-time proof of node wallet password; backup password does not work. Admin/mTLS-gated; never log |
 | `getsubaddresses` | `[]` | `[{index,address,major,minor,is_subaddress}]` for allocated addresses |
+| `backup_export` | `[backup_password]` or `{password}` | v0.5.0: checksummed `kostacon-wallet-backup` format (see §5.3.1) |
+| `backup_import` | `{backup, password}` or `[backup, password]` | v0.5.0: verify + decrypt a `.kbackup` document, replace the wallet; never changes state on failure |
+| `seed_export` | `{password}` (encrypted) / `{confirmation:"SHOW_SEED"}` (plaintext dev) | v0.5.0: password-confirmed seed disclosure; same security gate as `getseed`, adds `exported:true` |
+| `contacts_add` | `{name,address,note?}` or `[name,address,note?]` | v0.5.0: add an address-book entry (checksum validated, duplicate addresses rejected) |
+| `contacts_list` | `[]` | v0.5.0: `{count,contacts}` |
+| `contacts_edit` | `{id,name?,address?,note?}` or `[id,name?,address?,note?]` | v0.5.0: update supplied fields only |
+| `contacts_remove` | `[id]` or `{id}` | v0.5.0: `{removed:true,contact}` |
 | `resetfinalityhalt` | `{confirm:"RESET_FINALITY_HALT"}` or `[phrase]` | Clears in-memory + persisted halt, returns `{reset:true, was_halted, previous, note}`. Wrong phrase rejected and halt remains. Admin/mTLS-gated |
 
 `getseed` field is `seed_hex` in v0.3.0. `encrypted_wallet` reflects the file,
 not the backup password. On successful `getseed`, treat the response as a
 bearer secret.
+
+### 5.3.1 v0.5.0 UX additions (API stays v3)
+
+All additions are additive. Existing clients that do not call them are
+unaffected, and `help` still advertises `api_version: 3`; it now also lists a
+`v3_ux_additions` array.
+
+**Address book.** The node has one embedded wallet; its contacts file is
+`contacts.json` next to the node's `wallet.json`. Addresses are checked with the
+same `Address::decode`/checksum logic as `validateaddress`; names are 1–64
+characters, notes up to 256 characters. A duplicate address is rejected
+(`-32602`), as is a second contact using an address being edited onto another
+entry. A missing id is `-32001`. Contacts are public metadata and do not require
+the wallet password or mTLS, but normal bearer authentication still applies
+when configured.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"contacts_add",
+ "params":{"name":"Alice","address":"kst1...","note":"rent"}}
+```
+
+**`backup_export`.** Wraps the unchanged encrypted v3 wallet in a checksummed
+envelope:
+
+```json
+{
+  "exported": true,
+  "format": "kostacon-wallet-backup",
+  "format_version": 1,
+  "wallet_name": "kostacond",
+  "checksum": "<64 hex chars>",
+  "backup": "<full .kbackup JSON document as a string>",
+  "warning": "..."
+}
+```
+
+The checksum is SHA-256 over the format, version, creation time, wallet-name
+hint and encrypted wallet envelope. The backup passphrase is independent of the
+node's wallet-file password; it is not stored. It is Argon2id + AES-256-GCM via
+the same v3 wallet envelope, not a new cipher.
+
+**`backup_import`.** Accepts the full `.kbackup` document string, verifies
+format version, encrypted-wallet version, cipher/KDF and checksum, then decrypts
+before touching the current wallet. On success the embedded wallet is replaced
+and re-saved using the node's current wallet persistence mode (encrypted with the
+node password when configured, plaintext for explicit dev nodes). The backup
+passphrase is not adopted as the node wallet password. The legacy bare
+`exportwallet` envelope is **not** accepted here; use `importwallet` for that.
+Wrong password/tamper yields `-32012`, invalid params `-32602`.
+
+**`seed_export`.** Same secret-release policy as `getseed`:
+
+* encrypted-at-rest node: `{password}` must match the node wallet password
+  (constant-time comparison); a wrong/missing password is `-32012`;
+* plaintext dev node (no password configured): `{confirmation:"SHOW_SEED"}` is
+  required; a password alone cannot authorize disclosure;
+* response: `{exported:true, seed_hex, mnemonic?, restore_height,
+  encrypted_wallet, warning}`. The hex seed length is 64; mnemonics are only
+  present when the wallet was created/restored with BIP39.
+
+Never log or persist a successful response. `seed_export` is in
+`ADMIN_METHODS` and receives the same optional mTLS gate as `getseed`.
 
 ### 5.4 Mining helper
 

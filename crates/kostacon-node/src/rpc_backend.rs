@@ -34,6 +34,7 @@ use kostacon_crypto::range::RANGE_BITS;
 use kostacon_crypto::{Address, Commitment, RangeProof, RingSignature};
 use kostacon_rpc::{RpcBackend, RpcError, RPC_API_VERSION};
 use kostacon_wallet::WALLET_PLAINTEXT_WARNING;
+use kostacon_wallet_core::{ContactBook, ContactDraft, WalletError as UxError};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -64,6 +65,25 @@ fn map_core_error(err: CoreError) -> RpcError {
 
 fn not_found(msg: impl Into<String>) -> RpcError {
     RpcError::new(-32001, msg.into())
+}
+
+/// Map wallet-core UX errors onto JSON-RPC errors. Malformed contacts input is
+/// an invalid-params error; backup/confirmation/wallet failures use the
+/// existing wallet error code (-32012) so v3 clients can handle them uniformly.
+fn map_ux_error(err: UxError) -> RpcError {
+    match err {
+        UxError::InvalidInput(_) | UxError::Contact(_) => RpcError::invalid_params(err.to_string()),
+        _ => RpcError::new(-32012, err.to_string()),
+    }
+}
+
+fn string_param(params: &Value, key: &str) -> Option<String> {
+    match params {
+        Value::Object(obj) => obj.get(key).and_then(|v| v.as_str()).map(str::to_string),
+        Value::Array(arr) => arr.first().and_then(|v| v.as_str()).map(str::to_string),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn kst_string(atomic: u64) -> String {
@@ -860,6 +880,245 @@ impl NodeRpcBackend {
         }))
     }
 
+    // ------------------------------------------------------------------
+    // v0.5.0 UX additions (RPC API version stays 3)
+    // ------------------------------------------------------------------
+
+    fn contacts_path(&self) -> std::path::PathBuf {
+        // The node has one embedded wallet. Its address book lives next to the
+        // wallet file so every RPC/CLI/GUI process pointed at the same node
+        // shares one book. The directory is created by ContactBook on save.
+        self.service.wallet_path.with_file_name("contacts.json")
+    }
+
+    fn contacts_book(&self) -> Result<ContactBook, RpcError> {
+        ContactBook::open(self.contacts_path()).map_err(map_ux_error)
+    }
+
+    fn contact_draft_from_params(params: &Value) -> Result<ContactDraft, RpcError> {
+        let draft = match params {
+            Value::Object(obj) => ContactDraft {
+                name: obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("contacts_add: missing 'name'"))?
+                    .to_string(),
+                address: obj
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("contacts_add: missing 'address'"))?
+                    .to_string(),
+                note: obj
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            },
+            Value::Array(arr) => ContactDraft {
+                name: arr
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("contacts_add: missing name"))?
+                    .to_string(),
+                address: arr
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("contacts_add: missing address"))?
+                    .to_string(),
+                note: arr
+                    .get(2)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            },
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "contacts_add expects {name, address, note?} or [name, address, note?]",
+                ))
+            }
+        };
+        Ok(draft)
+    }
+
+    fn handle_contacts_add(&self, params: &Value) -> Result<Value, RpcError> {
+        let draft = Self::contact_draft_from_params(params)?;
+        let mut book = self.contacts_book()?;
+        let contact = book.add(&draft).map_err(map_ux_error)?;
+        serde_json::to_value(contact).map_err(|e| RpcError::server(e.to_string()))
+    }
+
+    fn handle_contacts_list(&self) -> Result<Value, RpcError> {
+        let book = self.contacts_book()?;
+        let contacts = book.contacts().to_vec();
+        Ok(json!({
+            "count": contacts.len(),
+            "contacts": contacts,
+        }))
+    }
+
+    fn handle_contacts_edit(&self, params: &Value) -> Result<Value, RpcError> {
+        let (id, name, address, note) = match params {
+            Value::Object(obj) => (
+                obj.get("id")
+                    .and_then(parse_u64_value)
+                    .ok_or_else(|| RpcError::invalid_params("contacts_edit: missing integer 'id'"))?,
+                obj.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                obj.get("address").and_then(|v| v.as_str()).map(str::to_string),
+                obj.get("note").and_then(|v| v.as_str()).map(str::to_string),
+            ),
+            Value::Array(arr) => (
+                arr.first()
+                    .and_then(parse_u64_value)
+                    .ok_or_else(|| RpcError::invalid_params("contacts_edit: missing integer id"))?,
+                arr.get(1).and_then(|v| v.as_str()).map(str::to_string),
+                arr.get(2).and_then(|v| v.as_str()).map(str::to_string),
+                arr.get(3).and_then(|v| v.as_str()).map(str::to_string),
+            ),
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "contacts_edit expects {id, name?, address?, note?} or [id, name?, address?, note?]",
+                ))
+            }
+        };
+        if name.is_none() && address.is_none() && note.is_none() {
+            return Err(RpcError::invalid_params(
+                "contacts_edit requires at least one of 'name', 'address', 'note'",
+            ));
+        }
+        let mut book = self.contacts_book()?;
+        let existing = book
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RpcError::new(-32001, format!("contact {id} not found")))?;
+        let draft = ContactDraft {
+            name: name.unwrap_or(existing.name),
+            address: address.unwrap_or(existing.address),
+            note: note.unwrap_or(existing.note),
+        };
+        let updated = book.edit(id, &draft).map_err(map_ux_error)?;
+        serde_json::to_value(updated).map_err(|e| RpcError::server(e.to_string()))
+    }
+
+    fn handle_contacts_remove(&self, params: &Value) -> Result<Value, RpcError> {
+        let id_value = match params {
+            Value::Array(arr) => arr.first(),
+            Value::Object(obj) => obj.get("id"),
+            other => Some(other),
+        }
+        .ok_or_else(|| RpcError::invalid_params("contacts_remove: missing 'id'"))?;
+        let id = parse_u64_value(id_value)
+            .ok_or_else(|| RpcError::invalid_params("contacts_remove: 'id' must be an integer"))?;
+        let mut book = self.contacts_book()?;
+        let removed = book
+            .remove(id)
+            .map_err(|e| RpcError::new(-32001, e.to_string()))?;
+        Ok(json!({"removed": true, "contact": removed}))
+    }
+
+    fn handle_backup_export(&self, params: &Value) -> Result<Value, RpcError> {
+        let password = string_param(params, "password")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RpcError::invalid_params("backup_export requires a backup password string")
+            })?;
+        let backup = self
+            .service
+            .wallet_export_backup(&password)
+            .map_err(map_core_error)?;
+        let info = kostacon_wallet_core::backup::peek_backup(&backup).map_err(map_ux_error)?;
+        Ok(json!({
+            "exported": true,
+            "format": info.format,
+            "format_version": info.format_version,
+            "wallet_name": info.wallet_name,
+            "checksum": info.checksum,
+            "backup": backup,
+            "warning": "the backup is encrypted with the supplied password and protected by a SHA-256 checksum; anyone holding the file and password can spend all wallet funds",
+        }))
+    }
+
+    fn handle_backup_import(&self, params: &Value) -> Result<Value, RpcError> {
+        let (backup, password) = match params {
+            Value::Object(obj) => (
+                obj.get("backup")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                obj.get("password")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ),
+            Value::Array(arr) => (
+                arr.first().and_then(|v| v.as_str()).map(str::to_string),
+                arr.get(1).and_then(|v| v.as_str()).map(str::to_string),
+            ),
+            _ => (None, None),
+        };
+        let backup = backup.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            RpcError::invalid_params("backup_import requires the backup document string")
+        })?;
+        let password = password.filter(|s| !s.is_empty()).ok_or_else(|| {
+            RpcError::invalid_params("backup_import requires the backup password")
+        })?;
+        let info = self
+            .service
+            .wallet_import_backup(&backup, &password)
+            .map_err(map_core_error)?;
+        Ok(json!({
+            "imported": true,
+            "format_version": kostacon_wallet_core::BACKUP_FORMAT_VERSION,
+            "checksum_verified": true,
+            "address_count": info.address_count,
+            "restore_height": info.restore_height,
+            "ring_size": info.ring_size,
+            "has_mnemonic": info.has_mnemonic,
+            "note": "embedded wallet replaced from a checksummed backup and re-saved with the node's current wallet persistence mode; old wallet is not recoverable unless exported separately",
+        }))
+    }
+
+    fn handle_seed_export(&self, params: &Value) -> Result<Value, RpcError> {
+        let (password, confirmation) = match params {
+            Value::Object(obj) => (
+                obj.get("password")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                obj.get("confirmation")
+                    .or_else(|| obj.get("confirm"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ),
+            Value::Array(arr) => (
+                arr.first()
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                arr.get(1).and_then(|v| v.as_str()).map(str::to_string),
+            ),
+            Value::String(s) if !s.is_empty() => (Some(s.clone()), None),
+            _ => (None, None),
+        };
+        if password.is_none() && confirmation.is_none() {
+            return Err(RpcError::invalid_params(
+                "seed_export requires {password} for an encrypted node wallet, or {confirmation:\"SHOW_SEED\"} for a plaintext development wallet",
+            ));
+        }
+        let reveal = self
+            .service
+            .wallet_reveal_seed(password.as_deref(), confirmation.as_deref())
+            .map_err(map_core_error)?;
+        let mut obj =
+            match serde_json::to_value(&reveal).map_err(|e| RpcError::server(e.to_string()))? {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+        obj.insert("exported".into(), json!(true));
+        obj.insert(
+            "warning".into(),
+            json!("the seed/mnemonic is a bearer secret: anyone who obtains it can spend all funds; never share, log, photograph or paste it into a website"),
+        );
+        Ok(Value::Object(obj))
+    }
+
     fn handle_generateblocks(&self, params: &Value) -> Result<Value, RpcError> {
         let (count_value, address_value) = match params {
             Value::Object(obj) => {
@@ -1453,9 +1712,13 @@ impl NodeRpcBackend {
                 "exportwallet", "importwallet", "getseed", "getsubaddresses",
                 "gethistory", "restorewallet", "getfinalityhalt", "resetfinalityhalt"
             ],
+            "v3_ux_additions": [
+                "contacts_add", "contacts_list", "contacts_edit", "contacts_remove",
+                "backup_export", "backup_import", "seed_export"
+            ],
             "units": "amounts are atomic u64; 1 KST = 100000000 atomic",
             "privacy": "on-chain RPC responses never include plaintext amounts, addresses, or keys",
-            "security": "getseed requires password confirmation; resetfinalityhalt requires the confirmation phrase; protect POST / with KOSTACOND_RPC_TOKEN and TLS",
+            "security": "getseed/seed_export require password confirmation (or SHOW_SEED for plaintext dev wallets); backup_export/backup_import/seed_export are admin + mTLS-gated like exportwallet/importwallet/getseed; protect POST / with KOSTACOND_RPC_TOKEN and TLS",
         })
     }
 }
@@ -1497,6 +1760,13 @@ impl RpcBackend for NodeRpcBackend {
                 Ok(rpc_format::header_json(&block.header))
             }
             "getrawtransaction" => self.handle_getrawtransaction(&params),
+            "contacts_add" => self.handle_contacts_add(&params),
+            "contacts_list" => self.handle_contacts_list(),
+            "contacts_edit" => self.handle_contacts_edit(&params),
+            "contacts_remove" => self.handle_contacts_remove(&params),
+            "backup_export" => self.handle_backup_export(&params),
+            "backup_import" => self.handle_backup_import(&params),
+            "seed_export" => self.handle_seed_export(&params),
             "sendrawtransaction" => {
                 let first = match &params {
                     Value::Array(a) => a

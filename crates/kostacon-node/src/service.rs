@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const AGENT: &str = "kostacond/0.4.0";
+pub const AGENT: &str = "kostacond/0.5.0";
 pub const SYNC_BATCH: u32 = 64;
 /// Confirmation phrase required by `resetfinalityhalt` and
 /// [`NodeService::reset_finality_halt`]. Operators must type it explicitly
@@ -1507,6 +1507,65 @@ impl NodeService {
             .lock()
             .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
         w.encrypt_json(password)
+    }
+
+    /// v0.5.0 UX addition: export a checksummed `kostacon-wallet-backup`
+    /// envelope around the unchanged v3 encrypted wallet. This is the
+    /// RPC v3 `backup_export` format; `exportwallet` keeps returning the bare
+    /// encrypted wallet so existing clients are unaffected.
+    pub fn wallet_export_backup(&self, backup_password: &str) -> Result<String, CoreError> {
+        if backup_password.is_empty() {
+            return Err(CoreError::Wallet(
+                "backup_export password must not be empty".into(),
+            ));
+        }
+        let w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        let file = kostacon_wallet_core::backup::build_backup(
+            &w,
+            "kostacond",
+            backup_password,
+            kostacon_wallet_core::unix_now(),
+        )
+        .map_err(|e| CoreError::Wallet(format!("backup_export: {e}")))?;
+        serde_json::to_string_pretty(&file)
+            .map_err(|e| CoreError::Wallet(format!("backup_export: {e}")))
+    }
+
+    /// v0.5.0 UX addition: verify, decrypt and install a checksummed backup
+    /// produced by [`NodeService::wallet_export_backup`]. The backup passphrase
+    /// is independent from the node's wallet-file password; the restored wallet
+    /// is re-saved using the node's current persistence mode. A malformed,
+    /// tampered or wrong-passphrase backup leaves the current wallet untouched.
+    pub fn wallet_import_backup(
+        &self,
+        backup_document: &str,
+        backup_password: &str,
+    ) -> Result<WalletImportInfo, CoreError> {
+        let (restored, info) =
+            kostacon_wallet_core::backup::open_backup(backup_document, backup_password)
+                .map_err(|e| CoreError::Wallet(format!("backup_import: {e}")))?;
+        let result = WalletImportInfo {
+            address_count: restored.next_index(),
+            restore_height: restored.restore_height(),
+            ring_size: restored.ring_size(),
+            has_mnemonic: restored.has_mnemonic(),
+        };
+        if result.address_count == 0 {
+            return Err(CoreError::Wallet(format!(
+                "backup_import: backup '{}' contains no allocated address; restore it from its seed phrase and allocate an address first",
+                info.wallet_name
+            )));
+        }
+        let mut w = self
+            .wallet
+            .lock()
+            .map_err(|_| CoreError::Wallet("wallet mutex poisoned".into()))?;
+        *w = restored;
+        self.save_wallet(&w)?;
+        Ok(result)
     }
 
     /// Replace the embedded wallet with one restored from an encrypted backup

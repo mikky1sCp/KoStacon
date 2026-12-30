@@ -91,7 +91,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// User agent advertised by the SPV client in the P2P `Version` handshake.
-pub const SPV_AGENT: &str = "kostacon-spv/0.4.0";
+pub const SPV_AGENT: &str = "kostacon-spv/0.5.0";
 /// Maximum headers requested per `GetHeaders` round.
 pub const SPV_HEADER_BATCH: u32 = 64;
 /// Default socket read timeout.

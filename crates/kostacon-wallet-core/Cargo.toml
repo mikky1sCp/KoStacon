@@ -1,0 +1,36 @@
+[package]
+name = "kostacon-wallet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared local wallet engine for KoStacon CLI, TUI, GUI and RPC UX layers (v0.5.0)"
+
+[lib]
+name = "kostacon_wallet_core"
+path = "src/lib.rs"
+
+[features]
+default = ["tls"]
+# HTTPS JSON-RPC client for chain sync (rustls).
+tls = ["kostacon-rpc/tls"]
+# Deterministic in-memory chain used by integration tests of all frontends.
+test-support = ["dep:kostacon-test-utils"]
+
+[dependencies]
+kostacon-core = { path = "../kostacon-core" }
+kostacon-crypto = { path = "../kostacon-crypto" }
+kostacon-wallet = { path = "../kostacon-wallet" }
+kostacon-rpc = { path = "../kostacon-rpc", default-features = false }
+kostacon-test-utils = { path = "../kostacon-test-utils", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize = { version = "=1.9.2", features = ["derive"] }
+fluent-bundle = "=0.16.0"
+unic-langid = "=0.9.6"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+proptest.workspace = true
+kostacon-test-utils = { path = "../kostacon-test-utils" }

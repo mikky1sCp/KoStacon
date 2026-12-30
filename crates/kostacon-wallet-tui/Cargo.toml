@@ -1,0 +1,25 @@
+[package]
+name = "kostacon-wallet-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KoStacon Wallet TUI — dependency-light terminal interface on the shared wallet-core"
+
+[lib]
+name = "kostacon_wallet_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kostacon-wallet-tui"
+path = "src/main.rs"
+
+[dependencies]
+kostacon-wallet-core = { path = "../kostacon-wallet-core" }
+console = "=0.16.8"
+serde_json.workspace = true
+zeroize = { version = "=1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+kostacon-wallet-core = { path = "../kostacon-wallet-core", features = ["test-support"] }
+kostacon-core = { path = "../kostacon-core" }

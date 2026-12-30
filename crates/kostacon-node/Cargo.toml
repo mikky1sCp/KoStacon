@@ -17,6 +17,7 @@ kostacon-core = { path = "../kostacon-core" }
 kostacon-crypto = { path = "../kostacon-crypto" }
 kostacon-storage = { path = "../kostacon-storage" }
 kostacon-wallet = { path = "../kostacon-wallet" }
+kostacon-wallet-core = { path = "../kostacon-wallet-core" }
 kostacon-net = { path = "../kostacon-net" }
 kostacon-rpc = { path = "../kostacon-rpc" }
 kostacon-spv = { path = "../kostacon-spv" }

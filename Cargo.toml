@@ -10,10 +10,14 @@ members = [
   "crates/kostacon-spv",
   "crates/kostacon-node",
   "crates/kostacon-test-utils",
+  "crates/kostacon-wallet-core",
+  "crates/kostacon-wallet-cli",
+  "crates/kostacon-wallet-tui",
+  "crates/kostacon-wallet-gui",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 
