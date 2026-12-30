@@ -69,28 +69,41 @@ def sha256_file(path: Path) -> str:
 
 
 def build_binaries(target: str) -> None:
-    cmd = [
-        "cargo",
-        "build",
-        "--release",
-        "--locked",
-        "--target",
-        target,
-        "-p",
-        "kostacon-node",
-        "--bin",
-        "kostacond",
-        "-p",
-        "kostacon-devnet",
-        "-p",
-        "kostacon-wallet-cli",
-        "-p",
-        "kostacon-wallet-tui",
-        "-p",
-        "kostacon-wallet-gui",
+    # `--bin kostacond` restricts the whole invocation to that one binary, so
+    # the node must be built separately from the devnet and wallet binaries.
+    commands = [
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--target",
+            target,
+            "-p",
+            "kostacon-node",
+            "--bin",
+            "kostacond",
+        ],
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--target",
+            target,
+            "-p",
+            "kostacon-devnet",
+            "-p",
+            "kostacon-wallet-cli",
+            "-p",
+            "kostacon-wallet-tui",
+            "-p",
+            "kostacon-wallet-gui",
+        ],
     ]
-    print("+", " ".join(cmd))
-    subprocess.run(cmd, cwd=ROOT, check=True)
+    for cmd in commands:
+        print("+", " ".join(cmd))
+        subprocess.run(cmd, cwd=ROOT, check=True)
 
 
 def stage_files(stage: Path, target: str, bin_dir: Path, version: str) -> list[str]:

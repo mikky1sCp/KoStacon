@@ -8,7 +8,7 @@
 # host against the published node RPC port.
 FROM rust:bookworm AS builder
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock genesis.json ./
 COPY crates ./crates
 RUN cargo build --locked --release \
     -p kostacon-wallet-cli \
