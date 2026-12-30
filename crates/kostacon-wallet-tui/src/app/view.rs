@@ -1185,6 +1185,13 @@ impl App {
                 let help = self.t(help_key);
                 body.text(&help, palette);
                 body.blank();
+                let node_choice = if self.onboarding.start_devnet {
+                    self.t("onboarding.local_devnet_on")
+                } else {
+                    self.t("onboarding.local_devnet_off")
+                };
+                body.text(&node_choice, palette);
+                body.blank();
                 let seed_intro = self.t("onboarding.seed_intro");
                 body.warning(&seed_intro, palette);
             }

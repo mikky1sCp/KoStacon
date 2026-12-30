@@ -1,4 +1,4 @@
-//! KoStacon Wallet CLI (v0.5.0): command-line and REPL frontend on top of the
+//! KoStacon Wallet CLI (v0.5.1): command-line and REPL frontend on top of the
 //! shared `kostacon-wallet-core` crate.
 //!
 //! * Non-interactive commands are scriptable and support `--json`, environment

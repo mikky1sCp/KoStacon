@@ -83,6 +83,7 @@
   function freshSend() { return { stage: 'form', address: '', amount: '', fee: '', uri: '', confirm: '', errors: {}, formError: null, busy: false, quote: null, receipt: null }; }
   function freshPrefs() { return { theme: 'dark', language: 'en', autolock_secs: String(DEFAULT_AUTOLOCK), color: true, errors: {}, formError: null, busy: false }; }
   function freshNode() { return { url: '', error: null, busy: false, testBusy: false, test: null }; }
+  function freshDevnet() { return { checked: false, reachable: null, busy: false, started: false, error: null, data: null }; }
   function freshPw() { return { current: '', next: '', next2: '', errors: {}, formError: null, busy: false }; }
   function freshSeedForm() { return { password: '', confirm: '', errors: {}, formError: null, busy: false }; }
   function freshBackupForm() { return { password: '', password2: '', errors: {}, formError: null, busy: false }; }
@@ -119,6 +120,7 @@
     lock: freshLock(),
     prefs: freshPrefs(),
     node: freshNode(),
+    devnet: freshDevnet(),
     pw: freshPw(),
     seedForm: freshSeedForm(),
     seed: null,
@@ -192,11 +194,12 @@
   /* ------------------------------------------------------------------ */
 
   class ApiFailure extends Error {
-    constructor(status, code, message, field) {
+    constructor(status, code, message, field, hint) {
       super(message || code || ('HTTP ' + status));
       this.status = status;
       this.code = code || 'error';
       this.field = field || null;
+      this.hint = hint || null;
     }
   }
 
@@ -219,7 +222,7 @@
     try { payload = await response.json(); } catch (parseError) { payload = null; }
     if (!response.ok || !payload || payload.ok !== true) {
       const info = (payload && payload.error) || {};
-      throw new ApiFailure(response.status, info.code || ('http_' + response.status), info.message || ('HTTP ' + response.status), info.field || null);
+      throw new ApiFailure(response.status, info.code || ('http_' + response.status), info.message || ('HTTP ' + response.status), info.field || null, info.hint || null);
     }
     return payload.data;
   }
@@ -263,8 +266,11 @@
       invalid_autolock: 'settings.autolock_help'
     };
     const key = map[code];
-    if (key) return t(key);
-    return failure.message || t('common.error');
+    const base = key ? t(key) : (failure.message || t('common.error'));
+    // v0.5.1: the server attaches a concrete next step (for example start
+    // kostacon-devnet or check your password) to humanized wallet errors.
+    if (failure.hint && base.indexOf(failure.hint) === -1) return base + ' ' + failure.hint;
+    return base;
   }
 
   /* Server advisories from password_strength() are English; translate the
@@ -838,6 +844,7 @@
       app.onboard = freshOnboard();
       app.seedGate = freshSeedGate();
       render();
+      await sendDevnetFaucetIfStarted();
     } catch (failure) {
       onboard.busy = false;
       if (handleAuthError(failure)) return;
@@ -879,6 +886,7 @@
       if (app.pendingBackup && app.pendingBackup !== data.state.active_wallet) clearPendingBackup();
       navigate('dashboard');
       toast(t('wallet.restored'), 'success');
+      await sendDevnetFaucetIfStarted();
     } catch (failure) {
       onboard.busy = false;
       if (handleAuthError(failure)) return;
@@ -913,6 +921,7 @@
       if (app.pendingBackup && app.pendingBackup !== data.state.active_wallet) clearPendingBackup();
       navigate('dashboard');
       toast(t('backup.restored'), 'success');
+      await sendDevnetFaucetIfStarted();
     } catch (failure) {
       onboard.busy = false;
       if (handleAuthError(failure)) return;
@@ -1487,7 +1496,13 @@
   }
 
   function afterRender() {
-    if (app.onboarding) { updateStrengthUI(); return; }
+    if (app.onboarding) {
+      updateStrengthUI();
+      if (app.onboarding === 'welcome' && !app.devnet.checked && !app.devnet.busy && !app.devnet.reachable) {
+        checkNodeForOnboarding();
+      }
+      return;
+    }
     if (app.state && app.state.unlocked && !(app.pendingBackup && app.pendingBackup === app.state.active_wallet)) {
       if (app.screen === 'receive' && app.receive.qr) drawQr(app.receive.qr);
       if (app.screen === 'settings') updateStrengthUI();
@@ -1516,6 +1531,22 @@
     return '<button type="button" class="btn btn-ghost back-btn" data-action="onboarding-back">' + icon('chevronLeft') + e('common.back') + '</button>';
   }
 
+  function devnetOnboardingBanner() {
+    const d = app.devnet;
+    if (d.error) {
+      return '<div class="alert alert-warn">' + icon('alert') + '<div><strong>' + e('onboarding.devnet_error') + '</strong><p>' + esc(d.error) + '</p>' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-action="onboarding-devnet"' + (d.busy ? ' disabled' : '') + '>' + (d.busy ? '<span class="spinner spinner-sm"></span>' : '') + e('onboarding.devnet_retry') + '</button></div></div>';
+    }
+    if (d.reachable === false && !d.busy) {
+      return '<div class="card devnet-card"><h2>' + e('onboarding.devnet_title') + '</h2><p>' + e('onboarding.devnet_help') + '</p>' +
+        '<button type="button" class="btn btn-primary" data-action="onboarding-devnet">' + icon('play') + e('onboarding.devnet_button') + '</button></div>';
+    }
+    if (d.busy) {
+      return '<div class="card devnet-card"><span class="spinner spinner-sm"></span> ' + e('onboarding.devnet_starting') + '</div>';
+    }
+    return '';
+  }
+
   function renderOnboardingWelcome() {
     const hasWallets = app.state && app.state.wallets && app.state.wallets.length > 0;
     const option = (mode, ico, titleKey, helpKey) =>
@@ -1527,6 +1558,7 @@
       '<div class="hero">' + logo('logo-lg') +
       '<h1>' + e('onboarding.welcome') + '</h1><p>' + e('onboarding.subtitle') + '</p>' +
       '<span class="pill pill-warn">' + e('app.testnet') + '</span></div>' +
+      devnetOnboardingBanner() +
       '<div class="option-grid">' +
       option('create', 'plus', 'onboarding.create', 'onboarding.create_help') +
       option('restore', 'key', 'onboarding.restore', 'onboarding.restore_help') +
@@ -1535,6 +1567,50 @@
       (hasWallets ? '<div class="center-actions"><button type="button" class="btn btn-secondary" data-action="onboarding-back">' + icon('chevronLeft') + e('wallet.select') + '</button></div>' : '') +
       '<p class="auth-foot">' + icon('shield') + '<span>' + e('web.local_only') + '</span></p>' +
       '</div></div>';
+  }
+
+  async function checkNodeForOnboarding() {
+    if (app.devnet.checked || app.devnet.busy) return;
+    app.devnet.checked = true;
+    try {
+      const data = await api('/api/node/test', { method: 'POST', body: {} });
+      app.devnet.reachable = !!data.reachable;
+    } catch (failure) {
+      app.devnet.reachable = false;
+    }
+    if (app.onboarding === 'welcome') render();
+  }
+
+  async function startLocalDevnetFromOnboarding() {
+    const d = app.devnet;
+    if (d.busy) return;
+    d.busy = true;
+    d.error = null;
+    render();
+    try {
+      const data = await api('/api/devnet/up', { method: 'POST', body: {} });
+      d.data = data;
+      d.started = true;
+      d.reachable = true;
+      d.checked = true;
+      d.busy = false;
+      try { const state = await api('/api/state'); setState(state); } catch (ignored) { /* state refreshes on next action */ }
+      toast(t('onboarding.devnet_started'), 'success');
+    } catch (failure) {
+      d.busy = false;
+      d.error = friendlyError(failure, 'node');
+    }
+    if (app.onboarding === 'welcome') render();
+  }
+
+  async function sendDevnetFaucetIfStarted() {
+    if (!app.devnet.started) return;
+    try {
+      await api('/api/devnet/faucet', { method: 'POST', body: { amount: '10' } });
+      toast(t('onboarding.devnet_faucet_sent'), 'success');
+    } catch (failure) {
+      try { toast(friendlyError(failure, 'node'), 'error'); } catch (ignored) { /* ignore */ }
+    }
   }
 
   function renderOnboardingCreate() {
@@ -2323,6 +2399,9 @@
       }
       case 'onboarding-back':
         backOnboarding();
+        break;
+      case 'onboarding-devnet':
+        await startLocalDevnetFromOnboarding();
         break;
       case 'toggle-pw':
         togglePassword(target.dataset.target);

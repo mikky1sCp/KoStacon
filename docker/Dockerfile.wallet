@@ -1,0 +1,32 @@
+# KoStacon wallet tools image (testnet only).
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.wallet -t kostacon/kostacon-wallet:0.5.1 .
+#
+# Contains the CLI, TUI, local GUI, the one-command devnet helper and the
+# diagnostics binary. The GUI binds loopback inside the container; use the
+# CLI/TUI via `docker compose exec wallet ...`, or run the GUI natively on the
+# host against the published node RPC port.
+FROM rust:bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --locked --release \
+    -p kostacon-wallet-cli \
+    -p kostacon-wallet-tui \
+    -p kostacon-wallet-gui \
+    -p kostacon-devnet
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 kostacon
+COPY --from=builder /src/target/release/kostacon-wallet-cli /usr/local/bin/
+COPY --from=builder /src/target/release/kostacon-wallet-tui /usr/local/bin/
+COPY --from=builder /src/target/release/kostacon-wallet-gui /usr/local/bin/
+COPY --from=builder /src/target/release/kostacon-devnet /usr/local/bin/
+COPY --from=builder /src/target/release/kostacon-doctor /usr/local/bin/
+USER kostacon
+VOLUME ["/wallet"]
+ENV KOSTACON_HOME=/wallet
+ENTRYPOINT ["kostacon-wallet-cli"]

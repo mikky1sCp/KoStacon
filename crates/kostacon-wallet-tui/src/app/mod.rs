@@ -200,6 +200,10 @@ struct OnboardingState {
     ack: TextField,
     restore: Form,
     import: Form,
+    /// v0.5.1 onboarding choice: start a local devnet after creating the
+    /// wallet instead of connecting to an existing node. Off by default so
+    /// headless tests and existing-node users are unaffected; `d` toggles it.
+    start_devnet: bool,
 }
 
 impl OnboardingState {
@@ -245,6 +249,7 @@ impl OnboardingState {
                 TextField::new("onboarding.password", true).max_chars(MAX_PASSWORD_LEN),
                 TextField::new("onboarding.password_confirm", true).max_chars(MAX_PASSWORD_LEN),
             ]),
+            start_devnet: false,
         }
     }
 }
@@ -786,12 +791,13 @@ impl App {
                 self.set_status(StatusKind::Success, msg);
             }
             Err(err) => {
-                let detail = sanitize(&err.to_string());
-                self.last_error = Some(detail);
+                let human = kostacon_wallet_core::humanize_error(&err);
+                self.last_error = Some(sanitize(&human.render()));
                 let msg = format!(
-                    "{} · {}",
+                    "{} · {} {}",
                     self.t("node.offline"),
-                    self.t("node.not_running")
+                    human.title,
+                    human.hint
                 );
                 self.set_status(StatusKind::Error, msg);
             }
@@ -881,7 +887,44 @@ impl App {
         }
     }
 
+    /// Start the one-command local devnet for the freshly created wallet when
+    /// the user chose it on the onboarding welcome screen. Best effort: a
+    /// failure leaves the wallet usable with the configured node URL.
+    fn maybe_start_local_devnet(&mut self) {
+        let enabled = self.onboarding.start_devnet;
+        self.onboarding.start_devnet = false;
+        if !enabled || !self.options.rpc_rebuild_enabled {
+            return;
+        }
+        let Ok(address) = self.mgr.current_address() else {
+            return;
+        };
+        let dir = kostacon_devnet::default_devnet_dir();
+        match kostacon_devnet::ensure_local_node(
+            &dir,
+            "127.0.0.1:18080",
+            "127.0.0.1:18081",
+            None,
+            Some(&address.address),
+            20,
+        ) {
+            Ok(info) => {
+                let _ = self.set_node_url(&info.rpc_url);
+                let msg = format!(
+                    "Local devnet started: {} (height {}). Faucet: kostacon-devnet faucet {}",
+                    info.rpc_url, info.height, info.address
+                );
+                self.set_status(StatusKind::Success, msg);
+            }
+            Err(err) => {
+                let hint = kostacon_wallet_core::humanize_message(&err.to_string());
+                self.last_error = Some(sanitize(&hint.render()));
+            }
+        }
+    }
+
     fn enter_dashboard_with(&mut self, status_key: &str) {
+        self.maybe_start_local_devnet();
         self.onboarding.step = OnboardingStep::Welcome;
         self.onboarding.revealed = None;
         self.onboarding.create.clear_all();

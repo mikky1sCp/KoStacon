@@ -4,7 +4,156 @@ All notable changes to KoStacon are recorded here. Severity uses
 Critical / High / Medium / Low. "Test" names are Rust test functions or CI
 checks that fail if the regression returns.
 
-## [0.5.0] — 2026-12-30 — Wallet & UX Release
+## [0.5.1] - 2026-12-30 - Distribution & UX Release
+
+No protocol, transaction/block format, cryptography, P2P wire, storage schema,
+wallet-file format, existing RPC method or consensus change.
+`PROTOCOL_VERSION` remains `0.3.0`, P2P protocol 3, RPC API version 3, schema
+`"3"` and wallet file v3. The software version is `0.5.1`; the daemon agent
+string is `kostacond/0.5.1` and the SPV agent string `kostacon-spv/0.5.1`.
+This remains a **testnet-only** release and is not audited for real funds.
+
+### Added
+
+* **`kostacon-devnet` crate and binary** - one-command local test network:
+  * `up` spawns `kostacond` on loopback (`127.0.0.1:18080` P2P,
+    `127.0.0.1:18081` RPC) with a throwaway encrypted wallet, mines 20 blocks
+    (configurable), prints the wallet home, address, seed phrase once (never
+    persisted) and next steps; idempotent while the node is healthy; supports
+    `--blocks`, `--listen`, `--rpc`, `--dir`, `--node-bin`, `--node-url`,
+    `--mine-to`, `--wallet-name` and `--json`.
+  * `faucet` sends test KST from the devnet wallet and mines 10 confirmation
+    blocks so the recipient can spend immediately.
+  * `status` reports running state, node version, height, peers, address and
+    synced wallet balance.
+  * `down` asks for confirmation (or `--yes`), stops only the spawned node,
+    removes only devnet-owned paths, refuses directories without a
+    `devnet.json` marker, and offers `--keep-data`.
+  * State lives under `$KOSTACON_HOME/devnet` (default `~/.kostacon/devnet`);
+    `password.txt` holds the public throwaway devnet password (mode `0600` on
+    Unix); `devnet.json` never contains the seed.
+  * End-to-end integration test covers `up` -> second idempotent `up` -> seed
+    non-persistence -> wallet create -> `faucet` -> user send -> `status` ->
+    restart/restore check -> `down` cleanup.
+* **`kostacon-doctor` binary** - diagnostics for node reachability, node vs
+  wallet tool version, protocol/RPC API match, chain height, peers, wallet data
+  directory/settings, and local devnet state. Prints `[OK]/[WARN]/[FAIL]/[SKIP]`
+  lines, a recommendations list and `--json`; exit code 1 when any check fails
+  (warnings exit 0). Unit tests cover aggregation, failure dominance and
+  friendly unreachable-node output.
+* **Human-readable error layer** - `kostacon_wallet_core::humanize`
+  (`humanize_message`, `humanize_error`, `HumanError`, `ErrorCategory`,
+  `is_node_unreachable`, `render`/`summary`) maps connection refused, RPC token
+  rejection, wrong password, invalid address, insufficient funds, invalid
+  mnemonic, locked/no wallet, wallet exists/not found and unknown errors to a
+  title, preserved technical detail and concrete next step. Wired into CLI
+  error output, TUI error paths, GUI API responses (`error.hint`) and SPA
+  `friendlyError`, and `kostacon-doctor`/devnet messages.
+* **Onboarding** - CLI first-run setup asks local devnet vs existing node and
+  can start a devnet mined to the new wallet's address; TUI onboarding adds a
+  `d` toggle to start a local devnet after wallet creation; GUI onboarding
+  probes `/api/node/test`, shows a one-click **Start local devnet** card when
+  the node is unreachable, and automatically faucets 10 KST after wallet
+  create/restore/import when that devnet was started from onboarding.
+* **GUI devnet API** - additive endpoints `GET /api/devnet/status`,
+  `POST /api/devnet/up` (optional `address`), `POST /api/devnet/faucet`
+  (optional `address`, `amount`). API errors gain an optional `hint` field;
+  `/api/node/test`, wallet, send and backup errors attach hints.
+* **Prebuilt release packaging** - `scripts/package_release.py` builds/stages
+  release archives for Linux x86_64 glibc and musl, macOS Intel/ARM and Windows
+  x86_64 with `kostacond`, `kostacon-node` alias, wallet CLI/TUI/GUI,
+  `kostacon-devnet`, `kostacon-doctor`, README, QUICKSTART, LICENSE, platform
+  installer scripts, `RELEASE.txt` and `SHA256SUMS`.
+* **Installers** - `install.sh` (`curl | sh`, Linux glibc/musl auto-detection
+  with `KOSTACON_LIBC` override, macOS Intel/ARM) verifies SHA-256 against
+  `SHA256SUMS`, installs to `~/.local/bin` (or `--bin-dir`), updates the shell
+  profile when needed and prints the next step; `install.ps1`/`install.bat`
+  install the Windows zip to `%LOCALAPPDATA%\KoStacon\bin` without admin
+  rights, verify SHA-256 and update the user PATH. Both support `--dry-run`/
+  `-DryRun`.
+* **Docker** - `docker/Dockerfile.node` and `docker/Dockerfile.wallet`
+  (multi-stage, unprivileged user) for `kostacon/kostacon-node` and
+  `kostacon/kostacon-wallet`, plus `docker-compose.yml` with node, wallet
+  tools and faucet services, loopback-only published ports and an optional
+  `FAUCET_ADDRESS` auto-send.
+* **Documentation** - rewritten top-level [README.md](README.md), new
+  [QUICKSTART.md](QUICKSTART.md) (5-minute walkthrough with existing GUI
+  screenshots and TUI GIF) and [FAQ.md](FAQ.md); refreshed
+  [USER_GUIDE.md](USER_GUIDE.md), [SECURITY.md](SECURITY.md),
+  [docs/RPC.md](docs/RPC.md), `crates/kostacon-wallet-gui/README.md` and
+  `crates/kostacon-wallet-gui/API.md`; comprehensive v0.5.1 changelog.
+* **CI** - release workflow on `v*` tags/ manual dispatch with a 5-target build
+  matrix, archive/checksum packaging, binary smoke tests (`--version`,
+  `--help`), Docker image build/smoke tests and GitHub Release publishing;
+  install-script job serves a locally built archive, installs via `install.sh`,
+  verifies installed binaries and rejects a tampered `SHA256SUMS`; docs job runs
+  `scripts/check_docs.py`; devnet job runs unit tests, the `up -> faucet ->
+  send -> down` integration test and a `kostacon-doctor --json` schema check;
+  `fmt` job checks installer shell syntax.
+
+### Changed
+
+* Workspace software version `0.5.0` -> `0.5.1`; node/SPV agent strings and
+  lockfile versions updated. `kostacon-devnet` added to the workspace and
+  `scripts/check_lockfile.py`.
+* RPC default remains `http://127.0.0.1:18081` and P2P default
+  `127.0.0.1:18080`; low-level `uri.rs` wording updated to v0.5.1.
+* `scripts/check_lockfile.py` docstring updated for v0.5.1.
+
+### Fixed
+
+* **[Low, CLI/TUI/GUI UX]** Common failures that previously exposed raw
+  transport strings (`connection refused`, `os error 111`, HTTP 401, decryption
+  errors) now show a plain explanation with a next step while keeping the
+  technical detail for diagnosis.
+* **[Low, restore test]** Devnet end-to-end restore check now verifies the
+  restored main address is present in the restored address list (restoring
+  with an address gap advances `current_address` to the last pre-allocated
+  subaddress); no wallet-core behavior changed.
+
+### Security notes
+
+* No new cryptographic, consensus or protocol invariants. The low-level
+  `kostacon-wallet` encryption/derivation/transaction code is untouched.
+* Devnet RPC is unauthenticated on loopback by design so onboarding needs no
+  token; `up` binds loopback by default, devnet state/password files are
+  private on Unix, the seed is never persisted by devnet state, `down` refuses
+  to delete arbitrary directories, and warnings document that the password and
+  seed are throwaway test values.
+* Installers always download and verify `SHA256SUMS` and abort on mismatch or
+  missing checksums. Release signing is optional and not enabled by default;
+  archives document this in `RELEASE.txt`.
+* Docker images run as an unprivileged user and compose publishes ports on
+  `127.0.0.1` only. The compose node uses a fixed test password and no token on
+  the compose network; do not expose it.
+* GUI devnet endpoints remain behind the existing loopback Host/Origin/session
+  token protections. No telemetry, auto-update or cloud access was added.
+
+### Verification status
+
+Run locally in the offline preparation environment (final v0.5.1 tree):
+
+* `python scripts/check_lockfile.py` -> workspace `0.5.1`, serde pin/lock
+  consistent, all 14 KoStacon packages locked;
+* `python scripts/check_docs.py` -> required docs, installers, Docker files,
+  workflows and local Markdown links pass;
+* `cargo fmt --all -- --check` -> passes;
+* `cargo clippy --offline --locked --workspace --all-targets --all-features --
+  -D warnings` -> passes;
+* `cargo test --offline --locked -p kostacon-devnet` (10 unit tests) and
+  `KOSTACON_TEST_NODE_BIN=... KOSTACON_REQUIRE_DEVNET_TEST=1 cargo test --offline
+  --locked -p kostacon-devnet --test devnet_flow` -> passes (full
+  `up -> faucet -> send -> status -> down` flow);
+* `cargo test --offline --locked -p kostacon-wallet-gui --lib` -> 34 passed
+  (including humanized-error hints and devnet method guards);
+* `cargo test --offline --locked --workspace --all-targets` -> 358 passed,
+  0 failed;
+* `python scripts/package_release.py --skip-build --target
+  x86_64-pc-windows-msvc --bin-dir target/debug --out target/package-test` ->
+  archive and `SHA256SUMS` produced with all expected files (validates the
+  packaging path; release builds are produced by the release workflow).
+
+## [0.5.0] - 2026-12-30 - Wallet & UX Release
 
 No protocol, transaction/block format, cryptography, P2P wire, storage schema,
 wallet-file format or existing RPC API change. `PROTOCOL_VERSION` remains

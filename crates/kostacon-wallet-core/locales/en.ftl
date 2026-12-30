@@ -77,6 +77,16 @@ onboarding-create_help = A new 24-word seed phrase is generated on this device. 
 onboarding-restore_help = Enter your 12–24 word BIP39 seed phrase. Start height 0 scans the full chain; a birth height makes recovery faster.
 
 onboarding-import_help = Choose a .kbackup file created by KoStacon Wallet. Its checksum and format version are verified locally.
+onboarding-local_devnet_on = Node setup: local devnet selected (press D to connect to an existing node instead). After the wallet is created, a local test node is started and mines 20 blocks to your address.
+onboarding-local_devnet_off = Node setup: existing node (press D to start a local devnet instead). The wallet will use the node URL from Settings.
+onboarding-devnet_title = No local node is running
+onboarding-devnet_help = Start a one-command local KoStacon devnet (testnet only): it runs a local node, creates a throwaway devnet wallet and mines 20 blocks. You can stop it later with kostacon-devnet down.
+onboarding-devnet_button = Start local devnet
+onboarding-devnet_starting = Starting local devnet...
+onboarding-devnet_started = Local devnet is running (testnet only).
+onboarding-devnet_error = The local devnet could not be started.
+onboarding-devnet_retry = Try again
+onboarding-devnet_faucet_sent = 10 test KST sent to your wallet from the local devnet faucet.
 
 onboarding-name = Wallet name
 
@@ -388,7 +398,7 @@ help-keys_gui = Use the sidebar to switch screens. Ctrl+L locks the wallet. Esc 
 
 help-security = Security rules
 
-help-security_text = Your password encrypts the wallet with Argon2id and AES-256-GCM. It is never written to disk. The seed phrase is only revealed after password re-entry and an explicit confirmation. Never share your seed, and remember that KoStacon v0.5.0 is testnet-only.
+help-security_text = Your password encrypts the wallet with Argon2id and AES-256-GCM. It is never written to disk. The seed phrase is only revealed after password re-entry and an explicit confirmation. Never share your seed, and remember that KoStacon v0.5.1 is testnet-only.
 
 help-docs = Documentation
 

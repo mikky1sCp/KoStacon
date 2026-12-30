@@ -1,0 +1,29 @@
+[package]
+name = "kostacon-devnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KoStacon one-command local devnet and diagnostics (v0.5.1)"
+
+[lib]
+name = "kostacon_devnet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kostacon-devnet"
+path = "src/bin/kostacon-devnet.rs"
+
+[[bin]]
+name = "kostacon-doctor"
+path = "src/bin/kostacon-doctor.rs"
+
+[dependencies]
+kostacon-wallet-core = { path = "../kostacon-wallet-core" }
+kostacon-rpc = { path = "../kostacon-rpc" }
+kostacon-crypto = { path = "../kostacon-crypto" }
+clap = { version = "=4.6.10", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"

@@ -1,4 +1,4 @@
-# kostacon-wallet-gui — HTTP API reference (v0.5.0)
+# kostacon-wallet-gui - HTTP API reference (v0.5.1)
 
 The GUI is served by a loopback-only Rust HTTP server. This document is the contract the
 embedded SPA uses; every route below is implemented in `src/server.rs` and exercised by
@@ -43,13 +43,20 @@ state nests it under its own `data.state`.
 ```json
 {
   "ok": false,
-  "error": { "code": "insufficient_funds", "message": "…", "field": "amount" }
+  "error": {
+    "code": "insufficient_funds",
+    "message": "insufficient spendable balance for this amount",
+    "field": "amount",
+    "hint": "Coins mined locally need 10 blocks to mature. On a local devnet send yourself test coins with 'kostacon-devnet faucet <your address>', then wait for the next block."
+  }
 }
 ```
 
 `field` is present only when the failure maps to one form input. `message` is English and
-human-readable; `code` is stable for frontend localization. No stack traces, secrets or
-server internals are included.
+human-readable; `code` is stable for frontend localization. `hint` (optional, v0.5.1) is a
+concrete next step derived from the shared humanize mapping for connection refused, RPC
+token rejection, wrong password, invalid address, insufficient funds and devnet errors. No
+stack traces, secrets or server internals are included.
 
 ### Status codes used
 
@@ -96,8 +103,8 @@ Returned by `GET /api/state` (as `data`) and nested as `state` elsewhere.
 
 ```json
 {
-  "version": "0.5.0",
-  "core_version": "0.5.0",
+  "version": "0.5.1",
+  "core_version": "0.5.1",
   "protocol": { "network": "testnet", "wallet_format": "kostacon-wallet-v3", "rpc_api": 3 },
   "wallets": [
     {
@@ -250,6 +257,22 @@ Representative codes: `invalid_address`, `invalid_amount`, `amount_zero`, `below
 
 `WalletSummary` fields: `name`, `created_at`, `restore_height`, `has_mnemonic`, `encrypted`,
 `address_count`, `network`, `is_default`, `is_active`, `unlocked`.
+
+### Local devnet (v0.5.1 onboarding)
+
+These endpoints require the normal session token and Host/Origin checks, and
+operate on the default devnet directory (`$KOSTACON_HOME/devnet` or
+`~/.kostacon/devnet`). They are intended for the onboarding flow and local
+test coins only; the devnet wallet password is a public throwaway value.
+
+| Method | Path | Body | `data` |
+| --- | --- | --- | --- |
+| GET | `/api/devnet/status` | - | `{ "configured": bool, "running": bool, "dir": path, ... }`; includes `rpc_url`, `p2p_addr`, `address`, `wallet_name`, `height` when configured. Does not start anything. |
+| POST | `/api/devnet/up` | `{}` or `{ "address"?: "kst1..." }` | `{ "dir", "rpc_url", "p2p_addr", "pid", "height", "blocks_mined", "address", "already_running", "node_overridden" }`. Starts the loopback node + devnet wallet and mines 20 blocks (or to `address`). If the node URL was not overridden by `--node`, saves the devnet RPC URL as the wallet settings node URL and updates the in-process client. `502 devnet_error` on failure. |
+| POST | `/api/devnet/faucet` | `{ "address"?: "kst1...", "amount"?: "10" }` | `{ "to", "amount_atomic", "amount_kst", "txid", "block_height", "faucet_address", "faucet_available_kst" }`. Defaults to the active wallet's current address and 10 KST. Sends test KST and mines 10 confirmation blocks. `502 devnet_error` on failure. |
+
+`GET` on the POST routes returns `405` with `Allow`; other methods are
+rejected by the same method router as every API path.
 
 ### Passwords, seed and backup
 

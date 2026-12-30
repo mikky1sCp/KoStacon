@@ -173,12 +173,68 @@ fn prompt_state(ctx: &Context) -> String {
     }
 }
 
+/// Start a local devnet mined to `address` and point the wallet at it.
+/// Returns `true` when the local node is ready.
+fn start_local_devnet(ctx: &mut Context, address: &str) -> bool {
+    println!();
+    println!("Starting a local KoStacon devnet (testnet only)...");
+    let opts = kostacon_devnet::DevnetOptions {
+        dir: kostacon_devnet::default_devnet_dir(),
+        mine_to: Some(address.to_string()),
+        ..Default::default()
+    };
+    match kostacon_devnet::up(&opts) {
+        Ok(info) => {
+            let patch = kostacon_wallet_core::SettingsPatch {
+                node_url: Some(info.rpc_url.clone()),
+                ..Default::default()
+            };
+            if let Err(err) = ctx.manager.update_settings(&patch) {
+                println!(
+                    "{}",
+                    ctx.out
+                        .warning(&format!("Could not save the devnet node URL: {err}"))
+                );
+            }
+            println!("{}", ctx.out.success("Local devnet is running."));
+            println!("  Node RPC: {}", info.rpc_url);
+            println!(
+                "  Blocks mined to your wallet: {} (height {})",
+                info.blocks_mined, info.height
+            );
+            println!("  Devnet dir: {}", info.dir.display());
+            println!("  Faucet: kostacon-devnet faucet <address>");
+            println!("  Stop + clean up: kostacon-devnet down");
+            true
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                ctx.out.warning(&format!(
+                    "Could not start the local devnet automatically: {err}"
+                ))
+            );
+            println!("You can retry later with: kostacon-devnet up --mine-to {address}");
+            false
+        }
+    }
+}
+
 fn onboarding(ctx: &mut Context) -> Result<(), String> {
     println!("{}", ctx.out.bold("Welcome to KoStacon Wallet"));
     println!("{}", ctx.out.testnet_banner());
     println!("This data directory has no wallets yet. Let's set up your first one.");
     println!("Your seed phrase is generated and encrypted locally; no cloud service or telemetry is involved.");
     println!();
+
+    let node_choice = ctx.select(
+        "Which node should this wallet use?",
+        &[
+            "Start a local devnet node (recommended for new users)",
+            "Connect to an existing node (I will configure the node URL)",
+        ],
+    )?;
+    let start_devnet = node_choice == 0;
 
     loop {
         let choice = ctx.select(
@@ -300,6 +356,9 @@ fn onboarding(ctx: &mut Context) -> Result<(), String> {
                         )
                     );
                     println!("Useful commands: balance · address · receive via QR in the TUI/GUI · send · backup · help");
+                    if start_devnet {
+                        let _ = start_local_devnet(ctx, &address.address);
+                    }
                     Ok(())
                 }
                 Err(err) => Err(describe_error(&err)),
@@ -363,6 +422,9 @@ fn onboarding(ctx: &mut Context) -> Result<(), String> {
                     println!(
                         "Run 'balance' or 'rescan' to scan the chain, then check your history."
                     );
+                    if start_devnet {
+                        let _ = start_local_devnet(ctx, &address.address);
+                    }
                     Ok(())
                 }
                 Err(err) => Err(describe_error(&err)),

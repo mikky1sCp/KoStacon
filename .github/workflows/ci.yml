@@ -25,6 +25,8 @@ jobs:
           components: rustfmt
       - name: Lockfile and version-pin regression check
         run: python3 scripts/check_lockfile.py
+      - name: Shell installer syntax check
+        run: sh -n install.sh
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -73,6 +75,84 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: ${{ matrix.command }}
 
+  devnet:
+    name: local devnet integration (up -> faucet -> send -> down)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build node and devnet binaries
+        run: >-
+          cargo build --locked
+          -p kostacon-node --bin kostacond
+          -p kostacon-devnet
+          -p kostacon-wallet-cli
+      - name: Devnet end-to-end test
+        env:
+          KOSTACON_TEST_NODE_BIN: ${{ github.workspace }}/target/debug/kostacond
+          KOSTACON_REQUIRE_DEVNET_TEST: "1"
+        run: |
+          cargo test --locked -p kostacon-devnet
+          cargo test --locked -p kostacon-devnet --test devnet_flow -- --nocapture
+          target/debug/kostacon-devnet --help > /dev/null
+          target/debug/kostacon-doctor --help > /dev/null
+          target/debug/kostacon-doctor --json > doctor.json || true
+          python3 -c "import json; d=json.load(open('doctor.json')); assert 'checks' in d and d['version'] == '0.5.1'"
+
+  docs:
+    name: docs and link check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Check required docs, installers and local links
+        run: python3 scripts/check_docs.py
+
+  install-test:
+    name: prebuilt install script test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package release archive
+        run: |
+          python3 scripts/package_release.py \
+            --target x86_64-unknown-linux-gnu \
+            --out dist
+          mkdir -p serve/v0.5.1
+          cp dist/kostacon-v0.5.1-x86_64-unknown-linux-gnu.tar.gz serve/v0.5.1/
+          cp dist/SHA256SUMS serve/v0.5.1/
+          tar -tzf serve/v0.5.1/kostacon-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
+      - name: Serve local release and install with install.sh
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8765 --directory serve > /tmp/http.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID' EXIT
+          sleep 1
+          sh install.sh --dry-run --version 0.5.1 --base-url http://127.0.0.1:8765 --bin-dir "$HOME/.local/bin"
+          sh install.sh --version 0.5.1 --base-url http://127.0.0.1:8765 \
+            --bin-dir "$HOME/.local/bin" --no-modify-path
+          export PATH="$HOME/.local/bin:$PATH"
+          kostacond --version
+          kostacon-wallet-cli --version
+          kostacon-wallet-tui --version
+          kostacon-wallet-gui --version
+          kostacon-devnet --version
+          kostacon-doctor --version
+          kostacon-devnet --help > /dev/null
+          # The installer must reject a tampered checksum file.
+          printf '0000000000000000000000000000000000000000000000000000000000000000  kostacon-v0.5.1-x86_64-unknown-linux-gnu.tar.gz\n' > serve/v0.5.1/SHA256SUMS
+          if sh install.sh --version 0.5.1 --base-url http://127.0.0.1:8765 \
+              --bin-dir "$HOME/.local/bin-bad" --no-modify-path; then
+            echo "installer accepted a bad checksum" >&2
+            exit 1
+          fi
+
   ux_cross_platform:
     name: UX crates build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -84,8 +164,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build CLI, TUI and GUI wallets
-        run: cargo check --locked -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui
+      - name: Build CLI, TUI, GUI and devnet tools
+        run: cargo check --locked -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui -p kostacon-devnet
 
   property:
     name: property and differential tests (fixed seed)
@@ -123,12 +203,12 @@ jobs:
       - name: Workspace coverage
         run: |
           # The v0.4.0 gate remains in force for the protocol, cryptography,
-          # node, storage, SPV and low-level wallet crates. The v0.5.0 UX
-          # crates (wallet-core/cli/tui/gui, including embedded HTML/JS) are
-          # measured separately in ux_coverage so a UI shell cannot dilute the
-          # security coverage gate.
+          # node, storage, SPV and low-level wallet crates. The v0.5.x UX and
+          # devnet crates (wallet-core/cli/tui/gui and devnet, including
+          # embedded HTML/JS) are measured separately in ux_coverage so a UI
+          # shell cannot dilute the security coverage gate.
           cargo llvm-cov --locked --workspace --all-features --branch \
-            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)|[\\/]crates[\\/]kostacon-wallet-(core|cli|tui|gui)[\\/]' \
+            --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)|[\\/]crates[\\/]kostacon-(wallet-(core|cli|tui|gui)|devnet)[\\/]' \
             --lcov --output-path target/lcov.info
       - name: Enforce workspace and crypto thresholds
         run: python3 scripts/check_coverage.py target/lcov.info
@@ -167,10 +247,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - name: Measure wallet-core, CLI, TUI and GUI
+      - name: Measure wallet-core, CLI, TUI, GUI and devnet tools
         run: |
           cargo llvm-cov --locked -p kostacon-wallet-core -p kostacon-wallet-cli \
-            -p kostacon-wallet-tui -p kostacon-wallet-gui --all-features --branch \
+            -p kostacon-wallet-tui -p kostacon-wallet-gui -p kostacon-devnet \
+            --all-features --branch \
             --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)' \
             --lcov --output-path target/lcov-ux.info
       - name: Report UX coverage (informational, no threshold yet)

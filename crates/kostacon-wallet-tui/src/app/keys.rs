@@ -646,6 +646,9 @@ impl App {
                     self.onboarding.menu_index = (self.onboarding.menu_index + 1) % 3;
                 }
                 Key::Enter => self.activate_onboarding_menu_item(),
+                Key::Char('d') | Key::Char('D') => {
+                    self.onboarding.start_devnet = !self.onboarding.start_devnet;
+                }
                 Key::Char('q') | Key::Char('Q') => self.quit = true,
                 Key::Escape => self.onboarding.menu_index = 0,
                 _ => {}

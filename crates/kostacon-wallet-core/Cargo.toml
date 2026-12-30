@@ -3,7 +3,7 @@ name = "kostacon-wallet-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared local wallet engine for KoStacon CLI, TUI, GUI and RPC UX layers (v0.5.0)"
+description = "Shared local wallet engine for KoStacon CLI, TUI, GUI and RPC UX layers (v0.5.1)"
 
 [lib]
 name = "kostacon_wallet_core"

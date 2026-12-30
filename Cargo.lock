@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "curve25519-dalek",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-crypto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "curve25519-dalek",
  "proptest",
@@ -702,8 +702,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kostacon-devnet"
+version = "0.5.1"
+dependencies = [
+ "clap",
+ "kostacon-crypto",
+ "kostacon-rpc",
+ "kostacon-wallet-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kostacon-net"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kostacon-core",
  "proptest",
@@ -714,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-node"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kostacon-core",
  "kostacon-crypto",
@@ -736,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-rpc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rcgen",
  "rustls",
@@ -746,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-spv"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "curve25519-dalek",
  "kostacon-core",
@@ -761,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-storage"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kostacon-core",
  "kostacon-crypto",
@@ -773,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-test-utils"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kostacon-core",
  "kostacon-crypto",
@@ -786,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -803,11 +816,12 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "dialoguer",
  "kostacon-crypto",
+ "kostacon-devnet",
  "kostacon-wallet",
  "kostacon-wallet-core",
  "serde",
@@ -818,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fluent-bundle",
  "kostacon-core",
@@ -838,8 +852,9 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-gui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
+ "kostacon-devnet",
  "kostacon-wallet",
  "kostacon-wallet-core",
  "rand 0.8.8",
@@ -850,10 +865,11 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-tui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "console",
  "kostacon-core",
+ "kostacon-devnet",
  "kostacon-wallet-core",
  "serde_json",
  "tempfile",

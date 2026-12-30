@@ -1,0 +1,27 @@
+# KoStacon node image (testnet only).
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.node -t kostacon/kostacon-node:0.5.1 .
+#
+# The image runs the native Rust daemon `kostacond` as an unprivileged user.
+# It does not run a wallet GUI and does not expose any host filesystem except
+# the named volume mounted at /data.
+FROM rust:bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --locked --release -p kostacon-node --bin kostacond
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 kostacon
+COPY --from=builder /src/target/release/kostacond /usr/local/bin/kostacond
+USER kostacon
+VOLUME ["/data"]
+EXPOSE 18080 18081
+# Set a custom password for any non-throwaway data. The default below is only
+# for a disposable local testnet container.
+ENV KOSTACOND_WALLET_PASSWORD=change-me-local-node-testnet
+ENTRYPOINT ["kostacond"]
+CMD ["--datadir", "/data", "--listen", "0.0.0.0:18080", "--rpc", "0.0.0.0:18081", "--no-dandelion"]

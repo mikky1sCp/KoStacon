@@ -1,4 +1,4 @@
-//! KoStacon Wallet Core (v0.5.0) — the single local wallet engine shared by the
+//! KoStacon Wallet Core (v0.5.1) — the single local wallet engine shared by the
 //! CLI, TUI, local GUI and RPC UX helpers.
 //!
 //! The crate does **not** implement new cryptography. All primitives, key
@@ -27,6 +27,7 @@ pub mod chain;
 pub mod contacts;
 pub mod error;
 pub mod form;
+pub mod humanize;
 pub mod i18n;
 pub mod qr;
 mod qr_tables;
@@ -48,6 +49,9 @@ pub use form::{
     validate_new_password, validate_send, validate_send_atomic, validate_send_with_fee, Field,
     FieldError, PasswordLabel, PasswordStrength, SendForm, ValidatedSend, ATOMIC_PER_KST,
     DUST_LIMIT_ATOMIC, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
+};
+pub use humanize::{
+    humanize_error, humanize_message, is_node_unreachable, ErrorCategory, HumanError,
 };
 pub use i18n::{Language, Translator};
 pub use qr::{render_ansi_half_blocks, QrCode, QrError};

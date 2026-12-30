@@ -966,6 +966,60 @@ fn error_mapping_is_structured_and_does_not_leak_secrets() {
 }
 
 #[test]
+fn humanized_errors_include_next_steps() {
+    // Wrong password, bad address and insufficient funds all carry a hint in
+    // the JSON error object so the SPA can show what to do next.
+    let password = wallet_api_error(WalletError::InvalidPassword);
+    let body: Value = serde_json::from_slice(&password.into_response().body).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_password");
+    assert!(body["error"]["hint"]
+        .as_str()
+        .is_some_and(|hint| hint.contains("seed phrase")));
+
+    let address = ApiError::from_field(
+        400,
+        FieldError {
+            field: Field::Address,
+            code: "invalid_address".into(),
+            message: "invalid address: bad checksum".into(),
+        },
+    );
+    let body: Value = serde_json::from_slice(&address.into_response().body).unwrap();
+    assert_eq!(body["error"]["field"], "address");
+    assert!(body["error"]["hint"]
+        .as_str()
+        .is_some_and(|hint| hint.contains("kst1")));
+
+    let funds = send_wallet_error(WalletError::InvalidInput(
+        "insufficient spendable balance: need 5 KST".into(),
+    ));
+    let body: Value = serde_json::from_slice(&funds.into_response().body).unwrap();
+    assert_eq!(body["error"]["code"], "insufficient_funds");
+    assert!(body["error"]["hint"]
+        .as_str()
+        .is_some_and(|hint| hint.contains("kostacon-devnet faucet")));
+
+    let node = devnet_api_error(kostacon_devnet::DevnetError::new(
+        "connection refused (os error 111)",
+    ));
+    let body: Value = serde_json::from_slice(&node.into_response().body).unwrap();
+    assert_eq!(body["error"]["code"], "devnet_error");
+    assert!(body["error"]["hint"]
+        .as_str()
+        .is_some_and(|hint| hint.contains("kostacon-devnet up")));
+}
+
+#[test]
+fn devnet_status_only_accepts_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = test_shared(dir.path(), 43218);
+    let (status, value, response) = api_call(&shared, "POST", "/api/devnet/status", None);
+    assert_eq!(status, 405);
+    assert_eq!(error_code(&value), "method_not_allowed");
+    assert_eq!(response.header_value("Allow").as_deref(), Some("GET"));
+}
+
+#[test]
 fn node_test_reports_an_unreachable_node_without_panicking() {
     let dir = tempfile::tempdir().unwrap();
     let shared = test_shared(dir.path(), 43217);

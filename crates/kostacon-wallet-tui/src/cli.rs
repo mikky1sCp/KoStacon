@@ -68,7 +68,7 @@ pub fn help_text() -> String {
     text.push_str("    Tab / Shift+Tab or 1-8   switch screens\n");
     text.push_str("    Arrows, Enter, Esc       navigate, activate, cancel/back\n");
     text.push_str("    r refresh/sync, l lock, ? help, q quit\n\n");
-    text.push_str("KoStacon v0.5.0 is TESTNET ONLY. Funds have no real value.\n");
+    text.push_str("KoStacon v0.5.1 is TESTNET ONLY. Funds have no real value.\n");
     text
 }
 

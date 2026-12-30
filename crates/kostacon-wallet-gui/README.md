@@ -1,7 +1,7 @@
-# kostacon-wallet-gui — KoStacon Wallet GUI (v0.5.0)
+# kostacon-wallet-gui — KoStacon Wallet GUI (v0.5.1)
 
 A complete, functional **local web GUI (loopback)** for the KoStacon Wallet, built directly on
-`kostacon-wallet-core`. It is the v0.5.0 GUI layer: a desktop-style wallet UI served from a
+`kostacon-wallet-core`. It is the v0.5.1 GUI layer: a desktop-style wallet UI served from a
 Rust `std::net` HTTP server bound to `127.0.0.1` only, opened in the system browser.
 
 > **Why a browser and not a native window?**
@@ -24,7 +24,7 @@ cargo run --offline -p kostacon-wallet-gui -- --home C:\temp\kostacon-demo --nod
 The binary prints the URL on stdout:
 
 ```
-KoStacon Wallet 0.5.0 — local web GUI (loopback only)
+KoStacon Wallet 0.5.1 — local web GUI (loopback only)
 URL: http://127.0.0.1:<ephemeral-port>/
 ...
 ```
@@ -65,13 +65,20 @@ node reachable the Dashboard shows its offline warning, which is also a valid st
 All features work end-to-end against `WalletManager` / `RpcChainClient`; there are no mocked
 API responses in the SPA.
 
-* **Onboarding** — create wallet (24-word BIP39 mnemonic generated locally), restore from a
+* **Onboarding** - create wallet (24-word BIP39 mnemonic generated locally), restore from a
   seed phrase (optional BIP39 passphrase, start height; default address gap 20), import an
   encrypted `.kbackup`. Password strength meter comes from `core::password_strength` via a
   local API call. New wallets must reveal the seed with the wallet password **and** the
   literal phrase `SHOW SEED`, see all 24 words, and tick an explicit "I saved the seed phrase"
   confirmation before the dashboard opens. The pending-backup flag (wallet name only, never
   the seed) lives in `sessionStorage` so a reload cannot skip the gate accidentally.
+* **Local devnet onboarding (v0.5.1)** - the welcome screen probes `/api/node/test`; when the
+  node is unreachable it offers a one-click **Start local devnet** card (`POST /api/devnet/up`).
+  If the user starts the devnet there, `POST /api/devnet/faucet` automatically sends 10 test
+  KST after wallet create/restore/import. `GET /api/devnet/status` reports configured/running
+  state. See `API.md`.
+* **Human-readable errors (v0.5.1)** - error responses can carry an `error.hint` next step
+  (from `kostacon_wallet_core::humanize`); the SPA appends it to localized errors.
 * **Lock screen** — wallet selector when several wallets exist, password unlock, auto-lock
   notice, link to create/restore. Auto-lock is enforced by the server (`expire_if_idle`), the
   SPA polls `POST /api/tick` every 5 seconds and drops all sensitive UI state when locked.

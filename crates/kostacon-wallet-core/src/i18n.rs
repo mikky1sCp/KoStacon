@@ -248,7 +248,7 @@ mod tests {
     fn substitutes_named_placeholders() {
         let t = Translator::new(Language::En);
         // Keys without placeholders are returned unchanged.
-        assert_eq!(t.t_with("help.version", &[("version", "0.5.0")]), "Version");
+        assert_eq!(t.t_with("help.version", &[("version", "0.5.1")]), "Version");
     }
 
     #[test]

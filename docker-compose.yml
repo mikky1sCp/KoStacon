@@ -1,0 +1,99 @@
+# KoStacon local devnet: node + wallet tools + faucet (TESTNET ONLY).
+#
+#   docker compose up -d
+#   docker compose exec wallet kostacon-wallet-cli --home /wallet --node http://node:18081 repl
+#   docker compose exec faucet kostacon-devnet --dir /devnet/devnet faucet <kst1-address>
+#   docker compose down -v
+#
+# Or set FAUCET_ADDRESS to send 10 test KST automatically on first startup.
+# The node RPC is published on 127.0.0.1 only; never expose it publicly.
+services:
+  node:
+    image: kostacon/kostacon-node:0.5.1
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.node
+    command:
+      - "--datadir"
+      - "/data"
+      - "--listen"
+      - "0.0.0.0:18080"
+      - "--rpc"
+      - "0.0.0.0:18081"
+      - "--no-dandelion"
+    environment:
+      KOSTACOND_WALLET_PASSWORD: "Compose-testnet-node-pass!2026"
+    ports:
+      - "127.0.0.1:18080:18080"
+      - "127.0.0.1:18081:18081"
+    volumes:
+      - node-data:/data
+    restart: unless-stopped
+
+  wallet:
+    image: kostacon/kostacon-wallet:0.5.1
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.wallet
+    depends_on:
+      - node
+    environment:
+      KOSTACON_HOME: /wallet
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Wallet tools ready. Open a shell with:"
+        echo "  docker compose exec wallet kostacon-wallet-cli --home /wallet --node http://node:18081 repl"
+        echo "  docker compose exec wallet kostacon-wallet-tui --home /wallet --node http://node:18081"
+        echo "  docker compose exec wallet kostacon-wallet-gui --home /wallet --node http://node:18081 --no-open"
+        echo "  docker compose exec wallet kostacon-doctor --home /wallet --node http://node:18081"
+        exec sleep infinity
+    volumes:
+      - wallet-data:/wallet
+    restart: unless-stopped
+
+  faucet:
+    image: kostacon/kostacon-wallet:0.5.1
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.wallet
+    depends_on:
+      - node
+    environment:
+      KOSTACON_HOME: /devnet
+      FAUCET_ADDRESS: "${FAUCET_ADDRESS:-}"
+      FAUCET_AMOUNT: "${FAUCET_AMOUNT:-10}"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mkdir -p /devnet/devnet
+        # Wait for the node and initialize the throwaway devnet wallet by
+        # mining 20 blocks to it. Idempotent if the volume already has state.
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+          if kostacon-devnet --dir /devnet/devnet up --node-url http://node:18081 --blocks 20; then
+            break
+          fi
+          if [ -f /devnet/devnet/devnet.json ]; then
+            break
+          fi
+          sleep 2
+        done
+        if [ ! -f /devnet/devnet/devnet.json ]; then
+          echo "Faucet init failed: node did not become ready." >&2
+          exit 1
+        fi
+        if [ -n "${FAUCET_ADDRESS:-}" ]; then
+          kostacon-devnet --dir /devnet/devnet faucet "${FAUCET_ADDRESS}" --amount "${FAUCET_AMOUNT}"
+        fi
+        echo "Faucet ready. Send test KST with:"
+        echo "  docker compose exec faucet kostacon-devnet --dir /devnet/devnet faucet <kst1-address> --amount 10"
+        exec sleep infinity
+    volumes:
+      - devnet-data:/devnet
+    restart: unless-stopped
+
+volumes:
+  node-data:
+  wallet-data:
+  devnet-data:

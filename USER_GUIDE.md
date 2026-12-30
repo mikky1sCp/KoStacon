@@ -1,10 +1,10 @@
-# KoStacon Wallet — User Guide (v0.5.0)
+# KoStacon Wallet — User Guide (v0.5.1)
 
 This guide walks through real wallet workflows in the CLI, TUI and GUI. All
 three use the same `kostacon-wallet-core` engine, so balances, addresses,
 history, contacts and backups are interchangeable between them.
 
-> **Testnet only.** Do not use v0.5.0 for real funds. The release has no external
+> **Testnet only.** Do not use v0.5.1 for real funds. The release has no external
 > audit. The UI stack is documented in [README.md](README.md): the TUI is a
 > console/ANSI application and the GUI is a local-only web app served on
 > loopback. See [SECURITY.md](SECURITY.md) before creating a wallet you care
@@ -12,10 +12,15 @@ history, contacts and backups are interchangeable between them.
 
 ## 1. Before you start
 
+The fastest path for a first run is the local test network: install the
+prebuilt binaries with [QUICKSTART.md](QUICKSTART.md), run
+`kostacon-devnet up`, and point the wallet at the printed devnet home. The
+manual setup below is for connecting to your own node or building from source.
+
 1. Install a stable Rust toolchain and build the binaries from the repository
    (see [README.md](README.md)):
    `kostacond`, `kostacon-wallet-cli`, `kostacon-wallet-tui`,
-   `kostacon-wallet-gui`.
+   `kostacon-wallet-gui`, `kostacon-devnet`, `kostacon-doctor`.
 2. Start a node, or connect the wallet to a node you trust:
 
    ```powershell
@@ -128,7 +133,7 @@ wallet --home $home balance --node http://127.0.0.1:18081
 
 The wallet fetches blocks, scans them with your keys locally and reports four
 buckets: **total** (unspent), **available** (spendable at the next height),
-**immature** (still locked) and **spent**. In v0.5.0 every output, coinbase or
+**immature** (still locked) and **spent**. In v0.5.1 every output, coinbase or
 regular, is locked for `COINBASE_MATURITY = 10` blocks, matching consensus. If
 you mine 20 blocks in the single call above, some early coinbases are already
 mature at the next height; `available` may be non-zero immediately. If you mine
@@ -160,7 +165,7 @@ Open **Receive** in the sidebar. It shows:
 
 Copy/paste the address or show the QR to the payer. The QR is generated locally
 by the Rust server; no external QR service is contacted. Scanning the QR with
-your phone is only a convenience for reading the text — KoStacon v0.5.0 has no
+your phone is only a convenience for reading the text — KoStacon v0.5.1 has no
 mobile wallet.
 
 ### Payment URI format
@@ -171,7 +176,7 @@ kostacon:<address>?amount=<KST>&token=kst&label=<name>&message=<text>
 
 * `address`: checksum-valid `kst1...` or `ksub1...`.
 * `amount`: KST decimal, up to 8 places, greater than zero, e.g. `1.25`.
-* `token`: only native `kst` in v0.5.0. Tokens are not implemented; any other
+* `token`: only native `kst` in v0.5.1. Tokens are not implemented; any other
   asset is rejected.
 * `label`/`message`: optional UTF-8 text, percent-encoded, limits 100/500
   characters. Control characters, unknown parameters and duplicate keys are
@@ -320,7 +325,7 @@ wallet password. Wrong password, checksum mismatch, unsupported version/format,
 or a legacy bare `exportwallet` envelope are rejected **before** an existing
 wallet is replaced.
 
-TUI Settings has no separate backup screen in v0.5.0; create `.kbackup` with the
+TUI Settings has no separate backup screen in v0.5.1; create `.kbackup` with the
 CLI or GUI. GUI Settings → **Backup**: enter a backup passphrase twice, export
 the encrypted backup as a download. GUI Settings → **Export seed phrase**
 requires your password and `SHOW SEED`; it is for paper backup/migration only.
@@ -479,8 +484,8 @@ titles, labels, buttons and toasts use the FTL catalogs.
 
 | Symptom | Likely cause / action |
 |---------|-----------------------|
-| `node/chain error: connect RPC ...` | Node not running, wrong `--node`/settings URL, or HTTP/HTTPS mismatch. Start the node or fix the URL. In v0.5.0 HTTPS with a custom CA is wired for the **CLI** (`--rpc-ca`/`KOSTACON_RPC_CA`); the TUI and GUI currently expect an `http://` node URL (use a local node or a loopback TLS terminator). |
-| HTTP 401 from node | Set `KOSTACON_RPC_TOKEN` in the wallet process to the node's `KOSTACOND_RPC_TOKEN`. |
+| `The KoStacon node is not running or cannot be reached.` (was `node/chain error: connect RPC ...`) | Node not running, wrong `--node`/settings URL, or HTTP/HTTPS mismatch. Run `kostacon-doctor`, start a local devnet with `kostacon-devnet up`, or fix the node URL in Settings. In v0.5.1 HTTPS with a custom CA is wired for the **CLI** (`--rpc-ca`/`KOSTACON_RPC_CA`); the TUI and GUI currently expect an `http://` node URL (use a local node or a loopback TLS terminator). |
+| HTTP 401 from node / `The node rejected the RPC token.` | Set `KOSTACON_RPC_TOKEN` in the wallet process to the node's `KOSTACOND_RPC_TOKEN`. A devnet node started by `kostacon-devnet up` needs no token. |
 | `invalid wallet password` | Wrong password. Caps Lock/locale? Restore from seed/backup if forgotten; no reset exists. |
 | `insufficient spendable balance` | `available` excludes immature outputs and already-spent outputs; wait/mine more blocks or check history. Total can be larger than available. |
 | `not enough mature outputs for a ring of 8` | The chain needs at least 7 mature decoy outputs in addition to your inputs. Mine more blocks. |
@@ -489,13 +494,57 @@ titles, labels, buttons and toasts use the FTL catalogs.
 | GUI page cannot reach API / 401 | The server was restarted (new token) or page cached from another origin. Reopen the printed URL. Do not use a different hostname than 127.0.0.1/localhost. |
 | Browser did not open | Use `--no-open`, then open the printed loopback URL manually. A desktop session/browser may be unavailable on headless servers. |
 | `backup` fails "refusing to overwrite" | Choose another `--out`; existing backup files are never overwritten. |
-| Restore backup says unsupported format/version/checksum | File is corrupted, tampered, or not a v0.5.0 `.kbackup`. Use the legacy `importwallet` (node RPC) only for the old bare encrypted-wallet export. |
+| Restore backup says unsupported format/version/checksum | File is corrupted, tampered, or not a v0.5.1 `.kbackup`. Use the legacy `importwallet` (node RPC) only for the old bare encrypted-wallet export. |
 | Weak password rejected | Use at least 8 characters with a mix, or a longer passphrase. `change-password`/import also enforce this for the new encryption. |
-| Testnet coins have no value / faucet? | v0.5.0 is testnet-only; mine locally with the node's `generateblocks` helper (to your address) or use testnet coins from another participant. There is no exchange/faucet integration in the wallet. |
+| Testnet coins have no value / faucet? | v0.5.1 is testnet-only. Use `kostacon-devnet faucet <address>` against a local devnet, or mine locally with the node's `generateblocks` helper (to your address). There is no public testnet or exchange integration. |
 
-## 12. What v0.5.0 does not do
+## 12. Local devnet, diagnostics and onboarding (v0.5.1)
+
+### Local devnet (`kostacon-devnet`)
+
+`kostacon-devnet up` starts a loopback `kostacond` node (P2P `127.0.0.1:18080`,
+RPC `127.0.0.1:18081`), creates a throwaway encrypted wallet, mines 20 blocks
+and prints the wallet home, address, seed phrase once and throwaway password.
+Use `--blocks N`, `--listen`, `--rpc`, `--dir`, `--node-url`, `--mine-to` or
+`--wallet-name` to customize it. `up` is idempotent while the node is healthy
+and hides the seed on subsequent runs.
+
+`kostacon-devnet faucet <address> [--amount KST]` sends test KST from the
+devnet wallet and mines 10 confirmation blocks so the recipient can spend
+immediately. `kostacon-devnet status` shows node state, height, peers, address
+and balance. `kostacon-devnet down` asks for confirmation, stops the node and
+deletes only devnet-owned files; `--yes` skips the prompt and `--keep-data`
+keeps the files. Every command supports `--json`.
+
+The devnet is throwaway: never reuse its public password or seed.
+
+### Diagnostics (`kostacon-doctor`)
+
+`kostacon-doctor` checks node reachability, version/protocol/RPC compatibility,
+chain height, peers, wallet directory/settings and local devnet state, then
+prints `[OK]`, `[WARN]`, `[FAIL]` or `[SKIP]` lines and a recommendations list.
+`--json` produces structured output; exit code 1 means at least one failed
+check. Run it first whenever a wallet command fails.
+
+### Onboarding and human-readable errors
+
+The CLI/TUI onboarding flows let you create or restore a wallet and optionally
+start a local devnet (CLI asks local devnet vs existing node; TUI toggles with
+`d`). The GUI onboarding probes the node and shows a **Start local devnet**
+card when it is unreachable; if you start the devnet there, it automatically
+faucets 10 KST to the first wallet address after creation/restore/import.
+
+All interfaces map common failures to a plain title plus a concrete next step:
+connection refused (start the node/devnet), wrong password (case-sensitive;
+restore if forgotten), invalid address (check `kst1`/`ksub1` checksum), and
+insufficient funds (10-block unlock). The GUI API also returns the hint in the
+`error.hint` field.
+
+## 13. What v0.5.1 does not do
 
 Tokens, smart contracts, NFTs, governance, mobile wallets, hardware wallets,
-cloud sync, telemetry, exchange rates and price charts are intentionally out of
-scope. The protocol, schema v3 and cryptography remain those of v0.4.0. The
-release has no external audit. Do not use it with real funds.
+cloud sync, telemetry, exchange rates, price charts, public testnet, automatic
+updates and release auto-updaters are intentionally out of scope. The protocol,
+schema v3, RPC API v3, wallet format v3 and cryptography remain those of
+v0.5.0/v0.4.0. The release has no external audit. Do not use it with real
+funds.

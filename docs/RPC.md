@@ -1,8 +1,8 @@
-# KoStacon JSON-RPC API v3 (v0.5.0)
+# KoStacon JSON-RPC API v3 (v0.5.1)
 
 KoStacon exposes a dependency-free HTTP/1.1 + JSON-RPC 2.0 server (optionally
 TLS via rustls). API version **3** is not source-compatible with v0.2.0 API v2;
-see `docs/MIGRATION.md`. **v0.5.0 keeps API version 3 and adds backwards-compatible
+see `docs/MIGRATION.md`. **v0.5.1 keeps API version 3 unchanged from v0.5.0; v0.5.0 added backwards-compatible
 UX methods** (`contacts_*`, `backup_export`, `backup_import`, `seed_export`).
 All v0.3.0/v0.4.0 methods, request forms and response shapes below remain valid.
 

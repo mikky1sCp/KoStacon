@@ -235,7 +235,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
 
     let info0 = a.rpc("getinfo", json!([]));
     assert_eq!(info0["height"], 0);
-    assert_eq!(info0["version"], "0.5.0");
+    assert_eq!(info0["version"], "0.5.1");
     assert_eq!(info0["protocol_version"], "0.3.0");
     assert_eq!(info0["api_version"], 3);
     assert_eq!(info0["p2p_protocol_version"], 3);

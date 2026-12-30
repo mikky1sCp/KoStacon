@@ -1,4 +1,4 @@
-# v0.5.0 Wallet & UX — architecture and implementation plan
+# v0.5.0/v0.5.1 Wallet & UX - architecture and implementation plan
 
 This document records how the UX release is put together, the shared API every
 frontend uses, and the order in which it was built. It is deliberately separate

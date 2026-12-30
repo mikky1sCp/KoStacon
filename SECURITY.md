@@ -1,10 +1,12 @@
-# KoStacon Wallet Security Guide (v0.5.0)
+# KoStacon Wallet Security Guide (v0.5.1)
 
-> **Testnet only.** v0.5.0 has not been independently audited and must not hold
-> real value. The release introduces no new cryptographic or consensus
-> invariants, but it adds local software that handles seeds, passwords and
-> transaction confirmations. This guide explains how to use it safely and what
-> the code does and does not protect against.
+> **Testnet only.** v0.5.1 has not been independently audited and must not hold
+> real value. The release adds distribution artifacts, a local test devnet,
+> diagnostics, onboarding and error presentation; it introduces no new
+> cryptographic, consensus, protocol or wallet-format invariants. It does add
+> local software that handles seeds, passwords, installation and test-network
+> processes. This guide explains how to use it safely and what the code does
+> and does not protect against.
 
 ## 1. Scope and security claims
 
@@ -19,7 +21,7 @@ Unchanged from v0.4.0:
   per-file random salt and nonce. Legacy v2 PBKDF2 wallet files remain
   read-only-compatible and are upgraded on the next save.
 
-New in v0.5.0 (UX, not cryptography):
+Wallet UX introduced in v0.5.0 and extended in v0.5.1 (not cryptography):
 
 * `kostacon-wallet-core` composes the existing low-level wallet primitives into
   user sessions. It does not implement its own cryptographic primitives.
@@ -33,6 +35,12 @@ New in v0.5.0 (UX, not cryptography):
   SHA-256 checksum.
 * The GUI server is loopback-only, token-gated, Host/Origin-checked and serves
   only embedded assets.
+* v0.5.1 adds a local devnet (`kostacon-devnet`) that runs a loopback node with
+  an unauthenticated RPC, a public throwaway wallet password and a seed that is
+  printed once and never persisted by the tooling. It is strictly for test
+  coins on one machine; see section 5 for devnet-specific controls.
+* v0.5.1 installers verify SHA-256 against the published `SHA256SUMS` before
+  installing; release signing is optional and not enabled by default.
 
 Not claimed:
 
@@ -138,9 +146,9 @@ that nobody is watching your screen.
   erase disk data or stop a process with debugger access from reading memory
   while unlocked.
 
-## 5. v0.5.0 UX threat review
+## 5. v0.5.1 threat review (UX, devnet and distribution)
 
-| Risk | Control in v0.5.0 | Residual risk |
+| Risk | Control in v0.5.1 | Residual risk |
 |------|--------------------|---------------|
 | Password logged or shown in arguments | No `--password` flag; prompts mask input; env/file sources; `SecretString` Debug prints `[REDACTED]`; config/meta traversal tests | Environment variables can be read by same-user processes; prefer prompts/files for high-value use |
 | Password persisted | Only Argon2id-encrypted wallet; settings/meta contain no password; tests scan the data tree | Memory dumps of the running process; swap/hibernation files |
@@ -156,11 +164,19 @@ that nobody is watching your screen.
 | RPC exposure | Existing bearer/mTLS/TLS controls; `backup_export`, `backup_import`, `seed_export` added to `ADMIN_METHODS`; old API v3 unchanged | Operators must actually enable token/TLS; never expose RPC to untrusted networks |
 | Wrong-network or stale state | Testnet banner on every interface; sync errors shown without hiding balances; no exchange/price metadata; rescan progress | User can still mistake an old testnet backup for a current one; label your files |
 | Protocol confusion from UX | No token/contract/NFT/governance functionality; URI parser rejects non-KST tokens/unknown parameters; unknown backup versions rejected | None known |
+| Local devnet RPC has no bearer token | Node is bound to loopback (`127.0.0.1` defaults), devnet state/wallet files are private (`0600` on Unix), and docs/CLI warn it is test-only. A hostile local process can already read/use the same user's wallet files or talk to the node | Do not bind devnet `--rpc` to a non-loopback interface or expose it through a proxy. Any local process can spend test coins or call admin RPCs without a token while the devnet runs |
+| Devnet seed/password exposure | The devnet password is fixed and public by design; the seed is printed only on the first `up` and is never written to `devnet.json`, logs or state; the wallet is encrypted with that throwaway password | The devnet has no value. Never reuse its password or seed, and never point devnet tooling at a wallet/data directory you care about |
+| Devnet `down` deletes files | Requires confirmation interactively (or explicit `--yes`), only removes known devnet paths, and refuses to delete a directory lacking `devnet.json`; `--keep-data` keeps files | A user who passes `--yes` on a custom `--dir` deletes the devnet-managed files there; keep unrelated files out of the devnet directory |
+| Docker compose exposes RPC/P2P | Compose publishes ports on `127.0.0.1` only; containers run as an unprivileged user; images contain only the binaries and volume data | The compose node has no RPC token on the container network; do not publish/attach it to untrusted networks or change the port binding to `0.0.0.0` |
+| Tampered download / installer | Install scripts require `SHA256SUMS` and abort on checksum mismatch; archives include checksums; CI builds from locked dependencies and runs binary `--version`/`--help` smoke tests | Checksums are fetched from the same GitHub release over HTTPS. No detached signature is published by default; verify the checksum independently or build from tagged source if you need stronger provenance |
+| Path/PATH manipulation from installers | Default install directories are under the user's home (`~/.local/bin`, `%LOCALAPPDATA%\\KoStacon\\bin`); `--bin-dir` is explicit; installers do not require admin/root | Installing into a directory earlier in PATH that is writable by other users is unsafe (standard PATH hygiene) |
+| Onboarding auto-starting a devnet | GUI/CLI/TUI only start a devnet on explicit user action or explicit onboarding choice; `kostacon-devnet down` cleans up; server-side devnet endpoints still require the GUI session token and are loopback-only | A user can start a devnet unintentionally if they click the onboarding button; it is visible in onboarding and stops with `kostacon-devnet down` |
 
-Real interactive RPC/network protocol changes are out of scope for v0.5.0. If
-you find a security defect in these UX paths, report it privately to the
-maintainer (see the repository profile) before opening a public issue. Include
-the version/commit, reproduction on a throwaway data directory, and whether
+No protocol, schema, RPC API, wallet-file format or cryptographic change is in
+scope for v0.5.1. If you find a security defect in these UX, devnet,
+distribution or installer paths, report it privately to the maintainer (see
+the repository profile) before opening a public issue. Include the
+version/commit, reproduction on a throwaway data directory, and whether
 secrets could have left the machine. Do not attach real seed phrases or
 passwords.
 
@@ -237,8 +253,10 @@ outputs created earlier; use `0` for a full scan when unsure.
 
 ## 8. Safe operating checklist
 
-- [ ] Download/build from a reviewed commit; verify the version (`0.5.0`) and
-      testnet-only banner.
+- [ ] Download/build from a reviewed commit or release; verify the version
+      (`0.5.1`), SHA-256 checksum and testnet-only banner.
+- [ ] Never reuse the public devnet password or devnet seed for a wallet you
+      care about; keep the devnet RPC on loopback.
 - [ ] Use a dedicated data directory for experiments; back up the seed first.
 - [ ] Use a unique strong wallet password and a different backup passphrase.
 - [ ] Keep the node RPC bound to loopback or protect it with the bearer token
@@ -248,4 +266,4 @@ outputs created earlier; use `0` for a full scan when unsure.
 - [ ] Lock the wallet and close the TUI/GUI/CLI when done.
 - [ ] Store seed/backup copies offline, separate from their passphrases.
 - [ ] Rehearse restore before you need it.
-- [ ] Remember: testnet only, no real funds, no external audit of v0.5.0.
+- [ ] Remember: testnet only, no real funds, no external audit of v0.5.1.

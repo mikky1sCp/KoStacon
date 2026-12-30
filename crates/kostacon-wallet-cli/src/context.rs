@@ -440,7 +440,10 @@ impl Context {
 /// Map a wallet error into a user-facing message while preserving its stable
 /// code prefix for scripts that parse stderr.
 pub fn describe_error(err: &WalletError) -> String {
-    format!("{} ({})", err, err.code())
+    // v0.5.1: present a friendly explanation and one concrete next step, while
+    // keeping the stable error code visible for scripts and bug reports.
+    let human = kostacon_wallet_core::humanize_error(err);
+    format!("{}\n  code: {}", human.render(), err.code())
 }
 
 #[cfg(test)]

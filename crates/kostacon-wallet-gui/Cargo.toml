@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 kostacon-wallet-core = { path = "../kostacon-wallet-core" }
+kostacon-devnet = { path = "../kostacon-devnet" }
 serde_json.workspace = true
 zeroize = { version = "=1.9.2", features = ["derive"] }
 rand.workspace = true

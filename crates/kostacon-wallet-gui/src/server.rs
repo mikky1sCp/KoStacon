@@ -13,8 +13,8 @@ use kostacon_wallet_core::uri::{MAX_LABEL_CHARS, MAX_MESSAGE_CHARS};
 use kostacon_wallet_core::{
     format_atomic_kst, parse_kst_to_atomic, password_strength, unix_now, validate_address,
     validate_mnemonic, validate_new_password, validate_send_with_fee, ChainClient, ContactDraft,
-    Field, FieldError, Language, PaymentUri, QrCode, RpcChainClient, SecretString, SendReceipt,
-    SettingsPatch, SyncSummary, Theme, ValidatedSend, WalletError, WalletManager,
+    ErrorCategory, Field, FieldError, Language, PaymentUri, QrCode, RpcChainClient, SecretString,
+    SendReceipt, SettingsPatch, SyncSummary, Theme, ValidatedSend, WalletError, WalletManager,
     MAX_RESTORE_ADDRESS_GAP, RESTORE_ADDRESS_GAP, SEED_CONFIRM_PHRASE, SEED_EXPORT_WARNING,
     SEND_CONFIRM_PHRASE, WALLET_CORE_VERSION, WALLET_FORMAT,
 };
@@ -428,6 +428,7 @@ struct ApiError {
     message: String,
     field: Option<String>,
     allow: Option<&'static str>,
+    hint: Option<String>,
 }
 
 impl ApiError {
@@ -438,6 +439,7 @@ impl ApiError {
             message: message.into(),
             field: None,
             allow: None,
+            hint: None,
         }
     }
 
@@ -448,6 +450,7 @@ impl ApiError {
             message: message.into(),
             field: Some(field.to_string()),
             allow: None,
+            hint: None,
         }
     }
 
@@ -458,7 +461,14 @@ impl ApiError {
 
     /// Convert a wallet-core form error, keeping its stable code and field.
     fn from_field(status: u16, error: FieldError) -> Self {
-        Self::validation(status, &error.code, error.message, core_field(error.field))
+        let message = error.message;
+        let api = Self::validation(
+            status,
+            &error.code,
+            message.clone(),
+            core_field(error.field),
+        );
+        with_human_hint(api, &message)
     }
 
     fn into_response(self) -> Response {
@@ -467,6 +477,9 @@ impl ApiError {
         error.insert("message".to_string(), Value::String(self.message));
         if let Some(field) = self.field {
             error.insert("field".to_string(), Value::String(field));
+        }
+        if let Some(hint) = self.hint {
+            error.insert("hint".to_string(), Value::String(hint));
         }
         let mut response = Response::json(
             self.status,
@@ -494,11 +507,31 @@ fn core_field(field: Field) -> &'static str {
     }
 }
 
+/// Attach a concrete next step for the error classes a first-time user hits
+/// most often (node down, bad address, wrong password, insufficient funds).
+fn with_human_hint(mut api: ApiError, message: &str) -> ApiError {
+    let human = kostacon_wallet_core::humanize_message(message);
+    if matches!(
+        human.category,
+        ErrorCategory::NodeNotRunning
+            | ErrorCategory::NodeUnauthorized
+            | ErrorCategory::InvalidPassword
+            | ErrorCategory::InvalidAddress
+            | ErrorCategory::InsufficientFunds
+    ) {
+        api.hint = Some(human.hint);
+    }
+    api
+}
+
 /// Map a wallet-core error to HTTP. Only stable codes and user-facing messages
 /// leave the server; secrets are never part of these errors.
 fn wallet_api_error(error: WalletError) -> ApiError {
     let code = error.code();
-    let message = error.to_string();
+    // v0.5.1: include the humanized explanation and next step alongside the
+    // stable machine code so the SPA never has to show raw transport errors.
+    let human = kostacon_wallet_core::humanize_error(&error);
+    let message = human.title.clone();
     let (status, field) = match &error {
         WalletError::Io(_) => (500, None),
         WalletError::WalletNotFound(_) => (404, None),
@@ -514,10 +547,12 @@ fn wallet_api_error(error: WalletError) -> ApiError {
         WalletError::Serde(_) => (500, None),
         WalletError::ConfirmationRequired(_) => (400, None),
     };
-    match field {
+    let mut api = match field {
         Some(field) => ApiError::validation(status, code, message, field),
         None => ApiError::new(status, code, message),
-    }
+    };
+    api.hint = Some(human.hint);
+    api
 }
 
 /// Send-path errors keep their field association so the form can highlight the
@@ -525,10 +560,16 @@ fn wallet_api_error(error: WalletError) -> ApiError {
 fn send_wallet_error(error: WalletError) -> ApiError {
     if let WalletError::InvalidInput(message) = &error {
         if message.contains("insufficient spendable balance") {
-            return ApiError::validation(400, "insufficient_funds", message.clone(), "amount");
+            return with_human_hint(
+                ApiError::validation(400, "insufficient_funds", message.clone(), "amount"),
+                message,
+            );
         }
         if message.contains("below the wallet dust limit") {
-            return ApiError::validation(400, "below_dust", message.clone(), "amount");
+            return with_human_hint(
+                ApiError::validation(400, "below_dust", message.clone(), "amount"),
+                message,
+            );
         }
         if message.contains("amount must be greater than zero") {
             return ApiError::validation(400, "amount_zero", message.clone(), "amount");
@@ -568,12 +609,13 @@ fn contact_api_error(error: WalletError) -> ApiError {
 
 fn import_backup_error(error: WalletError) -> ApiError {
     match &error {
-        WalletError::InvalidPassword => ApiError::validation(
-            400,
-            "invalid_password",
-            "invalid backup password",
-            "backup_password",
-        ),
+        WalletError::InvalidPassword => {
+            let human = kostacon_wallet_core::humanize_error(&error);
+            let mut api =
+                ApiError::validation(400, "invalid_password", human.title, "backup_password");
+            api.hint = Some(human.hint);
+            api
+        }
         WalletError::WalletAlreadyExists(_) => {
             ApiError::validation(409, "wallet_already_exists", error.to_string(), "name")
         }
@@ -949,6 +991,18 @@ fn dispatch_api(shared: &Arc<Shared>, request: &Request) -> Result<Response, Api
         },
         "/api/node/test" => match method {
             "POST" => handle_node_test(shared),
+            _ => Err(method_not_allowed("POST")),
+        },
+        "/api/devnet/status" => match method {
+            "GET" => handle_devnet_status(),
+            _ => Err(method_not_allowed("GET")),
+        },
+        "/api/devnet/up" => match method {
+            "POST" => handle_devnet_up(shared, request),
+            _ => Err(method_not_allowed("POST")),
+        },
+        "/api/devnet/faucet" => match method {
+            "POST" => handle_devnet_faucet(shared, request),
             _ => Err(method_not_allowed("POST")),
         },
         "/api/i18n" => match method {
@@ -1881,6 +1935,118 @@ fn handle_node_test(shared: &Shared) -> Result<Response, ApiError> {
             "error": error.to_string(),
         }))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Local devnet helpers (v0.5.1 onboarding)
+// ---------------------------------------------------------------------------
+
+fn devnet_api_error(err: kostacon_devnet::DevnetError) -> ApiError {
+    let human = kostacon_wallet_core::humanize_message(&err.to_string());
+    let mut api = ApiError::new(502, "devnet_error", human.title);
+    api.hint = Some(human.hint);
+    api
+}
+
+fn handle_devnet_status() -> Result<Response, ApiError> {
+    let dir = kostacon_devnet::default_devnet_dir();
+    let paths = kostacon_devnet::DevnetPaths::new(&dir);
+    match paths.read_state() {
+        Some(state) => {
+            let healthy = kostacon_devnet::is_node_healthy(&state.rpc_url);
+            Ok(ok(json!({
+                "configured": true,
+                "running": healthy,
+                "dir": dir,
+                "rpc_url": state.rpc_url,
+                "p2p_addr": state.p2p_addr,
+                "address": state.address,
+                "wallet_name": state.wallet_name,
+                "height": if healthy { kostacon_devnet::status(&dir).ok().and_then(|s| s.height) } else { None },
+            })))
+        }
+        None => Ok(ok(json!({
+            "configured": false,
+            "running": false,
+            "dir": dir,
+        }))),
+    }
+}
+
+fn handle_devnet_up(shared: &Shared, request: &Request) -> Result<Response, ApiError> {
+    let body = parse_json_body(request)?;
+    let address = body
+        .get("address")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let opts = kostacon_devnet::DevnetOptions {
+        dir: kostacon_devnet::default_devnet_dir(),
+        mine_to: address,
+        ..Default::default()
+    };
+    let info = kostacon_devnet::up(&opts).map_err(devnet_api_error)?;
+    let overridden = shared
+        .chain
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .overridden;
+    if !overridden {
+        let replacement = build_rpc_chain(&info.rpc_url, shared.rpc_token.clone(), false)
+            .map_err(wallet_api_error)?;
+        with_manager(shared, |manager| {
+            manager
+                .set_node_url(&info.rpc_url)
+                .map_err(wallet_api_error)?;
+            Ok(())
+        })?;
+        *shared
+            .chain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = replacement;
+    }
+    Ok(ok(json!({
+        "dir": info.dir,
+        "rpc_url": info.rpc_url,
+        "p2p_addr": info.p2p_addr,
+        "pid": info.pid,
+        "height": info.height,
+        "blocks_mined": info.blocks_mined,
+        "address": info.address,
+        "already_running": info.already_running,
+        "node_overridden": overridden,
+    })))
+}
+
+fn handle_devnet_faucet(shared: &Shared, request: &Request) -> Result<Response, ApiError> {
+    let body = parse_json_body(request)?;
+    let address = match body.get("address").and_then(Value::as_str).map(str::trim) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => with_manager(shared, |manager| {
+            let address = manager.current_address().map_err(wallet_api_error)?;
+            Ok(address.address)
+        })?,
+    };
+    let amount = body
+        .get("amount")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("10")
+        .to_string();
+    let atomic = kostacon_devnet::up::parse_amount_kst(&amount).map_err(devnet_api_error)?;
+    let result = kostacon_devnet::faucet(&kostacon_devnet::default_devnet_dir(), &address, atomic)
+        .map_err(devnet_api_error)?;
+    Ok(ok(json!({
+        "to": result.to,
+        "amount_atomic": result.amount_atomic,
+        "amount_kst": result.amount_kst,
+        "txid": result.txid,
+        "block_height": result.block_height,
+        "faucet_address": result.faucet_address,
+        "faucet_available_kst": result.faucet_available_kst,
+    })))
 }
 
 fn handle_i18n(shared: &Shared, request: &Request) -> Result<Response, ApiError> {

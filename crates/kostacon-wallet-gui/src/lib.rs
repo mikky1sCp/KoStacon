@@ -1,4 +1,4 @@
-//! KoStacon Wallet GUI — the v0.5.0 desktop-style wallet UI for the shared
+//! KoStacon Wallet GUI - the v0.5.1 desktop-style wallet UI for the shared
 //! `kostacon-wallet-core` engine, delivered as a **local web GUI (loopback)**.
 //!
 //! The requested native toolkits (egui/Tauri/Leptos) are not available in the

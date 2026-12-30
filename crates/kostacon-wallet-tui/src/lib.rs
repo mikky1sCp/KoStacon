@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! # KoStacon Wallet TUI (v0.5.0)
+//! # KoStacon Wallet TUI (v0.5.1)
 //!
 //! A dependency-light terminal wallet built on the shared `kostacon-wallet-core`
 //! engine. The interface is drawn with a small console/ANSI cell renderer (see
