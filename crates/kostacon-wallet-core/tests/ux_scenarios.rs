@@ -251,7 +251,7 @@ fn rpc_chain_client_syncs_and_broadcasts_against_loopback_server() {
     assert!(server.url().starts_with("http://127.0.0.1:"));
     let client = RpcChainClient::new(&server.url(), None).unwrap();
     assert_eq!(client.height().unwrap(), 17);
-    assert!(client.node_info().unwrap()["api_version"].as_u64() == Some(3));
+    assert!(client.node_info().unwrap()["api_version"].as_u64() == Some(4));
     let synced = mgr.sync(&client).unwrap();
     assert_eq!(synced.height, 17);
     assert!(synced.balance.available > 0);

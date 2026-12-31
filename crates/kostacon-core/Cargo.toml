@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "kostacon-core"
 version.workspace = true
 edition.workspace = true
@@ -23,3 +23,9 @@ blake3.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "matmul"
+harness = false
+required-features = ["pouw"]

@@ -1,8 +1,11 @@
-# KoStacon v0.5.1 - Quick Start (5 minutes)
+# KoStacon v0.6.0 - Quick Start (5 minutes)
 
 This walkthrough takes you from a fresh install to a funded test wallet, one
 test transaction and a clean shutdown. Everything runs locally against a
-throwaway devnet; **KoStacon is TESTNET ONLY and coins have no real value**.
+throwaway devnet; **KoStacon is TESTNET ONLY, has no external audit, and coins
+have no real value**. v0.6.0 wallets use ring sizes 8..=32 (default 16) and
+wallet-side calibrated decoy selection; see [SECURITY.md](SECURITY.md) and
+[docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md).
 
 ## 1. Install (about 30 seconds)
 
@@ -46,7 +49,7 @@ kostacon-devnet --version
 kostacon-doctor --version
 ```
 
-All should print `0.5.1`. If a binary is missing, see [FAQ.md](FAQ.md).
+All should print `0.6.0`. If a binary is missing, see [FAQ.md](FAQ.md). To upgrade an existing node datadir from v0.5.x, follow [docs/MIGRATION.md](docs/MIGRATION.md) (back up first; the schema v3 -> v4 migration is explicit and one-way).
 
 ## 2. Start a local devnet (about 20 seconds)
 
@@ -202,11 +205,11 @@ kostacon-doctor
 Example healthy output while the devnet is running:
 
 ```text
-KoStacon doctor v0.5.1 (TESTNET ONLY)
+KoStacon doctor v0.6.0 (TESTNET ONLY)
 Node: http://127.0.0.1:18081
 [OK]   Node reachable     getinfo answered (height 40, 0 peers)
-[OK]   Version            node 0.5.1, wallet tools 0.5.1; protocol 0.3.0 (expected 0.3.0), RPC API v3
-[OK]   RPC API            api_version=3, protocol_version=0.3.0
+[OK]   Version            node 0.6.0, wallet tools 0.6.0; protocol 0.6.0 (expected 0.6.0), RPC API v4
+[OK]   RPC API            api_version=4, protocol_version=0.6.0
 [OK]   Chain height       height 40, mempool 0 transaction(s)
 [WARN] Peers              0 connected peer(s)
 [OK]   Wallet             1 wallet(s) in ~/.kostacon/devnet/wallet; default: devnet; saved node URL: http://127.0.0.1:18081
@@ -241,7 +244,17 @@ Nothing outside the devnet directory is touched.
   contacts, auto-lock, settings and the CLI/TUI/GUI reference.
 * Read [FAQ.md](FAQ.md) for common questions and error fixes.
 * Read [SECURITY.md](SECURITY.md) before using KoStacon with anything you care
-  about (and remember: testnet coins have no real value).
+  about (and remember: testnet coins have no real value). v0.6.0 adds rings as
+  small as 8, wallet-side calibrated decoys, RBF, watch-only RPCs, peer scoring
+  and opt-in cover traffic; their limits are listed there.
 * To connect to an existing node instead of the devnet, set the node URL in
   **Settings** or pass `--node <URL>`; if the node requires a bearer token, set
   `KOSTACON_RPC_TOKEN`.
+* To watch addresses without a spend key, use the node's watch-only RPCs
+  (`createwatchwallet`, `watchonlyaddaddress`, `watchonlyoutputs`,
+  `watchonlybalance`); `watchonlysend` always refuses. A watch-only balance is
+  gross because spent status is unknown. See [docs/RPC.md](docs/RPC.md).
+* Published v0.6.0 measurements are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
+  privacy evidence in [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md), and
+  the audit-readiness package in [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md)
+  (no external audit has been performed).

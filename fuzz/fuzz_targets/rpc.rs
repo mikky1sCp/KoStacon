@@ -27,6 +27,14 @@ const METHODS: &[&str] = &[
     "submitblock",
     "getblocktemplate",
     "getmetrics",
+    // v0.6.0 watch-only / peer-reputation RPC surface
+    "createwatchwallet",
+    "watchonlyaddaddress",
+    "watchonlyoutputs",
+    "watchonlybalance",
+    "watchonlysend",
+    "getpeerscores",
+    "banpeer",
 ];
 
 fn backend() -> &'static Arc<NodeRpcBackend> {

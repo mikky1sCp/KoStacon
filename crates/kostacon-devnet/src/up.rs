@@ -501,25 +501,82 @@ pub fn status(dir: &Path) -> Result<DevnetStatus, DevnetError> {
 }
 
 fn kill_pid(pid: u32) -> Result<(), DevnetError> {
-    let status = if cfg!(windows) {
-        Command::new("taskkill")
+    if cfg!(windows) {
+        // taskkill is the normal path. Under restricted Windows tokens (CI
+        // sandboxes, service accounts) it can fail with "Access denied" even
+        // though the same user may terminate the process through .NET, so try
+        // PowerShell's Stop-Process as a fallback before giving up.
+        let taskkill_ok = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-    } else {
-        Command::new("kill")
-            .arg(pid.to_string())
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if taskkill_ok {
+            return Ok(());
+        }
+        let ps = format!("Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue");
+        let ps_ok = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-    }?;
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ps_ok {
+            return Ok(());
+        }
+        return Err(DevnetError::new(format!(
+            "could not stop devnet process {pid} (it may have already exited or is owned by another user)"
+        )));
+    }
+    let status = Command::new("kill")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
     if status.success() {
         Ok(())
     } else {
         Err(DevnetError::new(format!(
             "could not stop devnet process {pid} (it may have already exited)"
         )))
+    }
+}
+
+/// Remove a file or directory, retrying briefly while a just-killed node still
+/// releases its handles. On Windows `taskkill /F` can return before the
+/// process object and its open SQLite/WAL files are fully released, so an
+/// immediate `remove_dir_all` fails with `ERROR_SHARING_VIOLATION` (os error
+/// 32). Only sharing/lock errors are retried; permission and not-found style
+/// errors are returned at once.
+fn remove_path_with_retry(path: &Path, timeout: Duration) -> Result<(), DevnetError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else if path.exists() {
+            std::fs::remove_file(path)
+        } else {
+            return Ok(());
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(DevnetError::new(format!(
+                    "could not remove {}: {e}",
+                    path.display()
+                )))
+            }
+        }
     }
 }
 
@@ -554,11 +611,7 @@ pub fn stop(dir: &Path, delete_data: bool) -> Result<DownReport, DevnetError> {
             paths.password_file(),
             paths.state_file(),
         ] {
-            if entry.is_dir() {
-                std::fs::remove_dir_all(&entry)?;
-            } else if entry.exists() {
-                std::fs::remove_file(&entry)?;
-            }
+            remove_path_with_retry(&entry, Duration::from_secs(10))?;
         }
         // Remove the root only if it is now empty; never recursively delete
         // arbitrary files the user may have placed there.

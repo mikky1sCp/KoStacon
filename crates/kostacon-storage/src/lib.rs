@@ -1,4 +1,10 @@
-//! SQLite-backed storage, schema version 3 (KoStacon v0.3.0, bundled SQLite).
+//! SQLite-backed storage, schema version 4 (KoStacon v0.6.0, bundled SQLite).
+//!
+//! Schema 4 is additive over schema 3: it adds the persistent `mempool` table
+//! (v0.6.0 mempool persistence / RBF), the `peer_scores` table (v0.6.0 peer
+//! reputation) and a `schema_migrations` audit log. Chain tables, outputs,
+//! key images and the canonical chain are unchanged, so [`SqliteStorage::migrate_v3_to_v4`]
+//! upgrades a v0.5.0 database in place in one transaction without resyncing.
 //!
 //! Tables:
 //! * `blocks` вЂ” every known block (canonical and side branches), JSON encoded,
@@ -36,8 +42,9 @@
 
 #![forbid(unsafe_code)]
 
+use kostacon_core::mempool::{MempoolSnapshot, MempoolSnapshotEntry, MEMPOOL_SNAPSHOT_VERSION};
 use kostacon_core::params::{COINBASE_MATURITY, DECOY_MIN_AGE_BLOCKS};
-use kostacon_core::storage::{FinalityHaltRecord, Storage};
+use kostacon_core::storage::{FinalityHaltRecord, PeerScoreRecord, Storage};
 use kostacon_core::types::{Block, Hash32};
 use kostacon_core::CoreError;
 use kostacon_crypto::hash::{decompress_non_identity, hex_decode_32, hex_encode};
@@ -46,15 +53,30 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Current storage schema version written by v0.3.0.
-pub const SCHEMA_VERSION: &str = "3";
+/// Current storage schema version written by v0.6.0.
+pub const SCHEMA_VERSION: &str = "4";
+/// Schema version written by KoStacon v0.3.0-v0.5.x. Migrated in place with
+/// [`SqliteStorage::migrate_v3_to_v4`].
+pub const SCHEMA_VERSION_V0_3: &str = "3";
 /// Schema version written by KoStacon v0.2.0. Migrated explicitly with
-/// [`SqliteStorage::migrate_v2_to_v3`]; never opened directly.
+/// [`SqliteStorage::migrate_v2_to_v3`] (which now lands directly on schema 4).
 pub const SCHEMA_VERSION_V0_2: &str = "2";
 /// Schema version written by KoStacon v0.1.0. Rejected with an explicit error.
 pub const SCHEMA_VERSION_V0_1: &str = "1";
 /// Suffix of archived v0.2.0 chain tables created by `migrate_v2_to_v3`.
 pub const V2_ARCHIVE_SUFFIX: &str = "_v2_archive";
+
+/// Outcome of [`SqliteStorage::migrate_v3_to_v4`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct V3ToV4Report {
+    pub blocks_preserved: u64,
+    pub transactions_preserved: u64,
+    pub outputs_preserved: u64,
+    pub key_images_preserved: u64,
+    pub finality_halt_preserved: bool,
+    pub mempool_table_created: bool,
+    pub peer_scores_table_created: bool,
+}
 
 /// Outcome of [`SqliteStorage::migrate_v2_to_v3`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,6 +100,30 @@ pub struct SqliteStorage {
 fn storage_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Storage(e.to_string())
 }
+
+/// Schema v4 = v3 chain tables + v0.6.0 mempool / peer-score tables.
+const V4_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS mempool (
+    txid TEXT PRIMARY KEY,
+    fee_tier INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peer_scores (
+    addr TEXT PRIMARY KEY,
+    score INTEGER NOT NULL,
+    events INTEGER NOT NULL,
+    banned_until INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL,
+    note TEXT NOT NULL
+);
+"#;
 
 const V3_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS blocks (
@@ -178,8 +224,22 @@ fn read_schema_version(conn: &Connection) -> Result<Option<String>, CoreError> {
     .map_err(storage_err)
 }
 
+#[allow(dead_code)]
 fn create_v3_objects(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(V3_SCHEMA_SQL).map_err(storage_err)
+}
+
+/// Create the full current (schema 4) object set, idempotently.
+fn create_schema_objects(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(V3_SCHEMA_SQL).map_err(storage_err)?;
+    conn.execute_batch(V4_SCHEMA_SQL).map_err(storage_err)
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl SqliteStorage {
@@ -229,7 +289,7 @@ impl SqliteStorage {
                         "database has no schema_version meta key but already contains chain tables; refusing to open (export/resync from genesis)".into(),
                     ));
                 }
-                create_v3_objects(&conn)?;
+                create_schema_objects(&conn)?;
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
                     params![SCHEMA_VERSION],
@@ -237,11 +297,19 @@ impl SqliteStorage {
                 .map_err(storage_err)?;
             }
             Some(SCHEMA_VERSION) => {
-                create_v3_objects(&conn)?;
+                create_schema_objects(&conn)?;
+            }
+            Some(SCHEMA_VERSION_V0_3) => {
+                return Err(CoreError::Storage(
+                    "storage schema version 3 belongs to KoStacon v0.3.0-v0.5.x and is upgraded in place by v0.6.0 \
+                     (adds the mempool, peer_scores and schema_migrations tables; chain data is preserved); run the \
+                     explicit migration `SqliteStorage::migrate_v3_to_v4(path)` (kostacond `--migrate-storage`)"
+                        .into(),
+                ));
             }
             Some(SCHEMA_VERSION_V0_2) => {
                 return Err(CoreError::Storage(format!(
-                    "storage schema version 2 belongs to KoStacon v0.2.0 and cannot be opened directly by v0.3.0 \
+                    "storage schema version 2 belongs to KoStacon v0.2.0 and cannot be opened directly by v0.6.0 \
                      (genesis, transaction format and header hash domain changed); run the explicit migration \
                      `SqliteStorage::migrate_v2_to_v3(path)` (kostacond `--migrate-storage`) which archives the \
                      v0.2.0 chain tables to `*{V2_ARCHIVE_SUFFIX}` and lets the node resync from the v0.3.0 genesis; \
@@ -282,7 +350,12 @@ impl SqliteStorage {
             Some(SCHEMA_VERSION_V0_2) => {}
             Some(SCHEMA_VERSION) => {
                 return Err(CoreError::Storage(
-                    "database is already at storage schema version 3; nothing to migrate".into(),
+                    "database is already at the current storage schema version 4; nothing to migrate".into(),
+                ))
+            }
+            Some(SCHEMA_VERSION_V0_3) => {
+                return Err(CoreError::Storage(
+                    "database is at schema version 3; run `SqliteStorage::migrate_v3_to_v4` (in-place upgrade, chain data preserved) instead of the v2 archive migration".into(),
                 ))
             }
             Some(SCHEMA_VERSION_V0_1) => {
@@ -326,8 +399,8 @@ impl SqliteStorage {
             tx.execute_batch(&format!("ALTER TABLE {table} RENAME TO {archive};"))
                 .map_err(storage_err)?;
         }
-        // Create the fresh v3 schema (blocks/outputs no longer exist here).
-        create_v3_objects(&tx)?;
+        // Create the fresh current schema (blocks/outputs no longer exist here).
+        create_schema_objects(&tx)?;
         // Preserve operator meta keys; drop chain-state keys and archive the
         // v2 finality halt record rather than carrying a halt into a chain that
         // is about to be resynced from genesis.
@@ -380,6 +453,88 @@ impl SqliteStorage {
         tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_migration_archive_suffix', ?1)",
             params![V2_ARCHIVE_SUFFIX],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(4, ?1, ?2)",
+            params![
+                unix_now_secs() as i64,
+                "migrate_v2_to_v3: v2 chain tables archived, fresh v4 chain tables created"
+            ],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(report)
+    }
+
+    /// In-place schema migration from KoStacon v0.5.x (schema 3) to v0.6.0
+    /// (schema 4). Additive and atomic: chain tables (`blocks`, `transactions`,
+    /// `canonical`, `outputs`, `key_images`), the finality halt record and all
+    /// operator meta keys are preserved verbatim; only the new `mempool`,
+    /// `peer_scores` and `schema_migrations` tables are created. The node can
+    /// therefore resume on the same chain without resyncing.
+    pub fn migrate_v3_to_v4(path: impl AsRef<Path>) -> Result<V3ToV4Report, CoreError> {
+        let mut conn = Connection::open(path.as_ref()).map_err(storage_err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(storage_err)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .map_err(storage_err)?;
+        let version = read_schema_version(&conn)?;
+        match version.as_deref() {
+            Some(SCHEMA_VERSION_V0_3) => {}
+            Some(SCHEMA_VERSION) => {
+                return Err(CoreError::Storage(
+                    "database is already at storage schema version 4; nothing to migrate".into(),
+                ))
+            }
+            other => {
+                return Err(CoreError::Storage(format!(
+                    "expected storage schema version 3 for v3->v4 migration, found {other:?}"
+                )))
+            }
+        }
+        let tx = conn.transaction().map_err(storage_err)?;
+        let mut report = V3ToV4Report::default();
+        // Count what is preserved (diagnostic evidence that nothing was lost).
+        for (table, slot) in [
+            ("blocks", &mut report.blocks_preserved),
+            ("transactions", &mut report.transactions_preserved),
+            ("outputs", &mut report.outputs_preserved),
+            ("key_images", &mut report.key_images_preserved),
+        ] {
+            if table_exists(&tx, table)? {
+                *slot = table_row_count(&tx, table)?;
+            }
+        }
+        report.finality_halt_preserved = tx
+            .query_row("SELECT COUNT(*) FROM finality_halt WHERE id = 1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        let had_mempool = table_exists(&tx, "mempool")?;
+        let had_peer_scores = table_exists(&tx, "peer_scores")?;
+        tx.execute_batch(V4_SCHEMA_SQL).map_err(storage_err)?;
+        report.mempool_table_created = !had_mempool;
+        report.peer_scores_table_created = !had_peer_scores;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(4, ?1, ?2)",
+            params![
+                unix_now_secs() as i64,
+                "migrate_v3_to_v4: additive mempool/peer_scores/schema_migrations tables"
+            ],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
+            params![SCHEMA_VERSION],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_migrated_from', ?1)",
+            params![SCHEMA_VERSION_V0_3],
         )
         .map_err(storage_err)?;
         tx.commit().map_err(storage_err)?;
@@ -1079,5 +1234,188 @@ impl Storage for SqliteStorage {
             .map_err(storage_err)?;
         tx.commit().map_err(storage_err)?;
         Ok(())
+    }
+
+    fn save_mempool_snapshot(&self, snapshot: &MempoolSnapshot) -> Result<(), CoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        tx.execute("DELETE FROM mempool", []).map_err(storage_err)?;
+        for e in &snapshot.entries {
+            let txid = hex_encode(&e.tx.txid());
+            let data = serde_json::to_vec(&e.tx)
+                .map_err(|err| CoreError::Storage(format!("serialize mempool tx: {err}")))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO mempool(txid, fee_tier, received_at, seq, bytes, data) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    txid,
+                    e.fee_tier as i64,
+                    e.received_at as i64,
+                    e.seq as i64,
+                    e.bytes as i64,
+                    data
+                ],
+            )
+            .map_err(storage_err)?;
+        }
+        // Counters and RBF history live in a compact meta record so the table
+        // stays purely relational (one row per pending transaction).
+        #[derive(serde::Serialize)]
+        struct MempoolMeta<'a> {
+            version: u32,
+            next_seq: u64,
+            evicted_total: u64,
+            expired_total: u64,
+            rbf_replacements: u64,
+            replaced_by: &'a std::collections::HashMap<Hash32, Hash32>,
+        }
+        let meta = serde_json::to_string(&MempoolMeta {
+            version: snapshot.version,
+            next_seq: snapshot.next_seq,
+            evicted_total: snapshot.evicted_total,
+            expired_total: snapshot.expired_total,
+            rbf_replacements: snapshot.rbf_replacements,
+            replaced_by: &snapshot.replaced_by,
+        })
+        .map_err(|e| CoreError::Storage(format!("serialize mempool meta: {e}")))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('mempool_snapshot_meta', ?1)",
+            params![meta],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn load_mempool_snapshot(&self) -> Result<Option<MempoolSnapshot>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let meta_json: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='mempool_snapshot_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        let mut stmt = conn
+            .prepare("SELECT fee_tier, received_at, seq, bytes, data FROM mempool ORDER BY seq ASC")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .map_err(storage_err)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (fee_tier, received_at, seq, bytes, data) = row.map_err(storage_err)?;
+            let tx: kostacon_core::types::Transaction =
+                serde_json::from_slice(&data).map_err(|e| {
+                    CoreError::Storage(format!("stored mempool transaction undecodable: {e}"))
+                })?;
+            entries.push(MempoolSnapshotEntry {
+                tx,
+                fee_tier: fee_tier.clamp(0, 255) as u8,
+                received_at: received_at.max(0) as u64,
+                seq: seq.max(0) as u64,
+                bytes: bytes.max(0) as usize,
+            });
+        }
+        if entries.is_empty() && meta_json.is_none() {
+            return Ok(None);
+        }
+        let mut snapshot = MempoolSnapshot {
+            version: MEMPOOL_SNAPSHOT_VERSION,
+            entries,
+            ..MempoolSnapshot::default()
+        };
+        if let Some(json) = meta_json {
+            #[derive(serde::Deserialize)]
+            struct MempoolMeta {
+                version: u32,
+                #[serde(default)]
+                next_seq: u64,
+                #[serde(default)]
+                evicted_total: u64,
+                #[serde(default)]
+                expired_total: u64,
+                #[serde(default)]
+                rbf_replacements: u64,
+                #[serde(default)]
+                replaced_by: std::collections::HashMap<Hash32, Hash32>,
+            }
+            let m: MempoolMeta = serde_json::from_str(&json)
+                .map_err(|e| CoreError::Storage(format!("parse mempool meta: {e}")))?;
+            snapshot.version = m.version;
+            snapshot.next_seq = m.next_seq;
+            snapshot.evicted_total = m.evicted_total;
+            snapshot.expired_total = m.expired_total;
+            snapshot.rbf_replacements = m.rbf_replacements;
+            snapshot.replaced_by = m.replaced_by;
+        }
+        Ok(Some(snapshot))
+    }
+
+    fn save_peer_scores(&self, records: &[PeerScoreRecord]) -> Result<(), CoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let tx = conn.transaction().map_err(storage_err)?;
+        tx.execute("DELETE FROM peer_scores", [])
+            .map_err(storage_err)?;
+        for r in records {
+            tx.execute(
+                "INSERT OR REPLACE INTO peer_scores(addr, score, events, banned_until, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    r.addr,
+                    r.score,
+                    r.events as i64,
+                    r.banned_until as i64,
+                    r.updated_at as i64
+                ],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    fn load_peer_scores(&self) -> Result<Vec<PeerScoreRecord>, CoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Storage("storage mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare("SELECT addr, score, events, banned_until, updated_at FROM peer_scores")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PeerScoreRecord {
+                    addr: r.get(0)?,
+                    score: r.get(1)?,
+                    events: r.get::<_, i64>(2)?.max(0) as u64,
+                    banned_until: r.get::<_, i64>(3)?.max(0) as u64,
+                    updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+                })
+            })
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err)?);
+        }
+        Ok(out)
     }
 }

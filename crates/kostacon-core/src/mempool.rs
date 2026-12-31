@@ -21,12 +21,16 @@ use crate::error::CoreError;
 use crate::params::MAX_FEE_TIER;
 use crate::types::{ChainState, Hash32, Transaction};
 use crate::validation::validate_regular_transaction;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MEMPOOL_MAX_TXS: usize = 1024;
 pub const DEFAULT_MEMPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MEMPOOL_TTL_SECS: u64 = 3600;
+/// Version tag of the persisted mempool snapshot format (v0.6.0).
+pub const MEMPOOL_SNAPSHOT_VERSION: u32 = 1;
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -72,6 +76,48 @@ pub struct MempoolEntryInfo {
     pub seq: u64,
 }
 
+/// One persisted mempool entry (v0.6.0 mempool persistence). `received_at` is
+/// preserved across restarts so TTL expiry continues to count from the
+/// original arrival time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MempoolSnapshotEntry {
+    pub tx: Transaction,
+    pub fee_tier: u8,
+    pub received_at: u64,
+    pub seq: u64,
+    pub bytes: usize,
+}
+
+/// Portable, storage-agnostic mempool snapshot. `Mempool::save_to_path` /
+/// `load_from_path` write it atomically (temp file + rename) and the node
+/// storage trait persists the same structure in schema v4's `mempool` table.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MempoolSnapshot {
+    pub version: u32,
+    pub next_seq: u64,
+    pub evicted_total: u64,
+    pub expired_total: u64,
+    #[serde(default)]
+    pub rbf_replacements: u64,
+    #[serde(default)]
+    pub replaced_by: HashMap<Hash32, Hash32>,
+    pub entries: Vec<MempoolSnapshotEntry>,
+}
+
+impl Default for MempoolSnapshot {
+    fn default() -> Self {
+        Self {
+            version: MEMPOOL_SNAPSHOT_VERSION,
+            next_seq: 0,
+            evicted_total: 0,
+            expired_total: 0,
+            rbf_replacements: 0,
+            replaced_by: HashMap::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
 /// Priority key: higher tier first, then earlier arrival (FIFO within a tier).
 fn priority_key(e: &Entry) -> (std::cmp::Reverse<u8>, u64, u64) {
     (std::cmp::Reverse(e.fee_tier), e.received_at, e.seq)
@@ -87,6 +133,9 @@ pub struct Mempool {
     next_seq: u64,
     evicted_total: u64,
     expired_total: u64,
+    rbf_replacements: u64,
+    /// Old txid -> replacement txid for accepted Replace-By-Fee transactions.
+    replaced_by: HashMap<Hash32, Hash32>,
 }
 
 impl Mempool {
@@ -123,6 +172,187 @@ impl Mempool {
 
     pub fn expired_total(&self) -> u64 {
         self.expired_total
+    }
+
+    /// Number of accepted Replace-By-Fee replacements since creation.
+    pub fn rbf_replacements(&self) -> u64 {
+        self.rbf_replacements
+    }
+
+    /// Replacement txid for a txid that was evicted by RBF, if any.
+    pub fn replaced_by(&self, old_txid: &Hash32) -> Option<&Hash32> {
+        self.replaced_by.get(old_txid)
+    }
+
+    /// Snapshot of every retained entry (with original arrival timestamps) plus
+    /// counters, suitable for persistence across restarts.
+    pub fn snapshot(&self) -> MempoolSnapshot {
+        let mut entries: Vec<MempoolSnapshotEntry> = self
+            .txs
+            .iter()
+            .map(|(txid, e)| {
+                let _ = txid;
+                MempoolSnapshotEntry {
+                    tx: e.tx.clone(),
+                    fee_tier: e.fee_tier,
+                    received_at: e.received_at,
+                    seq: e.seq,
+                    bytes: e.bytes,
+                }
+            })
+            .collect();
+        entries.sort_by_key(|e| e.seq);
+        MempoolSnapshot {
+            version: MEMPOOL_SNAPSHOT_VERSION,
+            next_seq: self.next_seq,
+            evicted_total: self.evicted_total,
+            expired_total: self.expired_total,
+            rbf_replacements: self.rbf_replacements,
+            replaced_by: self.replaced_by.clone(),
+            entries,
+        }
+    }
+
+    /// Build a pool from a snapshot without validation (used by tests and as
+    /// the first step of [`Mempool::restore_snapshot_at`]). Derived indexes
+    /// (`txids`, `spent_key_images`, `total_bytes`) are recomputed.
+    pub fn from_snapshot(config: MempoolConfig, snapshot: &MempoolSnapshot) -> Self {
+        let mut pool = Mempool {
+            config,
+            evicted_total: snapshot.evicted_total,
+            expired_total: snapshot.expired_total,
+            rbf_replacements: snapshot.rbf_replacements,
+            replaced_by: snapshot.replaced_by.clone(),
+            next_seq: snapshot.next_seq,
+            ..Self::default()
+        };
+        let mut entries: Vec<MempoolSnapshotEntry> = snapshot.entries.clone();
+        entries.sort_by_key(|e| e.seq);
+        for e in entries {
+            let txid = e.tx.txid();
+            if pool.txs.contains_key(&txid) {
+                continue;
+            }
+            let bytes = e.tx.weight_bytes();
+            for input in &e.tx.inputs {
+                pool.spent_key_images.insert(input.key_image);
+            }
+            pool.txids.insert(txid);
+            pool.total_bytes = pool.total_bytes.saturating_add(bytes);
+            pool.next_seq = pool.next_seq.max(e.seq.saturating_add(1));
+            pool.txs.insert(
+                txid,
+                Entry {
+                    fee_tier: e.fee_tier,
+                    received_at: e.received_at,
+                    seq: e.seq,
+                    bytes,
+                    tx: e.tx,
+                },
+            );
+        }
+        pool
+    }
+
+    /// Restore a persisted snapshot against the current chain state: expired
+    /// entries (TTL counted from the original `received_at`), transactions
+    /// that are now invalid or already mined, and conflicting duplicates are
+    /// dropped. Returns the number of transactions kept.
+    pub fn restore_snapshot_at(
+        &mut self,
+        snapshot: &MempoolSnapshot,
+        state: &ChainState,
+        next_height: u64,
+        now: u64,
+    ) -> usize {
+        let config = self.config.clone();
+        let mut restored = Mempool {
+            config,
+            evicted_total: snapshot.evicted_total,
+            expired_total: snapshot.expired_total,
+            rbf_replacements: snapshot.rbf_replacements,
+            replaced_by: snapshot.replaced_by.clone(),
+            ..Self::default()
+        };
+        let mut entries: Vec<MempoolSnapshotEntry> = snapshot.entries.clone();
+        // Earlier arrivals first so within-tier FIFO order and seq numbering
+        // are preserved after a restart.
+        entries.sort_by_key(|e| (e.received_at, e.seq));
+        for e in entries {
+            if restored.config.ttl_secs > 0
+                && now.saturating_sub(e.received_at) > restored.config.ttl_secs
+            {
+                restored.expired_total = restored.expired_total.saturating_add(1);
+                continue;
+            }
+            // Keep the original arrival time so TTL still expires relative to
+            // first receipt, and restore the original sequence number so FIFO
+            // tie-breaking and audit records stay stable across restarts.
+            let prev_seq = e.seq;
+            let txid = e.tx.txid();
+            if restored
+                .add_at(e.tx, state, next_height, e.received_at)
+                .is_ok()
+            {
+                if let Some(entry) = restored.txs.get_mut(&txid) {
+                    entry.seq = prev_seq;
+                }
+            }
+        }
+        // Preserve the snapshot's sequence counter if it is ahead (e.g. after
+        // expiry) so new entries never reuse an old seq.
+        restored.next_seq = restored.next_seq.max(snapshot.next_seq);
+        *self = restored;
+        self.len()
+    }
+
+    /// Persist this mempool atomically to `path` (JSON snapshot written to a
+    /// sibling temp file, fsynced, then renamed over the destination).
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| CoreError::Storage(format!("create mempool snapshot dir: {e}")))?;
+            }
+        }
+        let data = serde_json::to_vec(&self.snapshot())
+            .map_err(|e| CoreError::Storage(format!("serialize mempool snapshot: {e}")))?;
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| CoreError::Storage(format!("create mempool snapshot tmp: {e}")))?;
+            f.write_all(&data)
+                .map_err(|e| CoreError::Storage(format!("write mempool snapshot: {e}")))?;
+            f.sync_all()
+                .map_err(|e| CoreError::Storage(format!("fsync mempool snapshot: {e}")))?;
+        }
+        std::fs::rename(&tmp, path)
+            .map_err(|e| CoreError::Storage(format!("rename mempool snapshot: {e}")))?;
+        Ok(())
+    }
+
+    /// Read a snapshot file. A missing file is `Ok(None)`; a corrupt/truncated
+    /// file is an explicit error (callers treat it as an empty pool and log).
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Option<MempoolSnapshot>, CoreError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let data = std::fs::read(path)
+            .map_err(|e| CoreError::Storage(format!("read mempool snapshot: {e}")))?;
+        let snapshot: MempoolSnapshot = serde_json::from_slice(&data)
+            .map_err(|e| CoreError::Storage(format!("parse mempool snapshot: {e}")))?;
+        if snapshot.version != MEMPOOL_SNAPSHOT_VERSION {
+            return Err(CoreError::Storage(format!(
+                "unsupported mempool snapshot version {} (expected {MEMPOOL_SNAPSHOT_VERSION})",
+                snapshot.version
+            )));
+        }
+        Ok(Some(snapshot))
     }
 
     pub fn contains(&self, txid: &Hash32) -> bool {
@@ -266,13 +496,75 @@ impl Mempool {
             )));
         }
         self.prune_expired_locked(now);
-        validate_regular_transaction(&tx, state, &self.spent_key_images, &self.txids, next_height)?;
+
+        // Replace-By-Fee (v0.6.0): a replacement must spend exactly the same
+        // key images (the same real inputs) and declare a strictly higher
+        // public fee tier. The exact fee is hidden, so the tier is the only
+        // sound, consensus-verifiable ordering signal; equal or lower tiers
+        // never replace. Any other key-image conflict is rejected as before.
+        let new_key_images: HashSet<[u8; 32]> = tx.inputs.iter().map(|i| i.key_image).collect();
+        let conflicts: Vec<Hash32> = self
+            .txs
+            .iter()
+            .filter(|(_, e)| {
+                e.tx.inputs
+                    .iter()
+                    .any(|i| new_key_images.contains(&i.key_image))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut replace_id: Option<Hash32> = None;
+        if !conflicts.is_empty() {
+            if conflicts.len() == 1 {
+                let old_id = conflicts[0];
+                if let Some(old) = self.txs.get(&old_id) {
+                    let old_key_images: HashSet<[u8; 32]> =
+                        old.tx.inputs.iter().map(|i| i.key_image).collect();
+                    if old_key_images == new_key_images && tx.fee_tier > old.fee_tier {
+                        replace_id = Some(old_id);
+                    }
+                }
+            }
+            if replace_id.is_none() {
+                return Err(CoreError::InvalidTransaction(format!(
+                    "input key image already spent in mempool ({} conflicting tx(s)); \
+                     RBF requires the identical input set and a strictly higher fee tier",
+                    conflicts.len()
+                )));
+            }
+        }
+
+        // Validate against chain state plus mempool entries other than the
+        // transaction being replaced.
+        let replaced_txid = replace_id;
+        let replaced_key_images: HashSet<[u8; 32]> = replaced_txid
+            .and_then(|id| self.txs.get(&id))
+            .map(|e| e.tx.inputs.iter().map(|i| i.key_image).collect())
+            .unwrap_or_default();
+        let extra_key_images: HashSet<[u8; 32]> = self
+            .spent_key_images
+            .difference(&replaced_key_images)
+            .copied()
+            .collect();
+        let extra_txids: HashSet<Hash32> = self
+            .txids
+            .iter()
+            .filter(|id| Some(**id) != replaced_txid)
+            .copied()
+            .collect();
+        validate_regular_transaction(&tx, state, &extra_key_images, &extra_txids, next_height)?;
         let bytes = tx.weight_bytes();
         if self.config.max_txs == 0 || bytes > self.config.max_bytes {
             return Err(CoreError::InvalidTransaction(format!(
                 "transaction size {bytes} exceeds mempool byte limit {}",
                 self.config.max_bytes
             )));
+        }
+        // The replaced transaction is removed only after validation succeeded.
+        if let Some(old_id) = replace_id {
+            self.remove_entry(&old_id);
+            self.replaced_by.insert(old_id, txid);
+            self.rbf_replacements = self.rbf_replacements.saturating_add(1);
         }
 
         // Evict lower-priority entries while over limits. A new entry is

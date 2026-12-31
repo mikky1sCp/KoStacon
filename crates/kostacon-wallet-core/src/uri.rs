@@ -1,7 +1,7 @@
 //! BIP21-style KoStacon payment URIs:
 //! `kostacon:<address>?amount=<KST>&token=kst&label=<name>&message=<text>`.
 //!
-//! v0.5.1 supports only the native KST asset (`token=kst`, case-insensitive);
+//! v0.6.0 supports only the native KST asset (`token=kst`, case-insensitive);
 //! any other token is rejected because tokens are a v0.6.0+ protocol feature.
 //! Unknown query parameters and duplicate keys are rejected to keep signed
 //! payment requests unambiguous.
@@ -194,7 +194,7 @@ impl PaymentUri {
                         }
                         if !value.eq_ignore_ascii_case(NATIVE_TOKEN) {
                             return Err(uri_err(format!(
-                                "unsupported token '{value}': v0.5.1 supports only native KST"
+                                "unsupported token '{value}': v0.6.0 supports only native KST"
                             )));
                         }
                         token = Some(NATIVE_TOKEN.to_string());

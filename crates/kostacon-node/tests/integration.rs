@@ -235,13 +235,13 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
 
     let info0 = a.rpc("getinfo", json!([]));
     assert_eq!(info0["height"], 0);
-    assert_eq!(info0["version"], "0.5.1");
-    assert_eq!(info0["protocol_version"], "0.3.0");
-    assert_eq!(info0["api_version"], 3);
+    assert_eq!(info0["version"], "0.6.0");
+    assert_eq!(info0["protocol_version"], "0.6.0");
+    assert_eq!(info0["api_version"], 4);
     assert_eq!(info0["p2p_protocol_version"], 3);
-    assert_eq!(info0["privacy"]["ring_size"], 8);
+    assert_eq!(info0["privacy"]["ring_size"], 16);
     assert_eq!(info0["privacy"]["min_ring_size"], 8);
-    assert_eq!(info0["privacy"]["max_ring_size"], 16);
+    assert_eq!(info0["privacy"]["max_ring_size"], 32);
     assert_eq!(info0["privacy"]["range_bits"], 64);
     assert_eq!(
         info0["privacy"]["ring_signature"],
@@ -258,10 +258,9 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     );
     assert_eq!(info0["engine"], "sha256-pow-v3-lwma");
     assert_eq!(info0["engine_pouw"], false);
-    assert!(info0["privacy"]["decoy_selection"]
-        .as_str()
-        .unwrap()
-        .contains("gamma(k=19.28"));
+    let decoy_policy = info0["privacy"]["decoy_selection"].as_str().unwrap();
+    assert!(decoy_policy.contains("wallet-driven calibrated gamma"));
+    assert!(decoy_policy.contains("fallback k=19.28 theta=1.0"));
     assert_eq!(
         info0["privacy"]["cover_traffic"]["default"],
         "off (opt-in via --cover-traffic / config cover_traffic = true)"
@@ -351,7 +350,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     // getwalletinfo exposes the wallet state (subaddresses, encryption).
     let winfo = a.rpc("getwalletinfo", json!([]));
     assert_eq!(winfo["encrypted_at_rest"], false);
-    assert_eq!(winfo["ring_size"], 8);
+    assert_eq!(winfo["ring_size"], 16);
     assert_eq!(winfo["address_count"], 1);
     assert!(winfo["warning"]
         .as_str()
@@ -383,11 +382,13 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     assert_eq!(tx1_json["version"], 3);
     assert_eq!(tx1_json["fee_tier"], 0);
     assert_eq!(tx1_json["inputs"].as_array().unwrap().len(), 1);
-    // v0.3.0 consensus policy: ring of 8 (1 real + 7 gamma-weighted decoys) by default.
-    assert_eq!(tx1_json["inputs"][0]["ring"].as_array().unwrap().len(), 8);
+    // v0.6.0 consensus policy: configurable ring 8..=32 (wallet default 16,
+    // bounded by the number of mature outputs on this 20-block chain).
+    let ring_len = tx1_json["inputs"][0]["ring"].as_array().unwrap().len();
+    assert!((8..=32).contains(&ring_len), "ring len {ring_len}");
     let sig = &tx1_json["inputs"][0]["signature"];
     assert!(sig["c1"].is_string() && sig["d"].is_string());
-    assert_eq!(sig["s"].as_array().unwrap().len(), 8);
+    assert_eq!(sig["s"].as_array().unwrap().len(), ring_len);
     assert!(
         sig.get("c0").is_none() && sig.get("t").is_none(),
         "legacy bLSAG fields leaked"
@@ -497,7 +498,7 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
     // Mempool-level double spend: tx2 reuses the key image of tx1.
     let err = a.rpc_err("sendrawtransaction", json!([tx2_json.clone()]));
     assert!(
-        err.contains("double spend"),
+        err.contains("double spend") || err.contains("already spent in mempool"),
         "expected mempool double-spend rejection, got: {err}"
     );
     assert_eq!(a.rpc("getmempoolinfo", json!([]))["size"], 1);
@@ -648,14 +649,14 @@ fn two_nodes_sync_mine_private_tx_double_spend_range_proof_restart_and_rpc_priva
             .as_array()
             .unwrap()
             .len(),
-        8
+        ring_len
     );
     assert_eq!(
         raw1_hex_decoded["inputs"][0]["signature"]["s"]
             .as_array()
             .unwrap()
             .len(),
-        8
+        ring_len
     );
     assert_eq!(raw1_hex_decoded["outputs"].as_array().unwrap().len(), 2);
     assert!(raw1_hex_decoded["tx_pub_key"].is_array());

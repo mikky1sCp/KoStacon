@@ -1,13 +1,14 @@
-//! `kostacond` — KoStacon v0.5.1 full node daemon.
+//! `kostacond` — KoStacon v0.6.0 full node daemon.
 //!
-//! Wires together: embedded genesis, SQLite storage (schema v3, with explicit
-//! v2 -> v3 migration via `--migrate-storage`), chain service (CLSAG rings,
+//! Wires together: embedded genesis, SQLite storage (schema v4, with explicit
+//! in-place v3 -> v4 and archival v2 -> v4 migration via `--migrate-storage`),
+//! chain service (CLSAG rings,
 //! Bulletproofs, LWMA / cost-aware LWMA, persistent finality halt, fee-tiered
 //! mempool), embedded wallet (BIP39 seed, subaddresses, Argon2id +
 //! AES-256-GCM at rest by default), P2P network (headers-first sync,
 //! Dandelion++ with epochs and per-hop p_fluff, SPV proofs, optional cover
 //! traffic, optional Tor SOCKS5 transport for `.onion` peers) and JSON-RPC API
-//! v3 over HTTP/1.1 or TLS (rustls, feature `tls`).
+//! v4 (v3 requests accepted) over HTTP/1.1 or TLS (rustls, feature `tls`).
 //!
 //! Build/run:
 //! ```text
@@ -42,7 +43,7 @@ use kostacon_node::genesis::genesis_block;
 use kostacon_node::rpc_backend::NodeRpcBackend;
 #[cfg(feature = "cover_traffic")]
 use kostacon_node::service::COVER_TRAFFIC_RESERVE;
-use kostacon_node::service::{select_engine, NodeService, AGENT};
+use kostacon_node::service::{select_engine, NodeService, AGENT, COVER_TRAFFIC_AMOUNT};
 use kostacon_rpc::{RateLimitConfig, RpcConfig, RpcServer, TlsConfig};
 use kostacon_storage::SqliteStorage;
 use std::io::Write;
@@ -51,7 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "\
- kostacond 0.5.1 — KoStacon private blockchain full node
+ kostacond 0.6.0 — KoStacon private blockchain full node
 
 USAGE:
     kostacond [OPTIONS]
@@ -86,6 +87,8 @@ OPTIONS:
         --cover-traffic          Enable optional cover traffic (self-transfers, default OFF;
                                  requires a binary built with --features cover_traffic)
         --cover-traffic-interval <SECS>  Cover traffic period [default: 60]
+        --cover-traffic-amount-atomic <N>  Value moved by each cover self-transfer,
+                                 in atomic units (1 KST = 100000000) [default: 100000000]
         --no-encryption          Explicitly allow a PLAINTEXT wallet file (dev only;
                                  prints a warning). By default KOSTACOND_WALLET_PASSWORD
                                  is required.
@@ -95,7 +98,8 @@ OPTIONS:
         --require-mtls-admin     Require a verified client certificate for admin RPC methods
         --rpc-rate-limit <N>     RPC requests/second per IP; 0 disables [default: 100]
         --rpc-burst <N>          RPC burst per IP [default: 200]
-        --migrate-storage        Migrate chain.sqlite schema v2 -> v3 (archives v2 tables)
+        --migrate-storage        Migrate chain.sqlite: v3 -> v4 in place (chain data kept),
+                         or v2 -> v4 by archiving v2 tables (resync required).
                                  and exit
     -h, --help                   Print help
     -V, --version                Print version
@@ -146,6 +150,8 @@ struct Cli {
     no_encryption: bool,
     cover_traffic: bool,
     cover_traffic_interval: Duration,
+    /// Value moved by each cover self-transfer, in atomic units.
+    cover_traffic_amount: u64,
     migrate_storage: bool,
     config_path: Option<PathBuf>,
 }
@@ -168,6 +174,7 @@ impl Cli {
             no_encryption: false,
             cover_traffic: false,
             cover_traffic_interval: Duration::from_secs(60),
+            cover_traffic_amount: COVER_TRAFFIC_AMOUNT,
             migrate_storage: false,
             config_path: None,
         }
@@ -316,6 +323,9 @@ fn apply_setting(cli: &mut Cli, key: &str, value: &str) -> Result<(), String> {
             }
             cli.cover_traffic_interval = Duration::from_secs(n);
         }
+        "cover_traffic_amount_atomic" => {
+            cli.cover_traffic_amount = parse_u64_arg(key, value)?;
+        }
         "tls_cert" => cli.tls_cert = Some(PathBuf::from(strip_quotes(value))),
         "tls_key" => cli.tls_key = Some(PathBuf::from(strip_quotes(value))),
         "tls_client_ca" => cli.tls_client_ca = Some(PathBuf::from(strip_quotes(value))),
@@ -434,6 +444,9 @@ fn apply_flag(cli: &mut Cli, flag: &str, value: Option<&str>) -> Result<(), Stri
         "--transport" => apply_setting(cli, "transport", val()?)?,
         "--tor-proxy" => apply_setting(cli, "tor_proxy", val()?)?,
         "--cover-traffic-interval" => apply_setting(cli, "cover_traffic_interval_secs", val()?)?,
+        "--cover-traffic-amount-atomic" => {
+            apply_setting(cli, "cover_traffic_amount_atomic", val()?)?
+        }
         "--tls-cert" => apply_setting(cli, "tls_cert", val()?)?,
         "--tls-key" => apply_setting(cli, "tls_key", val()?)?,
         "--tls-client-ca" => apply_setting(cli, "tls_client_ca", val()?)?,
@@ -532,8 +545,40 @@ fn run() -> Result<(), String> {
     let db_path = cli.datadir.join("chain.sqlite");
     let wallet_path = cli.datadir.join("wallet.json");
 
-    // Explicit v2 -> v3 schema migration (archives old tables, see docs/MIGRATION.md).
+    // Explicit storage schema migration (see docs/MIGRATION.md):
+    // * v3 -> v4 (v0.5.x -> v0.6.0): additive, in place, chain data preserved;
+    // * v2 -> v3 (v0.2.0 -> current): archives old tables, chain resync needed.
     if cli.migrate_storage {
+        if let Ok(report) = SqliteStorage::migrate_v3_to_v4(&db_path) {
+            println!(
+                "storage migration complete (schema v3 -> v4): {}",
+                db_path.display()
+            );
+            println!("  blocks preserved:         {}", report.blocks_preserved);
+            println!(
+                "  transactions preserved:   {}",
+                report.transactions_preserved
+            );
+            println!("  outputs preserved:        {}", report.outputs_preserved);
+            println!(
+                "  key images preserved:     {}",
+                report.key_images_preserved
+            );
+            println!(
+                "  finality halt preserved:  {}",
+                report.finality_halt_preserved
+            );
+            println!(
+                "  mempool table created:    {}",
+                report.mempool_table_created
+            );
+            println!(
+                "  peer_scores table created: {}",
+                report.peer_scores_table_created
+            );
+            println!("  note: chain data preserved; no resync required.");
+            return Ok(());
+        }
         let report = SqliteStorage::migrate_v2_to_v3(&db_path)
             .map_err(|e| format!("migrate storage {}: {e}", db_path.display()))?;
         println!("storage migration complete: {}", db_path.display());
@@ -665,10 +710,11 @@ fn run() -> Result<(), String> {
 
     #[cfg(feature = "cover_traffic")]
     let _cover_thread = if cli.cover_traffic {
+        service.set_cover_traffic_amount(cli.cover_traffic_amount);
         let handle = service.start_cover_traffic(cli.cover_traffic_interval);
         eprintln!(
-            "[privacy] cover traffic ENABLED: self-transfer every {:?} (reserve {} atomic, aggregate-only logs)",
-            cli.cover_traffic_interval, COVER_TRAFFIC_RESERVE
+            "[privacy] cover traffic ENABLED: self-transfer of {} atomic every {:?} (reserve {} atomic, aggregate-only logs)",
+            cli.cover_traffic_amount, cli.cover_traffic_interval, COVER_TRAFFIC_RESERVE
         );
         Some(handle)
     } else {

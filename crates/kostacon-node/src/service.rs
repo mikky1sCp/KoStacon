@@ -49,7 +49,9 @@ use kostacon_core::params::{
     block_subsidy, BLOCK_VERSION, FINALITY_DEPTH, GENESIS_TIMESTAMP, MAX_FUTURE_DRIFT_SECS, MIN_FEE,
 };
 use kostacon_core::storage::{FinalityHaltRecord, Storage};
-use kostacon_core::types::{Block, BlockHeader, ChainState, Hash32, Transaction, TxProof};
+use kostacon_core::types::{
+    Block, BlockHeader, ChainState, Hash32, OutPoint, Transaction, TxProof,
+};
 use kostacon_core::validation::{validate_block, validate_genesis};
 use kostacon_crypto::hash::{compress_point, generator_g, hex_encode};
 use kostacon_crypto::ring::compute_key_image;
@@ -59,8 +61,8 @@ use kostacon_net::network::{NodeApi, PeerInfo};
 use kostacon_net::protocol::{Message, VersionMessage};
 use kostacon_net::Network;
 use kostacon_wallet::{
-    Balance, HistoryRecord, OwnedOutput, OwnedOutputView, SubaddressView, Wallet,
-    WALLET_PLAINTEXT_WARNING, WALLET_V2_UPGRADE_NOTE,
+    Balance, HistoryRecord, OwnedOutput, OwnedOutputView, SubaddressView, Wallet, WatchOnlyOutput,
+    WatchOnlyWallet, WALLET_PLAINTEXT_WARNING, WALLET_V2_UPGRADE_NOTE,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -81,14 +83,15 @@ pub const GETSEED_PLAINTEXT_CONFIRM: &str = "SHOW_SEED";
 /// self-transfer; when compiled with `cover_traffic` the emitter skips its
 /// tick instead of draining the wallet.
 pub const COVER_TRAFFIC_RESERVE: u64 = 10 * MIN_FEE;
-/// Value moved by one cover-traffic self-transfer (1 KST). The value returns
-/// to the wallet (minus the burned minimum fee); it is deliberately a fixed
-/// modest payment rather than the whole balance. Spending the whole mature
-/// balance would consume every candidate that could serve as a ring decoy
-/// (the real inputs are excluded from decoy selection), so a cover
-/// transaction with `amount = available - reserve - fee` cannot be built on
-/// a young chain. A fixed 1 KST payment leaves the rest of the wallet as
-/// decoys and looks like an ordinary payment.
+/// Default value moved by one cover-traffic self-transfer (1 KST). The value
+/// returns to the wallet (minus the burned minimum fee); it is deliberately a
+/// modest payment rather than the whole balance, and is configurable per node
+/// via `set_cover_traffic_amount` / `--cover-traffic-amount-atomic`.
+/// Spending the whole mature balance would consume every candidate that could
+/// serve as a ring decoy (the real inputs are excluded from decoy selection),
+/// so a cover transaction with `amount = available - reserve - fee` cannot be
+/// built on a young chain. The default 1 KST payment leaves the rest of the
+/// wallet as decoys and looks like an ordinary payment.
 pub const COVER_TRAFFIC_AMOUNT: u64 = 100_000_000;
 /// Maximum number of header hashes requested per `Headers` batch when the batch
 /// does not extend our active tip.
@@ -230,6 +233,14 @@ pub struct ScanOutput {
     pub key_image: Option<String>,
 }
 
+/// Result of scanning with a watch-only (view-key-only) wallet.
+#[derive(Clone, Debug)]
+pub struct WatchOnlyScan {
+    pub outputs: Vec<WatchOnlyOutput>,
+    pub balance: Balance,
+    pub next_height: u64,
+}
+
 /// Result of scanning one wallet key pair against the active chain.
 #[derive(Clone, Debug)]
 pub struct WalletScan {
@@ -310,7 +321,16 @@ pub struct NodeService {
     peer_addrs_learned: AtomicU64,
     cover_tx_sent: AtomicU64,
     cover_tx_skipped: AtomicU64,
+    /// Value (atomic units) moved by each v0.6.0 cover self-transfer.
+    cover_tx_amount: AtomicU64,
     tx_rejected: AtomicU64,
+    /// Optional view-key-only wallet created via `createwatchwallet` (v0.6.0).
+    watch_only: Mutex<Option<WatchOnlyRuntime>>,
+}
+
+struct WatchOnlyRuntime {
+    wallet: WatchOnlyWallet,
+    outputs: Vec<WatchOnlyOutput>,
 }
 
 impl NodeService {
@@ -395,6 +415,17 @@ impl NodeService {
             inner.finality_halt = Some(record.reason);
         }
 
+        // v0.6.0 persistent mempool: restore the snapshot saved by the previous
+        // run, dropping expired, already-mined or now-invalid transactions.
+        if let Ok(Some(snapshot)) = storage.load_mempool_snapshot() {
+            let now = unix_now();
+            let next_height = inner.state.height + 1;
+            let kept = inner
+                .mempool
+                .restore_snapshot_at(&snapshot, &inner.state, next_height, now);
+            eprintln!("[mempool] restored {kept} transaction(s) from persistent snapshot");
+        }
+
         let wallet = if wallet_path.exists() {
             match &wallet_password {
                 Some(pw) => {
@@ -456,7 +487,9 @@ impl NodeService {
             peer_addrs_learned: AtomicU64::new(0),
             cover_tx_sent: AtomicU64::new(0),
             cover_tx_skipped: AtomicU64::new(0),
+            cover_tx_amount: AtomicU64::new(COVER_TRAFFIC_AMOUNT),
             tx_rejected: AtomicU64::new(0),
+            watch_only: Mutex::new(None),
         }))
     }
 
@@ -551,7 +584,79 @@ impl NodeService {
         })
     }
 
+    /// Persist the mempool snapshot to node storage (best effort; logs on error).
+    fn persist_mempool(&self, inner: &NodeInner) {
+        if let Err(e) = self
+            .storage
+            .save_mempool_snapshot(&inner.mempool.snapshot())
+        {
+            eprintln!("[mempool] WARNING: failed to persist mempool snapshot: {e}");
+        }
+    }
+
+    /// Persist the mempool snapshot explicitly (used by tests/operator tooling).
+    pub fn persist_mempool_now(&self) {
+        if let Ok(inner) = self.inner.lock() {
+            self.persist_mempool(&inner);
+        }
+    }
+
+    /// Persist current peer reputation records to storage (schema v4).
+    pub fn persist_peer_scores(&self) {
+        let Some(net) = self.network() else {
+            return;
+        };
+        let records: Vec<kostacon_core::storage::PeerScoreRecord> = net
+            .peer_scoring_snapshot()
+            .into_iter()
+            .map(|p| kostacon_core::storage::PeerScoreRecord {
+                addr: p.addr,
+                score: p.score,
+                events: p.events,
+                banned_until: p.banned_until,
+                updated_at: p.updated_at,
+            })
+            .collect();
+        if let Err(e) = self.storage.save_peer_scores(&records) {
+            eprintln!("[net] WARNING: failed to persist peer scores: {e}");
+        }
+    }
+
+    /// Snapshot of peer reputation records (diagnostics / RPC).
+    pub fn peer_score_snapshot(&self) -> Vec<kostacon_core::storage::PeerScoreRecord> {
+        self.network()
+            .map(|net| {
+                net.peer_scoring_snapshot()
+                    .into_iter()
+                    .map(|p| kostacon_core::storage::PeerScoreRecord {
+                        addr: p.addr,
+                        score: p.score,
+                        events: p.events,
+                        banned_until: p.banned_until,
+                        updated_at: p.updated_at,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn set_network(&self, network: &Arc<Network>) {
+        // Restore persisted peer reputation before accepting connections.
+        if let Ok(records) = self.storage.load_peer_scores() {
+            if !records.is_empty() {
+                let scores: Vec<kostacon_net::PeerScore> = records
+                    .into_iter()
+                    .map(|r| kostacon_net::PeerScore {
+                        addr: r.addr,
+                        score: r.score,
+                        events: r.events,
+                        banned_until: r.banned_until,
+                        updated_at: r.updated_at,
+                    })
+                    .collect();
+                network.load_peer_scores(&scores);
+            }
+        }
         if let Ok(mut g) = self.network.lock() {
             *g = Some(Arc::downgrade(network));
         }
@@ -561,6 +666,11 @@ impl NodeService {
         if let Ok(mut g) = self.listen_addr.lock() {
             *g = addr.to_string();
         }
+    }
+
+    /// Public accessor for the P2P network handle (used by RPC peer management).
+    pub fn network_handle(&self) -> Option<Arc<Network>> {
+        self.network()
     }
 
     fn network(&self) -> Option<Arc<Network>> {
@@ -598,6 +708,38 @@ impl NodeService {
             .lock()
             .map(|i| i.state.tip_hash)
             .unwrap_or([0u8; 32])
+    }
+
+    /// Ages (in blocks, relative to `next_height`) of every ring member of
+    /// `tx`, grouped by input. Used by diagnostics/privacy tests to compare
+    /// the empirical age distribution of decoy rings without revealing which
+    /// member is real. Returns `None` for unknown outpoints.
+    pub fn ring_member_ages(
+        &self,
+        tx: &Transaction,
+        next_height: u64,
+    ) -> Result<Vec<Vec<Option<u64>>>, CoreError> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| CoreError::Storage("node state mutex poisoned".into()))?;
+        Ok(tx
+            .inputs
+            .iter()
+            .map(|input| {
+                input
+                    .ring
+                    .iter()
+                    .map(|op: &OutPoint| {
+                        inner
+                            .state
+                            .outputs
+                            .get(op)
+                            .map(|meta| next_height.saturating_sub(meta.height))
+                    })
+                    .collect()
+            })
+            .collect())
     }
 
     pub fn block_count(&self) -> u64 {
@@ -1128,6 +1270,7 @@ impl NodeService {
             let mut new_pool = Mempool::new();
             new_pool.rebuild(candidates, &inner.state, next_height);
             inner.mempool = new_pool;
+            self.persist_mempool(inner);
             active_chain_changed = true;
             eprintln!(
                 "[chain] active tip height={} hash={} (reorg={} depth={})",
@@ -1229,8 +1372,11 @@ impl NodeService {
                 )));
             }
             let next_height = inner.state.height + 1;
-            let NodeInner { mempool, state, .. } = &mut *inner;
-            mempool.add(tx.clone(), state, next_height)?;
+            {
+                let NodeInner { mempool, state, .. } = &mut *inner;
+                mempool.add(tx.clone(), state, next_height)?;
+            }
+            self.persist_mempool(&inner);
             eprintln!(
                 "[mempool] accepted tx {} tier={} size={} bytes",
                 &hex_encode(&txid)[..16],
@@ -1674,9 +1820,10 @@ impl NodeService {
         self.wallet.lock().map(|w| w.ring_size()).unwrap_or(0)
     }
 
-    /// Configure the ring size (8..=16) the embedded wallet uses for new
-    /// transactions. The setting is per-process and not written to the wallet
-    /// file.
+    /// Configure the ring size (8..=32; valid and persisted by the embedded
+    /// wallet's `ring_size` field) used for new wallet transactions. The value
+    /// lives in the loaded wallet and is written the next time that wallet is
+    /// saved.
     pub fn wallet_set_ring_size(&self, ring_size: usize) -> Result<(), CoreError> {
         let mut w = self
             .wallet
@@ -1763,6 +1910,121 @@ impl NodeService {
     }
 
     // ------------------------------------------------------------------
+    // Watch-only wallet (v0.6.0)
+    // ------------------------------------------------------------------
+
+    /// Create a view-key-only wallet from a hex view secret and an address
+    /// string (main or subaddress). It can scan and report balance but can
+    /// never sign or spend.
+    pub fn create_watch_only_wallet(
+        &self,
+        view_key_hex: &str,
+        address_str: &str,
+    ) -> Result<(), CoreError> {
+        let address = Address::decode(address_str.trim())
+            .map_err(|e| CoreError::Wallet(format!("invalid address: {e}")))?;
+        let wallet = WatchOnlyWallet::from_address(view_key_hex, address)?;
+        let mut guard = self
+            .watch_only
+            .lock()
+            .map_err(|_| CoreError::Wallet("watch-only mutex poisoned".into()))?;
+        *guard = Some(WatchOnlyRuntime {
+            wallet,
+            outputs: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Add another address sharing the watch-only wallet's view key.
+    pub fn watch_only_add_address(&self, address_str: &str) -> Result<(), CoreError> {
+        let address = Address::decode(address_str.trim())
+            .map_err(|e| CoreError::Wallet(format!("invalid address: {e}")))?;
+        let mut guard = self
+            .watch_only
+            .lock()
+            .map_err(|_| CoreError::Wallet("watch-only mutex poisoned".into()))?;
+        let rt = guard.as_mut().ok_or_else(|| {
+            CoreError::Wallet("no watch-only wallet; call createwatchwallet first".into())
+        })?;
+        rt.wallet.add_address(address)
+    }
+
+    /// Add another address with its own view key (the built-in wallet derives
+    /// an independent view key per address index, so subaddresses use this).
+    pub fn watch_only_add_address_with_key(
+        &self,
+        view_key_hex: &str,
+        address_str: &str,
+    ) -> Result<(), CoreError> {
+        let address = Address::decode(address_str.trim())
+            .map_err(|e| CoreError::Wallet(format!("invalid address: {e}")))?;
+        let mut guard = self
+            .watch_only
+            .lock()
+            .map_err(|_| CoreError::Wallet("watch-only mutex poisoned".into()))?;
+        let rt = guard.as_mut().ok_or_else(|| {
+            CoreError::Wallet("no watch-only wallet; call createwatchwallet first".into())
+        })?;
+        rt.wallet.add_address_with_view_key(view_key_hex, address)
+    }
+
+    pub fn watch_only_exists(&self) -> bool {
+        self.watch_only.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Scan the active chain with the view key only. Range proofs are verified
+    /// for each recognised output before it is reported.
+    pub fn watch_only_scan(&self) -> Result<WatchOnlyScan, CoreError> {
+        let blocks: Vec<Block> = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| CoreError::Storage("node state mutex poisoned".into()))?;
+            inner
+                .active_chain
+                .iter()
+                .filter_map(|h| inner.blocks.get(h).cloned())
+                .collect()
+        };
+        let next_height = self.height() + 1;
+        let mut guard = self
+            .watch_only
+            .lock()
+            .map_err(|_| CoreError::Wallet("watch-only mutex poisoned".into()))?;
+        let rt = guard.as_mut().ok_or_else(|| {
+            CoreError::Wallet("no watch-only wallet; call createwatchwallet first".into())
+        })?;
+        let outputs = rt.wallet.scan_blocks(&blocks);
+        let balance = rt.wallet.balance_from_owned(&outputs, next_height);
+        rt.outputs = outputs.clone();
+        Ok(WatchOnlyScan {
+            outputs,
+            balance,
+            next_height,
+        })
+    }
+
+    pub fn watch_only_balance(&self) -> Result<Balance, CoreError> {
+        Ok(self.watch_only_scan()?.balance)
+    }
+
+    /// A watch-only wallet can never create a spend transaction.
+    pub fn watch_only_try_spend(
+        &self,
+        to: &Address,
+        amount: u64,
+    ) -> Result<Transaction, CoreError> {
+        let guard = self
+            .watch_only
+            .lock()
+            .map_err(|_| CoreError::Wallet("watch-only mutex poisoned".into()))?;
+        let rt = guard.as_ref().ok_or_else(|| {
+            CoreError::Wallet("no watch-only wallet; call createwatchwallet first".into())
+        })?;
+        rt.wallet.try_spend(to, amount)
+    }
+
+    // ------------------------------------------------------------------
     // Optional cover traffic (`cover_traffic` feature, default off)
     // ------------------------------------------------------------------
 
@@ -1771,6 +2033,19 @@ impl NodeService {
     /// `cover_traffic = true` in the node config; the default is off.
     pub const fn cover_traffic_compiled() -> bool {
         cfg!(feature = "cover_traffic")
+    }
+
+    /// Configure the value moved by each cover-traffic self-transfer (atomic
+    /// units). The default is [`COVER_TRAFFIC_AMOUNT`] (1 KST). A value of
+    /// zero makes every tick skip. Larger values require a larger spendable
+    /// reserve before a tick is emitted; the reserve itself never changes.
+    pub fn set_cover_traffic_amount(&self, atomic: u64) {
+        self.cover_tx_amount.store(atomic, Ordering::Relaxed);
+    }
+
+    /// Current cover-traffic self-transfer amount in atomic units.
+    pub fn cover_traffic_amount(&self) -> u64 {
+        self.cover_tx_amount.load(Ordering::Relaxed)
     }
 
     /// `(cover_tx_sent, cover_tx_skipped)` aggregate counters.
@@ -1819,7 +2094,11 @@ impl NodeService {
                     return Ok(None);
                 }
             };
-            let amount = COVER_TRAFFIC_AMOUNT;
+            let amount = self.cover_tx_amount.load(Ordering::Relaxed);
+            if amount == 0 {
+                self.cover_tx_skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
             let minimum = COVER_TRAFFIC_RESERVE
                 .saturating_add(fee)
                 .saturating_add(amount);
@@ -2358,7 +2637,24 @@ impl NodeApi for NodeService {
                 Some(block) => vec![Message::Block { block }],
                 None => Vec::new(),
             },
-            Message::Block { block } | Message::NewBlock { block } => self.import_from_peer(block),
+            Message::Block { block } | Message::NewBlock { block } => {
+                // If this body fills in a block at or below our current height
+                // (for example the parent of a side-branch fork that was
+                // fetched after a header batch did not connect at the same
+                // height), the active tip may have switched to that branch.
+                // Resume headers-first sync from the new tip; without this the
+                // node can remain parked at the fork's height.
+                let side_or_same_height = block.header.height <= self.height();
+                let replies = self.import_from_peer(block);
+                if replies.is_empty() && side_or_same_height {
+                    vec![Message::GetHeaders {
+                        from_height: self.height() + 1,
+                        limit: SYNC_BATCH,
+                    }]
+                } else {
+                    replies
+                }
+            }
             Message::GetTxProof { txid } => {
                 // SPV proof service (v0.3.0). Unknown txids and mempool-only
                 // transactions both answer `TxProof { proof: None }`.
@@ -2392,7 +2688,10 @@ impl NodeApi for NodeService {
         }
     }
 
-    fn on_peer_disconnected(&self) {}
+    fn on_peer_disconnected(&self) {
+        // Persist peer reputation across restarts (schema v4 peer_scores).
+        self.persist_peer_scores();
+    }
 }
 
 #[cfg(test)]

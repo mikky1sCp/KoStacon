@@ -9,7 +9,7 @@
 # The node RPC is published on 127.0.0.1 only; never expose it publicly.
 services:
   node:
-    image: kostacon/kostacon-node:0.5.1
+    image: kostacon/kostacon-node:0.6.0
     build:
       context: .
       dockerfile: docker/Dockerfile.node
@@ -31,7 +31,7 @@ services:
     restart: unless-stopped
 
   wallet:
-    image: kostacon/kostacon-wallet:0.5.1
+    image: kostacon/kostacon-wallet:0.6.0
     build:
       context: .
       dockerfile: docker/Dockerfile.wallet
@@ -53,7 +53,7 @@ services:
     restart: unless-stopped
 
   faucet:
-    image: kostacon/kostacon-wallet:0.5.1
+    image: kostacon/kostacon-wallet:0.6.0
     build:
       context: .
       dockerfile: docker/Dockerfile.wallet

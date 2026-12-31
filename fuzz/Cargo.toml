@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 kostacon-core = { path = "../crates/kostacon-core" }
+kostacon-crypto = { path = "../crates/kostacon-crypto" }
 kostacon-net = { path = "../crates/kostacon-net" }
 kostacon-node = { path = "../crates/kostacon-node" }
 kostacon-rpc = { path = "../crates/kostacon-rpc" }
@@ -56,6 +57,12 @@ doc = false
 [[bin]]
 name = "onion"
 path = "fuzz_targets/onion.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "batch"
+path = "fuzz_targets/batch.rs"
 test = false
 doc = false
 

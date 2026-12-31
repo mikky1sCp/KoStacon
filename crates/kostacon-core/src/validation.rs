@@ -27,9 +27,11 @@ use crate::params::{
 use crate::types::{Block, BlockHeader, ChainState, Hash32, OutPoint, Transaction};
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::traits::Identity;
+use kostacon_crypto::batch::{
+    verify_clsag_batch, verify_range_batch, ClsagBatchItem, RangeBatchItem,
+};
 use kostacon_crypto::coinbase as coinbase_proof;
 use kostacon_crypto::hash::{decompress_non_identity, hex_encode};
-use kostacon_crypto::ring as ring_sig;
 use kostacon_crypto::stealth::validate_stealth_pub;
 use kostacon_crypto::{BulletproofRangeProof, RangeProofScheme};
 use std::collections::HashSet;
@@ -177,8 +179,12 @@ pub fn validate_regular_transaction(
         .non_identity_point()
         .map_err(|_| err_tx("invalid fee commitment"))?;
 
-    // Outputs: stealth key, non-identity commitment, 64-bit Bulletproofs range proof.
+    // Outputs: stealth key, non-identity commitment, 64-bit Bulletproofs range
+    // proof. v0.6.0 collects all output proofs plus the fee proof and verifies
+    // them in one parallel batch (same accept/reject semantics as independent
+    // verification; the lowest failing index is reported).
     let mut sum_out = RistrettoPoint::identity();
+    let mut range_batch: Vec<RangeBatchItem> = Vec::with_capacity(tx.outputs.len() + 1);
     for (i, out) in tx.outputs.iter().enumerate() {
         validate_stealth_pub(&out.stealth_pub)
             .map_err(|_| err_tx(format!("output {i}: invalid stealth key")))?;
@@ -186,10 +192,11 @@ pub fn validate_regular_transaction(
             .commitment
             .non_identity_point()
             .map_err(|_| err_tx(format!("output {i}: invalid/identity commitment")))?;
-        if !BulletproofRangeProof::verify(&out.commitment, &out.range_proof) {
-            return Err(err_tx(format!("output {i}: range proof failed")));
-        }
         sum_out += c;
+        range_batch.push(RangeBatchItem {
+            commitment: out.commitment,
+            proof: out.range_proof.clone(),
+        });
     }
 
     // Fee: tier threshold is public; proof over `C_fee - threshold*H` shows the
@@ -199,9 +206,18 @@ pub fn validate_regular_transaction(
     let fee_offset = fee_commitment
         .sub_value(threshold)
         .map_err(|_| err_tx("fee commitment arithmetic failed"))?;
-    if !BulletproofRangeProof::verify(&fee_offset, fee_proof) {
+    range_batch.push(RangeBatchItem {
+        commitment: fee_offset,
+        proof: fee_proof.clone(),
+    });
+    if let Err(e) = verify_range_batch(&range_batch) {
+        let kostacon_crypto::BatchVerifyError::Item { index, .. } = &e;
+        let index = *index;
+        if index < tx.outputs.len() {
+            return Err(err_tx(format!("output {index}: range proof failed ({e})")));
+        }
         return Err(err_tx(format!(
-            "fee range proof failed (fee below tier {} threshold {threshold} or malformed)",
+            "fee range proof failed (fee below tier {} threshold {threshold} or malformed): {e}",
             tx.fee_tier
         )));
     }
@@ -210,6 +226,7 @@ pub fn validate_regular_transaction(
     let sighash = tx.sighash();
     let mut sum_in = RistrettoPoint::identity();
     let mut local_key_images: HashSet<[u8; 32]> = HashSet::new();
+    let mut clsag_batch: Vec<ClsagBatchItem> = Vec::with_capacity(tx.inputs.len());
 
     for (input_idx, input) in tx.inputs.iter().enumerate() {
         let ring_len = input.ring.len();
@@ -264,15 +281,20 @@ pub fn validate_regular_transaction(
             ring_commitments.push(meta.commitment.to_bytes());
         }
 
-        ring_sig::verify(
-            &sighash,
-            &ring_pubkeys,
-            &ring_commitments,
-            &input.commitment,
-            &input.key_image,
-            &input.signature,
-        )
-        .map_err(|e| err_tx(format!("input {input_idx}: CLSAG signature invalid: {e}")))?;
+        clsag_batch.push(ClsagBatchItem {
+            message: sighash,
+            ring_pubkeys,
+            ring_commitments,
+            input_commitment: input.commitment,
+            key_image: input.key_image,
+            signature: input.signature.clone(),
+        });
+    }
+    if let Err(e) = verify_clsag_batch(&clsag_batch) {
+        let kostacon_crypto::BatchVerifyError::Item { index, .. } = &e;
+        return Err(err_tx(format!(
+            "input {index}: CLSAG signature invalid: {e}"
+        )));
     }
 
     // Confidential balance equation in the group.

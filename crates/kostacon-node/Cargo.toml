@@ -39,6 +39,12 @@ tor = ["kostacon-net/tor"]
 tls = ["kostacon-rpc/tls"]
 # Optional cover traffic (Dandelion++ dummy fluff transactions).
 cover_traffic = []
+# Parallel batch verification of CLSAG + Bulletproofs (v0.6.0).
+batch_verify = []
+# Replace-By-Fee mempool policy (v0.6.0).
+rbf = []
+# Watch-only (view-key-only) wallet RPC surface (v0.6.0).
+watch_only = []
 
 [dev-dependencies]
 kostacon-storage = { path = "../kostacon-storage" }

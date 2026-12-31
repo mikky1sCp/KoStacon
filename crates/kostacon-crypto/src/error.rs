@@ -20,4 +20,9 @@ pub enum CryptoError {
     RangeProof(String),
     #[error("signature verification failed: {0}")]
     Signature(String),
+    /// A batched verification worker failed unexpectedly. Treated as a
+    /// verification failure (never as success) so a panic cannot accept an
+    /// invalid proof.
+    #[error("batch verification failed internally: {0}")]
+    Internal(String),
 }

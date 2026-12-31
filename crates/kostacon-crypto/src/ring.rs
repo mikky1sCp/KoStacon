@@ -28,12 +28,14 @@
 //! spend; re-randomizing `C_in` or changing the ring does not change `I`.
 //!
 //! Signature size is `(n + 2) * 32` bytes (`c1`, `D`, one scalar `s_i` per ring
-//! member): 320 bytes for the default ring of 8, versus ~1 KB for v0.1.0 bLSAG.
+//! member): 576 bytes for the v0.6.0 default ring of 16 (320 bytes for ring
+//! 8), versus ~1 KB for v0.1.0 bLSAG.
 //!
-//! Ring size policy lives in consensus validation: v0.3.0 requires
-//! [`MIN_RING_SIZE`] (8) through [`MAX_RING_SIZE`] (16) members, configurable
-//! per wallet/transaction. This module accepts any ring of 2..=MAX_RING_SIZE so
-//! crypto-level tests and future policy changes do not need a new primitive.
+//! Ring size policy lives in consensus validation: v0.6.0 accepts
+//! [`MIN_RING_SIZE`] (8) through [`MAX_RING_SIZE`] (32) members; the wallet
+//! default is [`DEFAULT_RING_SIZE`] (16). This module accepts any ring of
+//! 2..=MAX_RING_SIZE so crypto-level tests and future policy changes do not
+//! need a new primitive.
 //!
 //! Security scope: linkability and unforgeability in the random-oracle model
 //! under the discrete-log relation between the generators, assuming decoy
@@ -58,12 +60,19 @@ const DOMAIN_KEY_IMAGE: &str = "KoStacon/key-image/v2";
 
 /// Consensus minimum ring size (one real output + 7 decoys).
 pub const MIN_RING_SIZE: usize = 8;
-/// Default/configurable ring size used by wallets unless overridden.
-pub const DEFAULT_RING_SIZE: usize = 8;
+/// Default ring size used by wallets unless overridden (v0.6.0 raises the
+/// default from 8 to 16; the transaction carries the chosen size explicitly
+/// through `TxInput::ring.len()`).
+pub const DEFAULT_RING_SIZE: usize = 16;
 /// Backwards-compatible name for the default ring size.
 pub const RING_SIZE: usize = DEFAULT_RING_SIZE;
-/// Upper bound on ring size (DoS / transaction size control).
-pub const MAX_RING_SIZE: usize = 16;
+/// Ring sizes offered by wallets in v0.6.0. Consensus accepts any size in
+/// `MIN_RING_SIZE..=MAX_RING_SIZE` so v0.5.0 rings of 8..=16 remain valid and
+/// the wallet can offer 8, 16 and 32 without a hard fork.
+pub const SUPPORTED_RING_SIZES: [usize; 3] = [8, 16, 32];
+/// Upper bound on ring size (DoS / transaction size control). Raised from 16
+/// to 32 in v0.6.0.
+pub const MAX_RING_SIZE: usize = 32;
 /// Alias used by callers that refer to the primitive by name.
 pub type ClsagSignature = RingSignature;
 

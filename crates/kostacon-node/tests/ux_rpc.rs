@@ -423,7 +423,7 @@ fn rpc_version_and_old_methods_are_unchanged_and_new_methods_are_registered() {
     let (backend, dir) = backend_with_password("surface", None);
     let help = backend.call("help", json!([])).unwrap();
     assert_eq!(help["api_version"], RPC_API_VERSION);
-    assert_eq!(RPC_API_VERSION, 3);
+    assert_eq!(RPC_API_VERSION, 4);
     for method in [
         "contacts_add",
         "contacts_list",
@@ -477,6 +477,6 @@ fn rpc_version_and_old_methods_are_unchanged_and_new_methods_are_registered() {
         );
     }
     let info = backend.call("getinfo", json!([])).unwrap();
-    assert_eq!(info["api_version"], 3);
+    assert_eq!(info["api_version"], 4);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "fuzz" / "corpus"
 SEED = 0x4B4F535441434F4E
-TARGETS = ("tx_json", "block_json", "frame", "rpc", "storage", "spv", "onion")
+TARGETS = ("tx_json", "block_json", "frame", "rpc", "storage", "spv", "onion", "batch")
 
 RPC_METHODS = (
     "getblock",
@@ -36,6 +36,14 @@ RPC_METHODS = (
     "submitblock",
     "getblocktemplate",
     "getmetrics",
+    # v0.6.0 watch-only / peer-reputation RPC surface
+    "createwatchwallet",
+    "watchonlyaddaddress",
+    "watchonlyoutputs",
+    "watchonlybalance",
+    "watchonlysend",
+    "getpeerscores",
+    "banpeer",
 )
 
 
@@ -123,6 +131,8 @@ def target_seeds(target: str) -> list[bytes]:
         return read_seeds(["frame/*.bin"])
     if target == "spv":
         return read_seeds(["tx/*.json", "chain/*.json"])
+    if target == "batch":
+        return read_seeds(["batch/*.json"])
     if target == "rpc":
         tx = read_seeds(["tx/*.json"])
         block = read_seeds(["block/*.json"])
@@ -160,7 +170,7 @@ def main() -> None:
         for i in range(args.count):
             if i < len(seeds):
                 data = seeds[i]
-            elif target in ("tx_json", "block_json", "rpc", "storage", "spv"):
+            elif target in ("tx_json", "block_json", "rpc", "storage", "spv", "batch"):
                 if target == "rpc":
                     base = seeds[rng.randrange(len(seeds))]
                     data = bytes([base[0] if base else i % len(RPC_METHODS)]) + json_mutate(base[1:], rng)

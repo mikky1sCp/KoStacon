@@ -681,6 +681,156 @@ impl NodeRpcBackend {
         serde_json::to_value(outputs).map_err(|e| RpcError::server(e.to_string()))
     }
 
+    fn handle_createwatchwallet(&self, params: &Value) -> Result<Value, RpcError> {
+        let (view_key, address) = match params {
+            Value::Object(obj) => {
+                let v = obj
+                    .get("view_key")
+                    .or_else(|| obj.get("viewkey"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing 'view_key'"))?;
+                let a = obj
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing 'address'"))?;
+                (v.to_string(), a.to_string())
+            }
+            Value::Array(arr) => {
+                let v = arr
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing view key"))?;
+                let a = arr
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing address"))?;
+                (v.to_string(), a.to_string())
+            }
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "createwatchwallet expects {view_key, address} or [view_key, address]",
+                ))
+            }
+        };
+        self.service
+            .create_watch_only_wallet(&view_key, &address)
+            .map_err(map_core_error)?;
+        Ok(json!({
+            "created": true,
+            "can_spend": false,
+            "can_scan": true,
+            "address": address,
+        }))
+    }
+
+    fn handle_watchonlyaddaddress(&self, params: &Value) -> Result<Value, RpcError> {
+        let (view_key, address) = match params {
+            Value::Object(obj) => {
+                let v = obj
+                    .get("view_key")
+                    .or_else(|| obj.get("viewkey"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing 'view_key'"))?;
+                let a = obj
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing 'address'"))?;
+                (v.to_string(), a.to_string())
+            }
+            Value::Array(arr) => {
+                let v = arr
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing view key"))?;
+                let a = arr
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing address"))?;
+                (v.to_string(), a.to_string())
+            }
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "watchonlyaddaddress expects {view_key, address} or [view_key, address]",
+                ))
+            }
+        };
+        self.service
+            .watch_only_add_address_with_key(&view_key, &address)
+            .map_err(map_core_error)?;
+        Ok(json!({ "added": true, "address": address, "can_spend": false }))
+    }
+
+    fn handle_watchonlyoutputs(&self) -> Result<Value, RpcError> {
+        let scan = self.service.watch_only_scan().map_err(map_core_error)?;
+        let outputs: Vec<Value> = scan
+            .outputs
+            .iter()
+            .map(|o| {
+                json!({
+                    "txid": hex_encode(&o.outpoint.txid),
+                    "output_index": o.outpoint.index,
+                    "address_index": o.address_index,
+                    "amount": o.amount,
+                    "height": o.height,
+                    "coinbase": o.coinbase,
+                    "unlock_height": o.unlock_height,
+                    "spent": Value::Null,
+                    "commitment": hex_encode(&o.commitment),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "outputs": outputs,
+            "balance": {
+                "total": scan.balance.total,
+                "available": scan.balance.available,
+                "immature": scan.balance.immature,
+                "spent": 0,
+            },
+            "next_height": scan.next_height,
+            "can_spend": false,
+        }))
+    }
+
+    fn handle_banpeer(&self, params: &Value) -> Result<Value, RpcError> {
+        let (addr, secs) = match params {
+            Value::Object(obj) => {
+                let a = obj
+                    .get("address")
+                    .or_else(|| obj.get("addr"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing 'address'"))?;
+                let s = match obj.get("seconds") {
+                    None | Some(Value::Null) => 3600,
+                    Some(v) => parse_u64_param(v, "seconds")?,
+                };
+                (a.to_string(), s)
+            }
+            Value::Array(arr) => {
+                let a = arr
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("missing peer address"))?;
+                let s = match arr.get(1) {
+                    None | Some(Value::Null) => 3600,
+                    Some(v) => parse_u64_param(v, "seconds")?,
+                };
+                (a.to_string(), s)
+            }
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "banpeer expects {address, seconds?} or [address, seconds?]",
+                ))
+            }
+        };
+        let Some(net) = self.service.network_handle() else {
+            return Err(RpcError::server("P2P network is not started"));
+        };
+        let score = net.ban_peer(&addr, secs);
+        self.service.persist_peer_scores();
+        serde_json::to_value(score).map_err(|e| RpcError::server(e.to_string()))
+    }
+
     fn handle_resetfinalityhalt(&self, params: &Value) -> Result<Value, RpcError> {
         let confirm = match params {
             Value::Array(a) => a.first().and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -1237,7 +1387,7 @@ impl NodeRpcBackend {
                 "addresses": "main kst1 addresses and Monero-style ksub1 subaddresses",
                 "fee": "hidden in a Pedersen commitment plus a fee-tier range proof; fees are burned",
                 "tx_relay": "Dandelion++ with epochs (time or block rotation), per-hop p_fluff=0.1, stem then FluffTx diffusion",
-                "decoy_selection": "gamma(k=19.28, theta=1.0) over outputs matured >= 10 blocks; real inputs excluded",
+                "decoy_selection": "wallet-driven calibrated gamma age law (method of moments, >=256 outputs; fallback k=19.28 theta=1.0), ages 10..=max(10, height/10)+jitter(0..=32), uniform output per age bucket, real inputs excluded",
                 "cover_traffic": {
                     "compiled": NodeService::cover_traffic_compiled(),
                     "default": "off (opt-in via --cover-traffic / config cover_traffic = true)",
@@ -1708,6 +1858,10 @@ impl NodeRpcBackend {
                 "getdiagnostics", "getnetworkinfo", "gethealth", "getmetrics",
                 "validateaddress", "encryptwallet", "setringsize"
             ],
+            "v4_additions": [
+                "createwatchwallet", "watchonlyaddaddress", "watchonlyoutputs",
+                "watchonlybalance", "watchonlysend", "getpeerscores", "banpeer"
+            ],
             "v3_additions": [
                 "exportwallet", "importwallet", "getseed", "getsubaddresses",
                 "gethistory", "restorewallet", "getfinalityhalt", "resetfinalityhalt"
@@ -1930,7 +2084,7 @@ impl RpcBackend for NodeRpcBackend {
                     },
                     "privacy": {
                         "tx_relay": "Dandelion++ with epochs (time or block rotation), per-hop p_fluff=0.1, stem then FluffTx diffusion",
-                        "decoy_selection": "gamma(k=19.28, theta=1.0) over outputs matured >= 10 blocks; real inputs excluded",
+                        "decoy_selection": "wallet-driven calibrated gamma age law (method of moments, >=256 outputs; fallback k=19.28 theta=1.0), ages 10..=max(10, height/10)+jitter(0..=32), uniform output per age bucket, real inputs excluded",
                         "cover_traffic": {
                             "compiled": NodeService::cover_traffic_compiled(),
                             "default": "off",
@@ -1992,6 +2146,39 @@ impl RpcBackend for NodeRpcBackend {
                 serde_json::to_value(outputs).map_err(|e| RpcError::server(e.to_string()))
             }
             "scanoutputs" => self.handle_scanoutputs(&params),
+            "createwatchwallet" => self.handle_createwatchwallet(&params),
+            "watchonlyaddaddress" => self.handle_watchonlyaddaddress(&params),
+            "watchonlyoutputs" => self.handle_watchonlyoutputs(),
+            "watchonlybalance" => {
+                let bal = self.service.watch_only_balance().map_err(map_core_error)?;
+                Ok(json!({
+                    "total": bal.total,
+                    "available": bal.available,
+                    "immature": bal.immature,
+                    "spent": 0,
+                    "can_spend": false,
+                }))
+            }
+            "watchonlysend" => {
+                // Always fails: watch-only wallets have no spend key.
+                let to = params
+                    .get("to")
+                    .or_else(|| params.get("address"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let amount = params.get("amount").and_then(|v| v.as_u64()).unwrap_or(0);
+                let address = kostacon_crypto::Address::decode(to.trim())
+                    .map_err(|e| RpcError::invalid_params(format!("invalid address: {e}")))?;
+                self.service
+                    .watch_only_try_spend(&address, amount)
+                    .map_err(map_core_error)?;
+                Ok(Value::Null)
+            }
+            "getpeerscores" => {
+                let records = self.service.peer_score_snapshot();
+                serde_json::to_value(records).map_err(|e| RpcError::server(e.to_string()))
+            }
+            "banpeer" => self.handle_banpeer(&params),
             "createtransaction" | "createrawtransaction" => {
                 let tx = self.build_wallet_tx(&params)?;
                 Ok(rpc_format::transaction_json(&tx))

@@ -130,6 +130,63 @@ fn spv_syncs_headers_fetches_proof_and_recognizes_confidential_output() {
     // gives an explicit `None` instead of an error.
     assert!(client.fetch_tx_proof(&[0x42; 32]).unwrap().is_none());
 
+    // v0.6.0 SPV proof cache: the proof just verified is cached under its
+    // txid; re-verifying the same tuple is a cache hit and does not grow it.
+    assert_eq!(client.verified_proof_count(), 1);
+    client.verify_tx_proof(&coinbase_txid, &proof).unwrap();
+    assert_eq!(client.verified_proof_count(), 1);
+    // A cached txid paired with a tampered tx (same height/hash/root) is
+    // rejected: the cache key includes the transaction's own txid.
+    let err = client
+        .verify_tx_proof(&coinbase_txid, &bad_proof)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("txid mismatch"), "unexpected: {err}");
+
+    // Batch verification over a second real proof (block 2 coinbase).
+    let block2 = service.get_block_by_height(2).unwrap();
+    let txid2 = block2.transactions[0].txid();
+    let proof2 = client
+        .fetch_tx_proof(&txid2)
+        .unwrap()
+        .expect("second coinbase proof");
+    assert_eq!(client.verified_proof_count(), 2);
+    client
+        .verify_tx_proofs_batch(&[(coinbase_txid, proof.clone()), (txid2, proof2.clone())])
+        .unwrap();
+    assert_eq!(client.verified_proof_count(), 2);
+    let mut bad_proof2 = proof2.clone();
+    bad_proof2.tx.outputs[0].enc_amount[0] ^= 1;
+    let (index, err) = client
+        .verify_tx_proofs_batch(&[(txid2, bad_proof2)])
+        .unwrap_err();
+    assert_eq!(index, 0);
+    assert!(
+        err.to_string().contains("txid mismatch"),
+        "unexpected: {err}"
+    );
+
+    // v0.6.0 SPV range-proof verification: the valid coinbase proof passes
+    // full SPV tx validation, while a tampered range proof (ECDH metadata
+    // untouched) is rejected by both validation and view-key scanning.
+    kostacon_spv::validate_spv_transaction(&proof.tx, proof.block_height).unwrap();
+    let mut bad_range_proof = proof.clone();
+    bad_range_proof.tx.outputs[0].range_proof.a[0] ^= 1;
+    let err =
+        kostacon_spv::validate_spv_transaction(&bad_range_proof.tx, bad_range_proof.block_height)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("range proof failed"), "unexpected: {err}");
+    let scanned = client.scan_transaction_view(
+        &owner_wallet,
+        &bad_range_proof.tx,
+        bad_range_proof.block_height,
+    );
+    assert!(
+        scanned.is_empty(),
+        "invalid range proof must not yield outputs: {scanned:?}"
+    );
+
     network.shutdown();
     drop(client);
     drop(network);

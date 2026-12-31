@@ -1,243 +1,415 @@
-# Migrating from KoStacon v0.2.0 to v0.3.0
+# Migrating to KoStacon v0.6.0
 
-v0.3.0 is a **hard protocol break** from v0.2.0. It is a new development
-network release candidate, not an in-place chain upgrade. There is no bridge,
-no state conversion and no cross-version replay: v0.2.0 test coins are not
-spendable on v0.3.0, and a v0.3.0 node speaks different block, transaction,
-P2P, RPC and storage versions from v0.2.0.
+v0.6.0 is the **Protocol Depth & Hardening Release**, a testnet-only release
+with no external audit. The primary upgrade path is from v0.5.x (the same
+storage path also covers v0.3.0 and v0.4.0 databases). It is an **additive
+storage upgrade**, not a chain reset: stop the node, back up the datadir, run
+the schema 3 -> 4 migration, and restart. Chain tables, the finality-halt
+record, operator metadata and the wallet file are preserved, so the node
+continues on the same chain without resyncing.
 
-The design rule is: **every v0.2.0 chain/wire/RPC/storage artifact is rejected
-with an explicit version error, or handled by an explicit archiving/upgrade
-step; it is never silently reinterpreted as v0.3.0 data.** Wallet BIP39 seed
-phrases and their deterministic `kst1`/`ksub1` addresses are the intentional
-exception for recovery: v0.2.0 and v0.3.0 use the same `/v2` wallet derivation,
-so a phrase restores the same addresses on the new chain.
+Transaction format 3, block format 3, P2P protocol 3, the `/v3` chain hash
+domains, the embedded genesis and the `/v2` wallet/crypto domains are unchanged
+from v0.5.x. v0.6.0 only raises the human `PROTOCOL_VERSION` to `0.6.0`, raises
+the RPC API to v4 (while still accepting v3 requests), raises the storage schema
+to `"4"`, and adds policy/local functionality (ring sizes, calibrated decoys,
+RBF, persistent mempool, peer scoring, watch-only wallets, parallel batch
+verification, SPV proof caching/pipelining). See [`docs/SPEC.md`](SPEC.md) for
+the protocol details and [`docs/RPC.md`](RPC.md) for RPC method details.
+
+v0.2.0 data is still handled only by the explicit archival migration described
+in §3. v0.1.0 (schema 1) data has no in-place migration and requires a fresh
+datadir.
 
 ## 1. Compatibility matrix
 
-| Artifact | v0.2.0 | v0.3.0 | Behaviour when v0.3.0 sees v0.2.0 data |
-|----------|--------|--------|-----------------------------------------|
-| Chain genesis | v2 genesis | v3 genesis with `pouw_root` header field and `/v3` hash domains | Different chain id; old chain cannot sync or be validated. A datadir with the old genesis in a v3 DB fails the genesis/hash check. |
-| Blocks / headers | Version 2, `/v2` block hash, no `pouw_root` | Version 3, `/v3` block hash, `pouw_root` field (zero for PoW) | `validate_block`/`validate_genesis` error `unsupported block version 2 ... v0.3.0 requires block version 3 ...`; P2P handshake rejects protocol 2. |
-| Transactions | Version 2, `/v2` txid/sighash, ring 8..=16 | Version 3, `/v3` txid/sighash, same crypto primitive domains | Explicit `unsupported tx version 2 (KoStacon v0.1.0/v0.2.0 format ...); v0.3.0 requires transaction version 3`; RPC parser and core validation agree. |
-| Ring signatures / range proofs | CLSAG / single-value Bulletproofs; `/v2` primitive domains | Same algorithms/domains, expanded tests/docs | Old proofs remain structurally valid **only** inside a correctly versioned v3 transaction; old v2 transactions/blocks are never reinterpreted. Minimum ring 8..=16. |
-| Coinbase maturity and decoys | Maturity 5; deterministic most-recent decoys | Every output locked 10 blocks; gamma decoys age >= 10 | Old v2 blocks cannot enter a v3 chain. New wallet rules apply to all v3 outputs. |
-| P2P | `P2P_PROTOCOL_VERSION = 2` | `P2P_PROTOCOL_VERSION = 3` with `GetTxProof`/`TxProof` and epoch Dandelion++ | Handshake rejects wrong protocol / chain id. No v2 peer fallback. |
-| RPC | API v2, HTTP only, bearer | API v3, HTTP or TLS, bearer, optional mTLS admin, rate limit, `/ready` | Requests that send `X-KoStacon-API-Version: 2` or `"api_version":2` get HTTP 400 / JSON-RPC `-32600` naming the unsupported version. A client that omits the version is treated as v3 and old shapes fail validation explicitly. |
-| Storage | SQLite schema `"2"` | SQLite schema `"3"` | `SqliteStorage::open` refuses schema 2 with an instruction to call `migrate_v2_to_v3`; it never opens it directly. See §3. |
-| Wallet file | Version 2: plaintext or PBKDF2-HMAC-SHA512 + AES-256-GCM | Version 3: Argon2id + AES-256-GCM default; plaintext v3 only with explicit `--no-encryption` | `Wallet::load`/`load_encrypted` accept v2 and return a v3 wallet when saved; v2 encrypted envelopes are decrypted and re-encrypted as Argon2id by the node on open. v1 is rejected. |
-| Wallet seed phrase | BIP39, `/v2` wallet/subaddress derivation | Same BIP39 and `/v2` wallet derivation | **Compatible for recovery**: restore phrase with v0.3.0 to get the same main/subaddresses on the new chain. Allocate subaddresses again after restore (restore starts at index 1 + re-allocation; see §4). |
-| CLI daemon | v0.2.0 flags | v0.3.0 adds consensus/transport/TLS/cover-traffic/migration/rate-limit flags; password required by default | Recheck invocations; see §5. |
+| Artifact | v0.5.x (before) | v0.6.0 | Upgrade behaviour |
+|----------|------------------|--------|-------------------|
+| Chain genesis / chain id | v3 genesis | Same v3 genesis | No reset, no re-genesis. A v0.3.0-v0.5.x datadir keeps its chain. |
+| Blocks / headers | Version 3, `/v3` domains, `pouw_root` | Unchanged | Same chain is preserved by the schema 4 migration; v0.5.x and v0.6.0 nodes interoperate. |
+| Transactions | Version 3, rings `8..=16` | Version 3, rings `8..=32` | Encoding unchanged. v0.5.x validators still enforce a maximum of 16, so rings 17..=32 require v0.6.0+ validators; the default ring 16 remains accepted by v0.5.x. |
+| CLSAG / Bulletproofs | Single-proof verification, `/v2` domains | Same proofs; parallel batch fan-out added | No transaction or proof format change. Batch verification is parallel fan-out with per-proof semantics, not algebraic batching; range-proof aggregation is not implemented. |
+| Wallet decoy selection | Wallet-side static gamma policy | Wallet-side calibrated gamma policy plus temporal window (age law 10..=`max(10, height/10)`+jitter) | Wallet behaviour only; consensus rings are still valid if members exist, are unlocked and are unique. |
+| P2P | Protocol 3, human protocol `0.3.0`, v3 messages | Protocol 3, human protocol `0.6.0`, same messages, plus local peer scoring/rate limiting | Handshake checks protocol 3 and chain id, so v0.5.x peers remain compatible. v2 peers are rejected. Peer scoring/rate limiting do not change the wire format. |
+| RPC | API v3 | API v4, accepts v3 requests (`SUPPORTED_API_VERSIONS = [4, 3]`) | Existing v3 clients keep working. v1/v2 requests are rejected. v4 requests sent to a v0.5.x server fail because it accepts only v3. |
+| Storage | SQLite schema `"3"` | SQLite schema `"4"` | Explicit additive in-place `migrate_v3_to_v4`; chain preserved. v0.5.x cannot open schema 4. |
+| Mempool | In-memory | Persisted in schema 4 `mempool` + RBF policy | Migration creates an empty `mempool` table; previously pending v0.5.x transactions are not carried over. |
+| Peer reputation | Not persisted | Persisted in schema 4 `peer_scores` | Migration creates an empty `peer_scores` table. |
+| Wallet file | Version 3 (Argon2id + AES-256-GCM) | Version 3, unchanged | Copy/open the wallet file as before; node password and file format are unchanged. v2 wallet files are still read and upgraded; v1 is rejected. |
+| Wallet seed phrase | BIP39 with `/v2` derivation | Unchanged | The same phrase restores the same main address and deterministic subaddresses. |
+| RPC errors/codes | Standard codes plus KoStacon codes | Unchanged; new v4 error cases use existing codes | Watch-only and peer methods use `-32602`, `-32012` and `-32000` as documented in [`docs/RPC.md`](RPC.md). |
 
-## 2. Chain and peer migration
+## 2. Storage schema v3 -> v4 (v0.5.x -> v0.6.0)
 
-There is no state migration for coins. v0.3.0 starts a new chain from its
-embedded v3 genesis. Treat this as a testnet reset:
+The implementation is [`crates/kostacon-storage/src/lib.rs`](../crates/kostacon-storage/src/lib.rs):
+`SCHEMA_VERSION` is `"4"`, `SCHEMA_VERSION_V0_3` is `"3"`, and the migration
+entry point is `SqliteStorage::migrate_v3_to_v4`. The daemon reaches it through
+`--migrate-storage` in [`crates/kostacon-node/src/main.rs`](../crates/kostacon-node/src/main.rs).
 
-1. Stop every v0.2.0 node and wallet process. Keep a read-only backup of the
-   old datadir, wallet file and BIP39 phrase in case of audit/investigation.
-2. Build v0.3.0 with the desired feature set (`pow` is default; add `pouw`,
-   `tor`, `tls`, `cover_traffic` as required).
-3. Give v0.3.0 a **fresh or explicitly migrated** datadir. Do not point it at
-   an un-migrated v2 database and expect it to open.
-4. Run all v0.3.0 nodes with the v0.3.0 genesis (embedded in the binary). Use
-   `--seed`/`--peer` pointing at v0.3.0 nodes only. Peers from v0.2.0 cannot
-   handshake.
-5. Announce/configure the new v0.3.0 genesis hash (chain id) as a separate
-   network identity. The old chain id is not interchangeable.
-6. Do not bridge old and new coins or replay v2 transactions. There is no
-   replay-protected bridge; the chains are distinct deployments.
+### 2.1 What the migration changes
 
-For development networks with a DB:
+Schema 4 is additive over schema 3. `migrate_v3_to_v4` runs in one SQLite
+transaction and:
 
-* If the DB schema is `"2"`, v0.3.0 refuses to open it. Either start with a
-  fresh datadir, or use the explicit archival migration in §3. In both cases
-  the v0.3.0 chain starts at its genesis and must be synced/re-mined; the
-  migration preserves the old rows only as audit archives.
+1. requires the database's `schema_version` to be `"3"`;
+2. counts the existing chain rows it is about to preserve;
+3. creates the new `mempool`, `peer_scores` and `schema_migrations` tables
+   with `IF NOT EXISTS`;
+4. inserts the version-4 audit row into `schema_migrations`;
+5. sets `meta.schema_version = "4"` and `meta.schema_migrated_from = "3"`.
 
-## 3. Storage schema v2 → v3
+The following tables are **not modified**: `blocks`, `transactions`, `canonical`,
+`outputs`, `key_images`, `finality_halt` and ordinary operator `meta` keys. In
+particular the embedded genesis, block hashes, canonical chain, UTXO/output
+rows, spent key images, finality-halt record and operator metadata stay exactly
+as they were. The chain keeps its tip and does **not** need to resync.
 
-`SqliteStorage::migrate_v2_to_v3(path)` (daemon flag `--migrate-storage`) uses
-one SQLite transaction to:
+The new `mempool` table starts empty (v0.5.x kept its mempool only in memory),
+and the new `peer_scores` table starts empty (v0.5.x had no persisted peer
+reputation). The `V3ToV4Report` returned by the library reports
+`blocks_preserved`, `transactions_preserved`, `outputs_preserved`,
+`key_images_preserved`, `finality_halt_preserved`, `mempool_table_created` and
+`peer_scores_table_created`.
 
-1. Verify the database is schema `"2"` (schema `"3"` returns an explicit
-   already-migrated error; schema `"1"` is rejected with migration text).
-2. Rename the old chain tables to `<name>_v2_archive`:
-   `blocks`, `transactions`, `canonical`, `outputs`, `key_images`. Archive rows
-   are retained and never deleted by the migration.
-3. Create fresh v3 tables and indexes, including the `pouw_root` column/partial
-   index, `outputs.enc_amount`, `outputs.range_proof`, the decoy/unlock
-   indexes, and the `finality_halt` table.
-4. Preserve ordinary operator `meta` keys. Chain state keys (`tip_hash`,
-   `tip_height`, `chain_id`) are cleared so the node resyncs from the v3
-   genesis. A v2 `finality_halt` record is **not** treated as a v3 halt; it is
-   preserved under the `finality_halt_v2_archive` meta key for investigation.
-5. Set `schema_version = "3"` and `schema_migrated_from = "2"`.
+### 2.2 Back up first (required for rollback)
 
-Command (does not need the wallet password; the wallet file is not touched):
+There is no down migration. The only supported rollback is restoring a
+pre-migration backup, so take one before running the command.
 
-```powershell
-# BACK UP the datadir first (including chain.sqlite, -wal and -shm files).
-cargo run --offline -p kostacon-node --bin kostacond -- `
-    --datadir old-datadir --migrate-storage
-```
+1. Stop the node and make sure no other process is writing `chain.sqlite`.
+2. Copy the **whole datadir** (or at least `chain.sqlite` together with any
+   `chain.sqlite-wal` and `chain.sqlite-shm` files). Copying only `chain.sqlite`
+   while WAL/SHM sidecars are present can lose recent commits.
+3. Keep `wallet.json` and `contacts.json` with the backup if you want a complete
+   restore point. The migration does not touch them, but rollback procedures
+   and human error are simpler with a full copy.
+4. Record the current height and tip hash (`getblockcount`,
+   `getbestblockhash`, or from the node log) so you can verify the chain after
+   the upgrade.
 
-The command prints archived row counts, preserved operator keys and the v2
-finality-halt flag. It returns before wallet policy checks. After it finishes,
-the v3 tables are empty and the node will sync from the v3 genesis. Start the
-node normally with the new wallet/password policy.
-
-Why archival instead of in-place conversion? v2 block headers lack
-`pouw_root` and use `/v2` block hashes; v2 transactions/blocks are not valid
-v3 artifacts. Reinterpreting old rows would create a chain whose stored hash,
-validation and genesis do not agree. Archiving is explicit, auditable and
-reversible only by restoring the backup; it is not a coin migration.
-
-If you do not need the old dev-chain data, simply use a fresh datadir and
-resync. Never edit `schema_version` in `meta` by hand.
-
-## 4. Wallet migration
-
-### 4.1 Recovery from a BIP39 phrase (recommended)
-
-The v0.2.0 wallet's 24-word BIP39 phrase (plus optional passphrase) restores
-the same v0.3.0 main address and deterministic subaddresses because wallet and
-subaddress derivation domains remain `/v2`. On the v0.3.0 chain those addresses
-start with no coins (new genesis), but reusing them is deterministic and
-auditable.
+PowerShell example:
 
 ```powershell
-# New encrypted wallet on the v0.3.0 node (wallet.json must not already exist
-# at that path, or back it up first and use a new datadir/wallet path).
-$env:KOSTACOND_WALLET_PASSWORD = "choose a strong, unique password"
-cargo run --offline -p kostacon-node --bin kostacond -- `
-    --datadir node-v3 --consensus pow
-
-# Restore from the phrase and optional passphrase at a birth height (0 = full scan):
-curl.exe -s -X POST http://127.0.0.1:18081/ -H "Content-Type: application/json" `
-  -d '{"jsonrpc":"2.0","id":1,"method":"restorewallet","params":{"mnemonic":"<24 words>","passphrase":"","start_height":0}}'
+$datadir = 'C:\kostacon\data'
+$backup  = 'C:\kostacon\data-backup-before-v0.6.0'
+# Stop the node first; then copy the entire datadir, including -wal/-shm.
+Copy-Item -Recurse -Force $datadir $backup
 ```
 
-The restored wallet begins at address index 1 (main) and does not know how
-many subaddresses were previously allocated. Call `getnewaddress` until the
-required subaddress indices have been re-allocated, or use
-`Wallet::from_mnemonic_at` and `allocate_address` in a tool. Deterministic
-keys for any index are unchanged. Use `scanoutputs` with a view key for
-view-only recovery without replacing the embedded wallet.
+### 2.3 Run the migration
 
-`restorewallet` replaces the embedded wallet and persists it using the node's
-current wallet persistence mode. If the current wallet has funds/notes not
-backed up, export it first; replacement is destructive.
+Use the v0.6.0 `kostacond` binary against the old datadir. The command reads
+`<datadir>/chain.sqlite`, prints what was preserved and exits before the normal
+wallet-password policy is checked. It does not need the wallet password and does
+not modify `wallet.json`.
 
-### 4.2 Copying or upgrading an existing wallet file
+```powershell
+kostacond --datadir C:\kostacon\data --migrate-storage
+```
 
-* **v2 encrypted wallet (PBKDF2-HMAC-SHA512 + AES-256-GCM):** copy the file to
-  the new datadir (backup first). Start the node with
-  `KOSTACOND_WALLET_PASSWORD` set to the old password. v0.3.0 decrypts the v2
-  envelope and transparently re-encrypts it as an Argon2id v3 envelope on
-  open. The old PBKDF2 KDF is decrypt-only.
-* **v2 plaintext wallet:** daemon policy requires a password by default. Either
-  restore from the mnemonic under the new password (§4.1), or explicitly start
-  once with `--no-encryption` to load the existing plaintext wallet, call the
-  admin RPC `encryptwallet` with the new password, stop, unset any password
-  conflict, and restart without `--no-encryption` and with
-  `KOSTACOND_WALLET_PASSWORD` set. `--no-encryption` prints a warning and is
-  for development only. Do not leave a plaintext wallet in use.
-* **v1 wallets** are rejected with migration text. Restore from the BIP39
-  phrase into a new encrypted wallet, or use a raw seed import tool; never
-  copy a v1 file forward.
-* **Exported backup strings:** v0.3.0 `exportwallet` produces an Argon2id v3
-  envelope with the backup password, independent of the node password.
-  `importwallet` authenticates before replacing the wallet. Keep backups
-  offline; a backup is as sensitive as the seed.
+Using the workspace build:
 
-Wallet upgrade does **not** carry old coins; it only carries keys/history
-machinery. Balances are recomputed by scanning the v0.3.0 chain at the
-restored height.
+```powershell
+cargo run --offline -p kostacon-node --bin kostacond -- `
+    --datadir C:\kostacon\data --migrate-storage
+```
+
+The daemon first attempts `SqliteStorage::migrate_v3_to_v4(path)` and, if that
+returns an error, falls back to `SqliteStorage::migrate_v2_to_v3(path)` (§3).
+For a schema-3 database the successful output begins
+`storage migration complete (schema v3 -> v4): <path>` and lists the preserved
+block/transaction/output/key-image counts, whether the finality halt was
+preserved, and whether the mempool and peer-score tables were created. It ends
+with `note: chain data preserved; no resync required.`.
+
+Library/integrator form:
+
+```rust
+let report = kostacon_storage::SqliteStorage::migrate_v3_to_v4(&db_path)?;
+let storage = kostacon_storage::SqliteStorage::open(&db_path)?;
+```
+
+`SqliteStorage::open` alone does **not** auto-upgrade: on a schema-3 database it
+returns an error instructing you to run `migrate_v3_to_v4` (or
+`kostacond --migrate-storage`). This is deliberate so an operator cannot
+silently mutate storage on startup.
+
+### 2.4 Idempotence and error behaviour
+
+The migration is one-shot: after success it is not a successful no-op. The
+schema-version guard rejects a second run, and the CLI then also tries the v2
+path, which rejects the already-current database. No data is changed by these
+refusals.
+
+| Database `schema_version` | `SqliteStorage::migrate_v3_to_v4` | `kostacond --migrate-storage` outcome |
+|---------------------------|-------------------------------------|---------------------------------------|
+| `"3"` | Succeeds in one transaction; returns `V3ToV4Report` | Succeeds: schema v3 -> v4; chain preserved. |
+| `"4"` | Error: `database is already at storage schema version 4; nothing to migrate` | v3->v4 fails; fallback v2->v3 also fails (`already at the current storage schema version 4`); command exits non-zero. The database is unchanged. |
+| `"2"` | Error: expected schema version 3, found `Some("2")` | v3->v4 fails; fallback `migrate_v2_to_v3` succeeds and lands on schema 4 with archived v2 tables (§3). |
+| `"1"` | Error: expected schema version 3, found `Some("1")` | Both migrations fail; resync from a fresh datadir. |
+| Missing/unknown | Error naming the expected schema 3 and the version found (`None` or the unknown value) | Both attempts fail; a missing schema marker is not treated as a new database. |
+
+Additional error properties:
+
+* The actual schema change is atomic (single SQLite transaction). An error or
+  interruption before commit rolls the transaction back; fix the cause and
+  retry.
+* An unsupported or missing schema version is rejected before any chain rows are
+  touched.
+* A missing `meta` table is created before the version check, so an empty SQLite
+  database fails with an explicit expected-version error rather than being
+  silently initialized as schema 4; a non-SQLite file fails at that step.
+* Do not hand-edit `schema_version` to skip the guard. Use the migration (or
+  restore the backup).
+
+### 2.5 Verify chain preservation after restarting
+
+Start the v0.6.0 node normally with the same datadir and wallet configuration
+(the same `KOSTACOND_WALLET_PASSWORD` / `--no-encryption` choice as before; the
+wallet file is unchanged). Then check:
+
+* `getinfo`: `version` and `protocol_version` are `0.6.0`, `api_version` is 4,
+  `p2p_protocol_version` is 3, and `height`/`best_block_hash` match the values
+  recorded before migration.
+* `getdiagnostics`: `storage.schema_version` is `"4"` and
+  `storage.expected_schema_version` is `"4"`; `storage.integrity` is `ok`.
+* `getready`: HTTP 200 with `ready: true` and `storage_schema_version: "4"`
+  (assuming the node is not finality-halted).
+* Wallet balance and owned outputs are unchanged; the wallet did not need
+  re-importing.
+* `getrawmempool` is initially empty even if v0.5.x had pending transactions,
+  because the old mempool was memory-only. Transactions will be re-sent or
+  re-discovered through normal relay; the migrated node never invents them.
+
+`check_integrity` (via `/ready` or service diagnostics) verifies SQLite
+integrity, stored block/header consistency, canonical rows, outputs and key
+images against the chain and stored proofs. It reports errors instead of
+repairing data.
+
+### 2.6 Rollback
+
+v0.6.0 provides no `migrate_v4_to_v3` / down migration. To roll back to v0.5.x:
+
+1. Stop the v0.6.0 node.
+2. Restore the pre-migration backup into the datadir, replacing
+   `chain.sqlite` and its `-wal`/`-shm` sidecars together. Keep `wallet.json`
+   (wallet file version 3 is shared with v0.5.x).
+3. Start the v0.5.x binary against the restored datadir with the same wallet
+   password.
+
+v0.5.x refuses to open a schema-4 database
+(`unsupported storage schema version 4 (this build supports 3)`), so restoring
+the backup is required; deleting the three new tables or editing
+`schema_version` by hand is not a supported rollback. Any blocks, transactions,
+mempool/RBF history or peer-reputation changes made after the backup are lost
+when the backup is restored and must be re-synced or re-mined under v0.5.x.
+Do not run v0.5.x and v0.6.0 against the same datadir at the same time, and do
+not attempt rollback before confirming the backup restores cleanly.
+
+Because wallet files are unchanged, rolling back the software does not change
+the wallet file or BIP39 recovery. v0.6.0-only features (RBF, persisted mempool,
+peer scores, watch-only runtime state, calibrated decoys) have no v0.5.x
+equivalent; they are not needed for chain validity.
+
+## 3. Migrating from v0.2.0 (schema 2) and older
+
+v0.2.0 chain artifacts are incompatible with the current v3 chain format
+(genesis, block header, transaction hash domains and coinbase maturity changed
+in v0.3.0). Their old coins are not spendable on the current chain and there is
+no state conversion. The v2 archival migration is retained in v0.6.0, but it
+now lands directly on **schema 4**.
+
+`SqliteStorage::migrate_v2_to_v3(path)` (daemon `--migrate-storage` fallback)
+uses one SQLite transaction to:
+
+1. require `schema_version = "2"` (a schema-3 database gets an instruction to
+   run `migrate_v3_to_v4`; a schema-4 database gets the already-current error;
+   schema 1 is rejected with resync text);
+2. rename the old chain tables to `<name>_v2_archive`: `blocks`, `transactions`,
+   `canonical`, `outputs`, `key_images`. Archive rows are retained;
+3. drop old v2 index names and create the fresh **schema-4** table set
+   (chain tables, `finality_halt`, `mempool`, `peer_scores` and
+   `schema_migrations`, including the `blocks.pouw_root` column and partial
+   index, `outputs.enc_amount`, `outputs.range_proof` and the decoy/unlock
+   indexes);
+4. preserve ordinary operator `meta` keys, clear `tip_hash`, `tip_height` and
+   `chain_id`, and preserve a v2 halt record under the
+   `finality_halt_v2_archive` meta key rather than carrying a halt into a chain
+   that is about to resync;
+5. record `schema_version = "4"`, `schema_migrated_from = "2"`, the archive
+   suffix meta key, and a version-4 `schema_migrations` row.
+
+The command is the same:
+
+```powershell
+# Back up the datadir first, including chain.sqlite, -wal and -shm.
+kostacond --datadir C:\kostacon\old-v2-data --migrate-storage
+```
+
+The daemon's v3->v4 attempt fails on the schema-2 database, and the fallback
+prints the archived row counts, preserved operator keys, the archived v2 halt
+flag and a note that the fresh tables start empty and the chain must be
+resynced from the v3 genesis. The command finishes before wallet-password
+checks and does not touch `wallet.json`. The library form is
+`SqliteStorage::migrate_v2_to_v3(path)`.
+
+After the v2 migration the chain tables are empty and the node syncs the v3
+genesis chain from peers or re-mines it; the old v2 chain is available only as
+`*_v2_archive` audit tables and is never validated as current state. If the old
+chain is not needed, use a fresh datadir instead. Never point v0.6.0 at an
+unmigrated schema-2 database and expect it to open.
+
+Wallet handling for very old wallets:
+
+* **BIP39 recovery:** the 24-word phrase (plus optional passphrase) restores the
+  same main address and deterministic subaddresses because the `/v2` wallet and
+  subaddress derivation is unchanged. Re-allocate any subaddresses that were in
+  use before scanning/spending; see [`docs/SPEC.md`](SPEC.md) §12.1.
+* **v2 encrypted wallet** (PBKDF2-HMAC-SHA512 + AES-256-GCM) is still readable
+  and is re-encrypted as Argon2id v3 by the node on open.
+* **v2 plaintext wallet:** start once with `--no-encryption` to load it, then
+  use the admin RPC `encryptwallet` with a non-empty password, stop and restart
+  without `--no-encryption`. `--no-encryption` is development-only.
+* **v1 wallets** are rejected with migration text; restore from the phrase into
+  a new encrypted wallet. Never copy a v1 file forward.
+
+Wallet upgrade carries keys only; balances are recomputed by scanning the
+current chain. v0.2.0 coins do not carry over.
+
+## 4. RPC client migration (v0.5.x -> v0.6.0)
+
+* API v4 is current. Existing clients that send
+  `X-KoStacon-API-Version: 3` or `"api_version": 3` continue to be accepted
+  with the same method shapes. Omitting the version now means v4.
+* New methods: `createwatchwallet`, `watchonlyaddaddress`,
+  `watchonlyoutputs`, `watchonlybalance`, `watchonlysend`, `getpeerscores` and
+  `banpeer`. `watchonlysend` always fails; the other watch-only methods operate
+  on an in-memory view-key-only wallet that disappears on restart.
+* `createwatchwallet` and `banpeer` are in `ADMIN_METHODS` (and are additionally
+  mTLS-gated when `--require-mtls-admin` is configured). The other new methods
+  are ordinary bearer-authenticated RPCs.
+* Version-bearing response fields now report the running v0.6.0 node:
+  `getinfo`/`getdiagnostics` show `api_version: 4`, `protocol_version: "0.6.0"`,
+  `p2p_protocol_version: 3`; `/ready` and diagnostics show storage schema `"4"`.
+  A client that declares API v3 still receives these v4-era values.
+* v0.5.x servers accept only API v3. If one client must talk to both versions,
+  send `api_version: 3` (or omit it) when talking to v0.5.x and use v4 methods
+  only after confirming the server is v0.6.0+.
+* A batch request is checked per item for body `api_version`; unsupported
+  values produce `-32600` only for those items. An unsupported
+  `X-KoStacon-API-Version` header rejects the whole HTTP request with HTTP 400.
+* RBF is not a new RPC: clients continue to use `sendrawtransaction`; a
+  conflicting transaction is accepted only as an RBF replacement (identical
+  key-image input set, strictly higher public fee tier). Exact fees remain
+  hidden.
 
 ## 5. Node operator checklist
 
-1. Back up old datadir + wallet + phrase (read-only). Record old chain id and
-   final balances for the migration report; they are not claimable on v0.3.0.
-2. Upgrade binary; keep the build feature list explicit:
-   - default `pow`;
-   - `--features pouw --consensus pouw` (or `consensus = "pouw"` in config)
-     for matmul PoUW; `pouw` nodes need `--features pouw` at build time;
+1. Read the release notes and stop every v0.5.x node using the datadir. Back up
+   the whole datadir including SQLite WAL/SHM sidecars, wallet file and
+   contacts; record the tip height/hash.
+2. Build/install v0.6.0. The node's default feature is `pow`. Add `pouw`, `tor`,
+   `tls` or `cover_traffic` only if required:
+   - `--features pouw --consensus pouw` for matmul PoUW;
    - `--features tor --transport tor --tor-proxy 127.0.0.1:9050` for onion
      peer transport (external Tor/arti SOCKS5);
-   - `--features tls --tls-cert ... --tls-key ...` (+ `--tls-client-ca`,
+   - `--features tls --tls-cert ... --tls-key ...` (plus `--tls-client-ca` and
      `--require-mtls-admin` for admin mTLS);
-   - `--features cover_traffic --cover-traffic` (compile + runtime opt-in;
-     default off).
-3. Set `KOSTACOND_WALLET_PASSWORD` (required unless `--no-encryption`) and
-   `KOSTACOND_RPC_TOKEN`; never put secrets in command-line flags. Set
-   `KOSTACOND_TOR_PROXY` if not using the default.
-4. If keeping an old v2 DB, run `--migrate-storage` after backup; otherwise
-   use a fresh datadir.
-5. Restore/reopen the wallet as in §4, then sync v0.3.0 blocks from v0.3.0
-   peers.
-6. Update every RPC client to API v3, TLS URL if enabled, bearer token and the
-   new method/response shapes (`getseed.seed_hex`, `gethistory`, etc.).
-7. Re-run `docs/TESTNET.md` smoke checks: health/ready, wallet encryption,
-   version pinning, TLS/mTLS, feature flags and finality-halt runbook.
+   - `--features cover_traffic --cover-traffic` for the opt-in self-transfer
+     emitter (compile-time feature plus runtime opt-in; off by default).
+     `--cover-traffic-amount-atomic <N>` / config
+     `cover_traffic_amount_atomic` sets the moved value in atomic units
+     (default `100_000_000`, i.e. 1 KST; `0` makes every tick skip) and
+     `--cover-traffic-interval <SECS>` / `cover_traffic_interval_secs` sets
+     the period (default 60). The reserve remains `10 * MIN_FEE`.
+   `batch_verify`, `rbf` and `watch_only` are accepted compatibility-only
+   feature names that gate no code in v0.6.0; those features are always
+   compiled. See [`docs/SPEC.md`](SPEC.md) §13.1.
+3. Run `kostacond --datadir <datadir> --migrate-storage` (or
+   `SqliteStorage::migrate_v3_to_v4`). Confirm the v3 -> v4 report and the
+   `no resync required` note. Do not run it twice.
+4. Start v0.6.0 with the same wallet configuration. Verify version/API fields,
+   unchanged height/tip, schema `"4"`, storage integrity `ok` and wallet
+   balance. The mempool/peer-score tables start empty.
+5. Optional: raise existing wallets' new-transaction ring size from the stored
+   value (v0.5.x wallets typically store 8) with `setringsize` up to 32. The
+   RPC change applies to new transactions in that process and is not written to
+   the wallet file by the call. Remember that rings above 16 are rejected by
+   v0.5.x validators.
+6. Update RPC clients only where they need v4 methods or the new version fields;
+   v3 requests remain accepted. Review admin/mTLS allowances for
+   `createwatchwallet` and `banpeer`.
+7. Verify `/health`, `/ready`, `/metrics` and `getpeerscores`; no new Prometheus
+   series were added in v0.6.0, but `kostacon_build_info` now reports version
+   `0.6.0`, protocol `0.6.0` and API version `4`.
+8. Keep the backup until the upgraded node has been observed on the chain you
+   expect. Rollback means restoring the backup and the v0.5.x binary (§2.6).
 
-## 6. RPC client migration
+## 6. Library and integrator migration
 
-* Set `X-KoStacon-API-Version: 3` or `"api_version": 3`; v2 gets an explicit
-  unsupported-version response.
-* If TLS is enabled, use `https://` with a trusted CA; the provided Rust
-  helper `call_https_with_token` verifies the server CA and supports a client
-  identity for mTLS admin calls. Plain `call_http*` against a TLS listener
-  fails at the TLS layer.
-* Admin methods are listed in `docs/RPC.md`; under `--require-mtls-admin` they
-  need a client certificate backed by the configured CA in addition to the
-  bearer token.
-* `getseed` returns `seed_hex` (not `seed`), `mnemonic`, `restore_height`,
-  `encrypted_wallet` and a warning; it requires the node wallet password or
-  the plaintext-dev confirmation phrase. Never log it.
-* `getsubaddresses`, `gethistory`, `exportwallet`, `importwallet`,
-  `restorewallet` and `resetfinalityhalt` are new in v0.3.0. `getnewaddress`
-  logs the allocated address in v0.3.0; do not treat stderr as secret-free if
-  address privacy matters.
-* Response field names are documented in [`docs/RPC.md`](RPC.md); old v2
-  examples that use `"seed"` or unversioned TLS are obsolete.
+* Storage: `kostacon-storage` now writes/expects `SCHEMA_VERSION = "4"`.
+  `SqliteStorage::open` refuses schema 3; call
+  `SqliteStorage::migrate_v3_to_v4(&path)` first. The `Storage` trait adds
+  defaulted `save_mempool_snapshot`, `load_mempool_snapshot`,
+  `save_peer_scores` and `load_peer_scores` methods; SQLite overrides them with
+  the schema-4 tables. The default implementations store JSON under meta keys.
+* Crypto: `kostacon-crypto::batch` exposes `BatchVerifier`,
+  `ClsagBatchVerifier`, `RangeBatchVerifier`, `verify_clsag_batch`,
+  `verify_range_batch`, `ClsagBatchItem`, `RangeBatchItem` and
+  `BatchVerifyError`. Batches are parallel fan-out only; there is no algebraic
+  batching or proof aggregation. `MIN_RING_SIZE`, `DEFAULT_RING_SIZE`,
+  `MAX_RING_SIZE` and `SUPPORTED_RING_SIZES` are 8, 16, 32 and [8, 16, 32].
+* Core: default ring size and maximum are 16 and 32; `Mempool` gains snapshots
+  (`MempoolSnapshot`, `MempoolSnapshotEntry`, `MEMPOOL_SNAPSHOT_VERSION`),
+  RBF accounting (`replaced_by`, `rbf_replacements`), persistence and eviction
+  behavior; `validate_regular_transaction` now calls the batch verifiers and
+  keeps the same accept/reject semantics, reporting the lowest failing index
+  within each batch.
+* Wallet: `Wallet::set_ring_size` accepts `8..=32`; the default is 16;
+  transaction construction degrades on small chains and uses the calibrated
+  decoy policy. New APIs include `allocate_one_time_subaddress`,
+  `one_time_subaddress_at`, `is_one_time_subaddress`, `scan_blocks_parallel`,
+  `WalletScanState`, `scan_incremental`, `scan_incremental_parallel`, the
+  `decoy::DecoyPolicy`/`GammaDecoySelector` types and the `watch_only::WatchOnlyWallet`
+  module. Wallet file format v3 and BIP39 derivation are unchanged.
+* SPV: `SPVClient::verify_tx_proof` now takes `&mut self` because verified
+  proofs are cached; `verify_tx_proofs_batch` and `verified_proof_count` are
+  new. `validate_spv_transaction` checks output and fee range proofs in a
+  parallel batch and still does not verify CLSAG. `TxProof` is unchanged.
+* RPC: `RPC_API_VERSION = 4` and `SUPPORTED_API_VERSIONS = [4, 3]`;
+  `ADMIN_METHODS` adds `createwatchwallet` and `banpeer`.
+* P2P: `kostacon-net::scoring` adds `PeerScoring`, `PeerScore`, `PeerEvent`,
+  `TokenBucket`, `RateLimitConfig` and network methods for scoring/banning.
+  Handshake protocol and wire messages are unchanged.
 
-## 7. Library/integrator migration
+## 7. Known pitfalls
 
-* Recompile against v0.3.0. `CoreError`/`CryptoError` variants and function
-  signatures may differ; use the public crate APIs rather than assuming
-  v0.2.0 internals.
-* `ConsensusEngine` now has `is_pouw()` and real `PouwEngine`; select it with
-  `select_engine(Some("pouw"))` only when compiled with `pouw`.
-* `BlockHeader` has `pouw_root`; `Transaction`/version constants are v3.
-  Storage trait adds finality-halt methods with default meta-backed
-  implementations; SQLite overrides with a dedicated table.
-* EVM/JS tooling should parse RPC JSON as API v3 and must not implement chain
-  validation from v2 assumptions (chain hash domains, header layout and genesis
-  changed).
-* Fuzz corpora/corpus tests were regenerated for v3; old corpus artifacts
-  should be rejected and are not expected to validate.
-
-## 8. Known migration pitfalls
-
-* **Password conflict:** `KOSTACOND_WALLET_PASSWORD` set together with
-  `--no-encryption` is a startup error. Unset one.
-* **PBKDF2 wallet with empty password:** v3 rejects empty passwords for
-  encryption; use the actual v2 password and a strong new node password.
-  PBKDF2 wallets with an empty password must be restored from the phrase under
-  a non-empty password.
-* **Subaddress count:** restoring a phrase does not automatically allocate all
-  previously used subaddresses; re-allocate before scanning/spending so the
-  wallet scans those indices.
-* **Birth height:** a non-zero restore height skips older blocks; if funds
-  arrived before it they are missed. Use 0 for a full scan when unsure.
-* **Schema archive:** after migration, v2 tables remain under
-  `*_v2_archive`; do not drop them if you need the audit trail. The v3 DB is
-  not a verification of the v2 chain.
-* **No downgrade:** v0.2.0 cannot read v3 schema/wallet files/blocks. Keep
-  backups and use a separate datadir for rollback experiments; do not mix
-  binaries on one datadir.
-* **Feature-specific systems:** Tor `.onion` peers require the Tor SOCKS5
-  proxy to be running; TLS requires both cert and key; cover traffic without
-  its compile-time feature fails at startup; `pouw` without its feature fails
-  startup.
+* **Migration is not idempotent in the success sense.** A second run on schema 4
+  returns an error; it does not silently no-op. The CLI's fallback makes the
+  already-upgraded case exit non-zero. Check the schema before rerunning.
+* **Backup must include WAL/SHM.** Copying only `chain.sqlite` from a running or
+  uncleanly stopped node can miss committed data.
+* **No down migration.** Restoring the backup is the only supported rollback;
+  v0.5.x rejects schema 4.
+* **Mempool is not carried across the upgrade.** It was memory-only in v0.5.x;
+  the new `mempool` table starts empty. RBF replacement history also starts
+  empty.
+* **v0.5.x wallets keep their stored ring size** (typically 8) after upgrade;
+  the new default of 16 applies to new wallets/files without a stored value.
+  `setringsize` is an in-process setting, not a wallet-file rewrite.
+* **Rings above 16 need v0.6.0+ validators.** v0.5.x still enforces its old
+  16-member consensus maximum even though the wire format is unchanged.
+* **v4 RPC requests need a v0.6.0 server.** v0.5.x accepts only API v3. v0.6.0
+  accepts both. A response from v0.6.0 reports API 4 even when the request
+  declared v3.
+* **Watch-only state is not persistent.** After restart, watch-only calls fail
+  until `createwatchwallet` is called again. `watchonlysend` always fails.
+* **Feature flags are not all gates.** `cover_traffic` requires the Cargo
+  feature and the runtime opt-in; its amount (default 100,000,000 atomic) is
+  configurable and `0` skips every tick, while the 10 x `MIN_FEE` reserve is
+  fixed. `batch_verify`, `rbf` and `watch_only` gate nothing in v0.6.0; the
+  code is always compiled.
+* **No proof aggregation.** Batch verification is parallel fan-out with
+  per-proof semantics; proofs and transactions keep their old formats.
+* **Testnet only, no external audit.** Do not treat v0.6.0 as audited for real
+  funds.

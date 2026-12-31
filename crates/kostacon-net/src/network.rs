@@ -54,6 +54,7 @@
 //!   outbound socket limits (no unsolicited inbound slot guarantees).
 
 use crate::protocol::{encode_frame, FrameReader, Message, VersionMessage};
+use crate::scoring::{PeerEvent, PeerScore, PeerScoring, TokenBucket};
 use crate::transport::{
     is_onion_host, is_valid_peer_addr, split_host_port, TcpTransport, Transport, TransportChoice,
 };
@@ -105,6 +106,27 @@ impl Default for DandelionConfig {
     }
 }
 
+/// Per-connection P2P rate limiting configuration (v0.6.0).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimitConfig {
+    /// Master switch (enabled by default).
+    pub enabled: bool,
+    /// Sustained messages per second allowed per connection.
+    pub messages_per_sec: u32,
+    /// Maximum burst of messages allowed before throttling.
+    pub burst: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            messages_per_sec: 200,
+            burst: 400,
+        }
+    }
+}
+
 /// Network configuration. `listen_addr` and `seed_peers` keep their v0.1.0
 /// meanings; the remaining fields have safe defaults (use `..Default::default()`
 /// when constructing). Setting `listen_addr` to `127.0.0.1:0` picks an ephemeral
@@ -122,6 +144,8 @@ pub struct NetworkConfig {
     pub dandelion: DandelionConfig,
     /// `Tcp` (default) or `Tor { proxy_addr }` (requires the `tor` feature).
     pub transport: TransportChoice,
+    /// Per-connection token-bucket rate limit (v0.6.0).
+    pub rate_limit: RateLimitConfig,
 }
 
 impl Default for NetworkConfig {
@@ -134,6 +158,7 @@ impl Default for NetworkConfig {
             max_outbound_per_ip: 4,
             dandelion: DandelionConfig::default(),
             transport: TransportChoice::Tcp,
+            rate_limit: RateLimitConfig::default(),
         }
     }
 }
@@ -170,6 +195,12 @@ pub struct NetworkStats {
     pub hop_fluffs: u64,
     /// Handshake failures observed by this node (aggregate counter).
     pub handshake_failures: u64,
+    /// Messages rejected by the per-connection rate limiter (v0.6.0).
+    pub rate_limited_messages: u64,
+    /// Total peer bans issued by the reputation table (v0.6.0).
+    pub peer_bans: u64,
+    /// Inbound connections refused because the remote address was banned.
+    pub banned_connections_rejected: u64,
 }
 
 /// Callback interface implemented by the node service.
@@ -351,6 +382,11 @@ pub struct Network {
     epoch_rotations: AtomicU64,
     hop_fluffs: AtomicU64,
     handshake_failures: AtomicU64,
+    /// Per-address reputation table (v0.6.0 peer scoring).
+    scoring: Mutex<PeerScoring>,
+    rate_limit: RateLimitConfig,
+    rate_limited_total: AtomicU64,
+    banned_rejected: AtomicU64,
 }
 
 impl Network {
@@ -410,6 +446,10 @@ impl Network {
             epoch_rotations: AtomicU64::new(0),
             hop_fluffs: AtomicU64::new(0),
             handshake_failures: AtomicU64::new(0),
+            scoring: Mutex::new(PeerScoring::new()),
+            rate_limit: config.rate_limit,
+            rate_limited_total: AtomicU64::new(0),
+            banned_rejected: AtomicU64::new(0),
         });
 
         // Accept loop.
@@ -423,6 +463,13 @@ impl Network {
                     }
                     match listener.accept() {
                         Ok(Some((conn, peer_addr))) => {
+                            // v0.6.0: refuse connections from banned addresses
+                            // before consuming an inbound slot.
+                            if net_acc.is_peer_banned(&peer_addr) {
+                                net_acc.banned_rejected.fetch_add(1, Ordering::Relaxed);
+                                drop(conn);
+                                continue;
+                            }
                             let inbound = net_acc
                                 .peers
                                 .lock()
@@ -644,6 +691,7 @@ impl Network {
         .is_err()
         {
             self.handshake_failures.fetch_add(1, Ordering::Relaxed);
+            self.record_peer_event(&remote_hint, PeerEvent::HandshakeFailure);
             return;
         }
         let mut frames = FrameReader::new();
@@ -656,11 +704,13 @@ impl Network {
             Ok(Some(Message::Version(v))) => v,
             Ok(Some(_)) => {
                 self.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                self.record_peer_event(&remote_hint, PeerEvent::HandshakeFailure);
                 return;
             }
             Ok(None) => return,
             Err(_) => {
                 self.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                self.record_peer_event(&remote_hint, PeerEvent::HandshakeFailure);
                 return;
             }
         };
@@ -668,6 +718,7 @@ impl Network {
             || remote_version.chain_id != local_version.chain_id
         {
             self.handshake_failures.fetch_add(1, Ordering::Relaxed);
+            self.record_peer_event(&remote_hint, PeerEvent::HandshakeFailure);
             return;
         }
 
@@ -706,6 +757,15 @@ impl Network {
             }
         }
 
+        // v0.6.0 per-connection rate limiter and reputation rewards.
+        let mut bucket = if self.rate_limit.enabled {
+            Some(TokenBucket::new(
+                self.rate_limit.burst,
+                self.rate_limit.messages_per_sec as f64,
+            ))
+        } else {
+            None
+        };
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
@@ -720,6 +780,14 @@ impl Network {
                 Ok(None) => continue,
                 Err(_) => break,
             };
+            if let Some(b) = bucket.as_mut() {
+                if !b.try_acquire() {
+                    self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
+                    self.record_peer_event(&peer.addr, PeerEvent::RateLimited);
+                    break;
+                }
+            }
+            self.record_peer_event(&peer.addr, PeerEvent::ValidMessage);
             let replies = self.handler.on_peer_message(id, msg);
             let mut failed = false;
             for reply in replies {
@@ -1084,7 +1152,70 @@ impl Network {
             per_hop_fluff_probability_percent: self.dandelion.per_hop_fluff_probability_percent,
             hop_fluffs: self.hop_fluffs.load(Ordering::Relaxed),
             handshake_failures: self.handshake_failures.load(Ordering::Relaxed),
+            rate_limited_messages: self.rate_limited_total.load(Ordering::Relaxed),
+            peer_bans: self.scoring.lock().map(|s| s.bans_total()).unwrap_or(0),
+            banned_connections_rejected: self.banned_rejected.load(Ordering::Relaxed),
         }
+    }
+
+    /// Record a reputation event for a peer address (v0.6.0).
+    pub fn record_peer_event(&self, addr: &str, event: PeerEvent) -> PeerScore {
+        match self.scoring.lock() {
+            Ok(mut s) => s.record(addr, event),
+            Err(_) => PeerScore {
+                addr: addr.to_string(),
+                score: 0,
+                events: 0,
+                banned_until: 0,
+                updated_at: 0,
+            },
+        }
+    }
+
+    /// Explicitly ban a peer address for `secs` seconds.
+    pub fn ban_peer(&self, addr: &str, secs: u64) -> PeerScore {
+        match self.scoring.lock() {
+            Ok(mut s) => s.ban(addr, secs),
+            Err(_) => PeerScore {
+                addr: addr.to_string(),
+                score: 0,
+                events: 0,
+                banned_until: 0,
+                updated_at: 0,
+            },
+        }
+    }
+
+    pub fn is_peer_banned(&self, addr: &str) -> bool {
+        self.scoring
+            .lock()
+            .map(|s| s.is_banned(addr))
+            .unwrap_or(false)
+    }
+
+    pub fn peer_score_of(&self, addr: &str) -> Option<PeerScore> {
+        self.scoring
+            .lock()
+            .ok()
+            .and_then(|s| s.score_of(addr).cloned())
+    }
+
+    pub fn peer_scoring_snapshot(&self) -> Vec<PeerScore> {
+        self.scoring
+            .lock()
+            .map(|s| s.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Restore persisted reputation records (node startup / schema v4).
+    pub fn load_peer_scores(&self, records: &[PeerScore]) {
+        if let Ok(mut s) = self.scoring.lock() {
+            s.load_records(records);
+        }
+    }
+
+    pub fn rate_limited_total(&self) -> u64 {
+        self.rate_limited_total.load(Ordering::Relaxed)
     }
 }
 

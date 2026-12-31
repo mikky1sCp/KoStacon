@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [tx_json, block_json, frame, rpc, storage, spv, onion]
+        target: [tx_json, block_json, frame, rpc, storage, spv, onion, batch]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

@@ -20,11 +20,18 @@
 
 pub mod network;
 pub mod protocol;
+pub mod scoring;
 pub mod transport;
 
-pub use network::{DandelionConfig, Network, NetworkConfig, NetworkStats, NodeApi, PeerInfo};
+pub use network::{
+    DandelionConfig, Network, NetworkConfig, NetworkStats, NodeApi, PeerInfo, RateLimitConfig,
+};
 pub use protocol::{
     encode_frame, read_frame, write_frame, FrameReader, Message, VersionMessage, MAX_FRAME_BYTES,
+};
+pub use scoring::{
+    PeerEvent, PeerScore, PeerScoring, TokenBucket, BAN_SECS, BAN_THRESHOLD, INITIAL_SCORE,
+    MAX_SCORE, VIOLATION_PENALTY,
 };
 #[cfg(feature = "tor")]
 pub use transport::TorTransport;

@@ -1,9 +1,23 @@
-# KoStacon v0.5.1 - Frequently Asked Questions
+# KoStacon v0.6.0 - Frequently Asked Questions
 
-KoStacon is **testnet only**. There is no public testnet in v0.5.1, no token
-sale, no smart contracts, no NFTs, no governance, no telemetry and no
-auto-update. Coins have no real value. See [SECURITY.md](SECURITY.md) before
-doing anything beyond local testing.
+KoStacon is **testnet only**. There is no public testnet in v0.6.0, no tokens
+or token sale, no VM or smart contracts, no NFTs, no governance, no telemetry
+and no auto-update. Coins have no real value. See [SECURITY.md](SECURITY.md)
+before doing anything beyond local testing.
+
+## What changed in v0.6.0
+
+v0.6.0 is the **Protocol Depth & Hardening Release**, still testnet-only and
+without an external audit. It raises the RPC API to v4 (v3 requests are still
+accepted) and the storage schema to v4 with an explicit in-place v3 -> v4
+migration, allows ring sizes 8..=32 with a default of 16, uses wallet-driven
+calibrated gamma decoy selection, adds watch-only wallets (which cannot spend),
+makes RBF a fee-tier replacement policy, and verifies proofs with parallel
+batch verification. See [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md)
+for the release summary, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark
+results and [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md) for the
+privacy analysis. For the storage upgrade, follow
+[docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Getting started
 
@@ -32,7 +46,7 @@ sha256sum -c SHA256SUMS --ignore-missing --strict
 # Windows PowerShell: (Get-FileHash -Algorithm SHA256 archive.zip).Hash
 ```
 
-Release signing is optional and not enabled by default in v0.5.1; if no
+Release signing is optional and not enabled by default in v0.6.0; if no
 detached signature is published, HTTPS and the checksum are the available
 integrity check.
 
@@ -57,7 +71,7 @@ and `kostacon-devnet down`. See [QUICKSTART.md](QUICKSTART.md).
 
 ### Can I connect to a public testnet or another node?
 
-There is no public testnet in v0.5.1. You can connect to a node you run
+There is no public testnet in v0.6.0. You can connect to a node you run
 yourself or trust by setting its URL in **Settings** / `--node <URL>`. If that
 node sets `KOSTACOND_RPC_TOKEN`, provide the same token through
 `KOSTACON_RPC_TOKEN` or `--rpc-token`.
@@ -191,23 +205,30 @@ docker compose exec faucet kostacon-devnet --dir /devnet/devnet faucet <kst1-add
 docker compose down -v
 ```
 
-The compose file builds `kostacon/kostacon-node:0.5.1` and
-`kostacon/kostacon-wallet:0.5.1` from `docker/Dockerfile.node` and
+The compose file builds `kostacon/kostacon-node:0.6.0` and
+`kostacon/kostacon-wallet:0.6.0` from `docker/Dockerfile.node` and
 `docker/Dockerfile.wallet`. Node ports are published on `127.0.0.1` only. The
 wallet container includes the CLI, TUI, GUI, devnet and doctor binaries; run
 them with `docker compose exec wallet ...`.
 
 ### Why doesn't the installer support ARM Linux or 32-bit systems?
 
-v0.5.1 publishes prebuilt binaries for the platforms listed above. On other
+v0.6.0 publishes prebuilt binaries for the platforms listed above. On other
 platforms build from source with a stable Rust toolchain.
 
-### Did the protocol or wallet format change in v0.5.1?
+### Did the protocol or wallet format change in v0.6.0?
 
-No. `PROTOCOL_VERSION` is `0.3.0`, transactions/blocks are v3, wallet files are
-v3, storage schema is `"3"`, RPC API version is 3. v0.5.1 only adds
-distribution, devnet, diagnostics, onboarding and error-presentation tooling.
-Existing v0.5.0 wallets open unchanged.
+Yes, in protocol-depth and storage terms. `PROTOCOL_VERSION` is now `0.6.0`;
+transactions/blocks remain v3 and wallet files remain v3 (existing v0.5.x
+wallets open unchanged). The storage schema is `"4"` and is upgraded with the
+explicit in-place v3 -> v4 migration (`kostacond --migrate-storage`); back up
+the datadir first, because there is no down migration. RPC API version is 4
+and v3 requests are still accepted. Ring sizes are 8..=32 (default 16), decoys
+are selected by the wallet with a calibrated gamma policy, watch-only wallets
+can scan but cannot spend, RBF is a fee-tier replacement policy, and batch
+verification is parallel fan-out of the existing per-proof checks (not
+algebraic batching or proof aggregation). See
+[docs/MIGRATION.md](docs/MIGRATION.md) and [docs/SPEC.md](docs/SPEC.md).
 
 ### Does KoStacon auto-update or collect telemetry?
 

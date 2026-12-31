@@ -241,7 +241,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     );
     assert!(status.contains(" 200 "), "{status} {resp}");
     let v: Value = serde_json::from_str(&resp).unwrap();
-    assert_eq!(v["result"]["api_version"], 3, "{v}");
+    assert_eq!(v["result"]["api_version"], 4, "{v}");
     let (status, resp) = raw_http(
         &addr,
         "POST",
@@ -268,7 +268,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
         r#"{"jsonrpc":"2.0","id":1,"api_version":3,"method":"getinfo","params":[]}"#,
     );
     assert!(status.contains(" 200 "), "{status}");
-    assert!(resp.contains("\"api_version\":3"), "{resp}");
+    assert!(resp.contains("\"api_version\":4"), "{resp}");
 
     // --- /health is unauthenticated, /metrics requires the token ---
     let (status, body) = raw_http(&addr, "GET", "/health", "", "");
@@ -276,8 +276,8 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["status"], "ok");
     assert_eq!(health["healthy"], true);
-    assert_eq!(health["api_version"], 3);
-    assert_eq!(health["protocol_version"], "0.3.0");
+    assert_eq!(health["api_version"], 4);
+    assert_eq!(health["protocol_version"], "0.6.0");
     assert_eq!(health["engine"], "sha256-pow-v3-lwma");
     assert!(health.get("wallet_encrypted").is_some(), "{health}");
     assert!(health["finality_halt"].is_null());
@@ -300,24 +300,24 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
 
     // --- Authenticated JSON-RPC v2 methods ---
     let info = node.rpc("getinfo", json!([]));
-    assert_eq!(info["api_version"], 3);
-    assert_eq!(info["version"], "0.5.1");
+    assert_eq!(info["api_version"], 4);
+    assert_eq!(info["version"], "0.6.0");
     assert_eq!(info["p2p_protocol_version"], 3);
-    assert_eq!(info["privacy"]["ring_size"], 8);
+    assert_eq!(info["privacy"]["ring_size"], 16);
     assert_eq!(info["privacy"]["min_ring_size"], 8);
     assert_eq!(info["mempool_size"], 0);
 
     let diag = node.rpc("getdiagnostics", json!([]));
-    assert_eq!(diag["api_version"], 3);
+    assert_eq!(diag["api_version"], 4);
     assert_eq!(diag["healthy"], true);
     assert_eq!(diag["chain"]["height"], 0);
     assert_eq!(diag["chain"]["known_blocks"], 1);
     assert_eq!(diag["chain"]["finality_depth"], 12);
-    assert_eq!(diag["storage"]["schema_version"], "3");
-    assert_eq!(diag["storage"]["expected_schema_version"], "3");
+    assert_eq!(diag["storage"]["schema_version"], "4");
+    assert_eq!(diag["storage"]["expected_schema_version"], "4");
     assert_eq!(diag["storage"]["integrity"], "ok");
     assert_eq!(diag["wallet"]["encrypted_at_rest"], false);
-    assert_eq!(diag["wallet"]["ring_size"], 8);
+    assert_eq!(diag["wallet"]["ring_size"], 16);
     assert!(diag["network"]["stats"].is_object());
     assert!(diag["network"]["node"].is_object());
 
@@ -343,7 +343,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
         .contains("kostacon_blocks_total 1"));
 
     let help = node.rpc("help", json!([]));
-    assert_eq!(help["api_version"], 3);
+    assert_eq!(help["api_version"], 4);
     for m in [
         "getdiagnostics",
         "getnetworkinfo",
@@ -397,15 +397,15 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
 
     // --- setringsize: bounds, configured ring size on the wire ---
     let e = node.call("setringsize", json!([7])).unwrap_err();
-    assert!(e.contains("ring size 7 outside 8..=16"), "{e}");
+    assert!(e.contains("ring size 7 outside 8..=32"), "{e}");
     let e = node
-        .call("setringsize", json!({"ring_size": 17}))
+        .call("setringsize", json!({"ring_size": 33}))
         .unwrap_err();
-    assert!(e.contains("ring size 17 outside 8..=16"), "{e}");
+    assert!(e.contains("ring size 33 outside 8..=32"), "{e}");
     let ok = node.rpc("setringsize", json!({"ring_size": 10}));
     assert_eq!(ok["ring_size"], 10);
     assert_eq!(ok["min_ring_size"], 8);
-    assert_eq!(ok["max_ring_size"], 16);
+    assert_eq!(ok["max_ring_size"], 32);
     assert_eq!(node.rpc("getwalletinfo", json!([]))["ring_size"], 10);
 
     // 20 blocks -> 11 unlocked coinbases at next height 21 (v0.3.0 maturity
@@ -1299,7 +1299,9 @@ fn cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart() {
     assert!(NodeService::cover_traffic_compiled());
     assert_eq!(node.service.cover_traffic_stats(), (0, 0));
     let _ = node.rpc("getnewaddress", json!([]));
-    node.rpc("generateblocks", json!([20]));
+    // v0.6.0 default ring size is 16; 30 blocks give 21 mature outputs so the
+    // cover transaction uses the full default ring.
+    node.rpc("generateblocks", json!([30]));
 
     // A tick spends real mature outputs and pays the value back to the latest
     // wallet address; it is validated and admitted exactly like a payment.
@@ -1313,7 +1315,7 @@ fn cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart() {
     let (tx, confirmed, _) = node.service.find_transaction(&txid).unwrap();
     assert!(confirmed.is_none(), "cover tx starts in the mempool");
     assert!(tx.fee_tier == 0);
-    assert_eq!(tx.inputs[0].ring.len(), 8);
+    assert_eq!(tx.inputs[0].ring.len(), 16);
     assert_eq!(tx.outputs.len(), 2, "self-payment + reserve change");
     assert!(!tx.is_coinbase());
     // No automatic emitter was started: the metrics counters show exactly the

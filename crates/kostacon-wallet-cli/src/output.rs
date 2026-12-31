@@ -101,7 +101,7 @@ impl Out {
 
     pub fn testnet_banner(&self) -> String {
         self.warning(
-            "TESTNET ONLY - NOT FOR REAL FUNDS. The v0.5.1 wallet is unaudited UX software.",
+            "TESTNET ONLY - NOT FOR REAL FUNDS. The v0.6.0 wallet is unaudited UX software.",
         )
     }
 

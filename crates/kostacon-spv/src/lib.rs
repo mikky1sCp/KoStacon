@@ -79,6 +79,7 @@ use kostacon_core::params::{
 };
 use kostacon_core::types::{Block, BlockHeader, Hash32, Transaction, TxProof};
 use kostacon_core::validation::{validate_coinbase, validate_genesis};
+use kostacon_crypto::batch::{verify_range_batch, RangeBatchItem};
 use kostacon_crypto::hash::{decompress_non_identity, hex_encode};
 use kostacon_crypto::stealth::{recover_output_view, validate_stealth_pub};
 use kostacon_crypto::{hash::scalar_to_bytes, BulletproofRangeProof, RangeProofScheme};
@@ -152,6 +153,10 @@ pub struct SPVClient {
     hashes: Vec<Hash32>,
     peer_height: u64,
     peer_agent: String,
+    /// Cache of verified (txid -> block height) SPV proofs (v0.6.0). A proof
+    /// already verified against the accepted header chain is not re-verified
+    /// on repeated queries.
+    verified_proofs: std::collections::HashMap<Hash32, (u64, Hash32, Hash32)>,
 }
 
 impl SPVClient {
@@ -195,6 +200,7 @@ impl SPVClient {
             hashes: vec![chain_id],
             peer_height: 0,
             peer_agent: String::new(),
+            verified_proofs: std::collections::HashMap::new(),
         };
         let remote = match read_frame(&mut client.stream)
             .map_err(|e| net_err(format!("read peer Version: {e}")))?
@@ -323,29 +329,62 @@ impl SPVClient {
     /// peer returns an empty `Headers` message. Each header is validated
     /// before it is appended; on the first invalid header the error is
     /// returned and the chain stops at the last valid height.
+    ///
+    /// v0.6.0 pipelining: while the current batch is being validated the next
+    /// `GetHeaders` request is already on the wire, so header download and
+    /// validation overlap and one full round-trip is hidden per batch. The
+    /// next request is only sent when the peer's advertised height can cover
+    /// it; TCP's ordered responses keep the mapping unambiguous. A peer that
+    /// under-delivers before its advertised tip causes the next header check
+    /// to fail as a broken chain (same outcome as the non-pipelined loop).
     pub fn sync_headers(&mut self) -> Result<HeadersSyncReport, CoreError> {
         let from_height = self.height();
         let mut accepted = 0u64;
         let mut rounds = 0u32;
+        let mut pending: Option<Vec<BlockHeader>> = None;
         loop {
             let next = self.headers.len() as u64;
-            self.send(&Message::GetHeaders {
-                from_height: next,
-                limit: SPV_HEADER_BATCH,
-            })?;
-            let batch = match self.read_until(|m| matches!(m, Message::Headers { .. }))? {
-                Message::Headers { headers } => headers,
-                _ => unreachable!("predicate matched Headers"),
-            };
-            rounds = rounds.saturating_add(1);
+            if pending.is_none() {
+                self.send(&Message::GetHeaders {
+                    from_height: next,
+                    limit: SPV_HEADER_BATCH,
+                })?;
+                rounds = rounds.saturating_add(1);
+                let batch = match self.read_until(|m| matches!(m, Message::Headers { .. }))? {
+                    Message::Headers { headers } => headers,
+                    _ => unreachable!("predicate matched Headers"),
+                };
+                pending = Some(batch);
+            }
+            let batch = pending.take().expect("batch was just ensured");
             if batch.is_empty() {
                 break;
+            }
+            // The first header after this batch has height
+            // `next + batch.len()`. Request it now when the peer advertises
+            // that height, then validate this batch while it is in flight.
+            let prefetch_from = next + batch.len() as u64;
+            let prefetched = self.peer_height >= prefetch_from;
+            if prefetched {
+                self.send(&Message::GetHeaders {
+                    from_height: prefetch_from,
+                    limit: SPV_HEADER_BATCH,
+                })?;
+                rounds = rounds.saturating_add(1);
             }
             for header in batch {
                 self.validate_next_header(&header)?;
                 self.hashes.push(header_hash(&header));
                 self.headers.push(header);
                 accepted += 1;
+            }
+            if prefetched {
+                pending = Some(
+                    match self.read_until(|m| matches!(m, Message::Headers { .. }))? {
+                        Message::Headers { headers } => headers,
+                        _ => unreachable!("predicate matched Headers"),
+                    },
+                );
             }
         }
         Ok(HeadersSyncReport {
@@ -421,6 +460,23 @@ impl SPVClient {
     /// Returns `Ok(None)` when the peer explicitly answers that the txid is
     /// unknown (`TxProof { proof: None }`). Returns an error when the proof is
     /// malformed or fails any SPV check.
+    /// Number of SPV proofs in the verified-proof cache.
+    pub fn verified_proof_count(&self) -> usize {
+        self.verified_proofs.len()
+    }
+
+    /// Verify a batch of proofs against the accepted header chain (v0.6.0).
+    /// Stops at the first invalid proof and returns its index.
+    pub fn verify_tx_proofs_batch(
+        &mut self,
+        proofs: &[(Hash32, TxProof)],
+    ) -> Result<(), (usize, CoreError)> {
+        for (i, (txid, proof)) in proofs.iter().enumerate() {
+            self.verify_tx_proof(txid, proof).map_err(|e| (i, e))?;
+        }
+        Ok(())
+    }
+
     pub fn fetch_tx_proof(&mut self, txid: &Hash32) -> Result<Option<TxProof>, CoreError> {
         self.send(&Message::GetTxProof { txid: *txid })?;
         let proof = match self.read_until(|m| matches!(m, Message::TxProof { .. }))? {
@@ -435,7 +491,15 @@ impl SPVClient {
     }
 
     /// Verify a proof received out-of-band against the accepted header chain.
-    pub fn verify_tx_proof(&self, txid: &Hash32, proof: &TxProof) -> Result<(), CoreError> {
+    pub fn verify_tx_proof(&mut self, txid: &Hash32, proof: &TxProof) -> Result<(), CoreError> {
+        // v0.6.0: cached verification. Re-verify if the proof claims a
+        // different height than the one already accepted.
+        if self.verified_proofs.get(txid)
+            == Some(&(proof.block_height, proof.block_hash, proof.merkle_root))
+            && proof.tx.txid() == *txid
+        {
+            return Ok(());
+        }
         let actual_txid = proof.tx.txid();
         if actual_txid != *txid {
             return Err(CoreError::InvalidTransaction(format!(
@@ -482,7 +546,12 @@ impl SPVClient {
                 hex_encode(&header.merkle_root)
             )));
         }
-        validate_spv_transaction(&proof.tx, proof.block_height)
+        validate_spv_transaction(&proof.tx, proof.block_height)?;
+        self.verified_proofs.insert(
+            *txid,
+            (proof.block_height, proof.block_hash, proof.merkle_root),
+        );
+        Ok(())
     }
 
     /// View-key scan of a transaction received in a verified proof.
@@ -500,7 +569,15 @@ impl SPVClient {
     ) -> Vec<SpvOutput> {
         let txid = tx.txid();
         let coinbase = tx.is_coinbase();
-        let mut out = Vec::new();
+        // Collect candidate outputs whose ECDH recognition + Pedersen opening
+        // succeed, then verify their range proofs in one parallel batch
+        // (v0.6.0 SPV range-proof integration).
+        struct Candidate {
+            out: SpvOutput,
+            commitment: kostacon_crypto::commitment::Commitment,
+            proof: kostacon_crypto::range::RangeProof,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
         for (i, output) in tx.outputs.iter().enumerate() {
             for addr_idx in 0..wallet.address_count() {
                 let addr_idx = addr_idx as u32;
@@ -517,28 +594,51 @@ impl SPVClient {
                 ) else {
                     continue;
                 };
-                // Ownership claim is only accepted when the recovered
-                // (amount, blinding) opens the commitment and the range proof
-                // is valid. recover_output_view already checks the Pedersen
-                // opening; re-verify the range proof here so a caller-supplied
-                // unverified transaction cannot produce a false positive.
-                if !BulletproofRangeProof::verify(&output.commitment, &output.range_proof) {
-                    break;
-                }
-                out.push(SpvOutput {
-                    txid: hex_encode(&txid),
-                    output_index: i as u32,
-                    address_index: addr_idx,
-                    amount: rec.amount,
-                    height,
-                    coinbase,
-                    commitment: hex_encode(output.commitment.as_bytes()),
-                    blinding: hex_encode(&scalar_to_bytes(&rec.blinding)),
-                    stealth_pub: hex_encode(&output.stealth_pub),
-                    spent: None,
-                    key_image: None,
+                candidates.push(Candidate {
+                    out: SpvOutput {
+                        txid: hex_encode(&txid),
+                        output_index: i as u32,
+                        address_index: addr_idx,
+                        amount: rec.amount,
+                        height,
+                        coinbase,
+                        commitment: hex_encode(output.commitment.as_bytes()),
+                        blinding: hex_encode(&scalar_to_bytes(&rec.blinding)),
+                        stealth_pub: hex_encode(&output.stealth_pub),
+                        spent: None,
+                        key_image: None,
+                    },
+                    commitment: output.commitment,
+                    proof: output.range_proof.clone(),
                 });
                 break;
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let batch: Vec<RangeBatchItem> = candidates
+            .iter()
+            .map(|c| RangeBatchItem {
+                commitment: c.commitment,
+                proof: c.proof.clone(),
+            })
+            .collect();
+        // A caller-supplied unverified transaction must not produce a false
+        // positive: if any range proof fails, fall back to per-candidate
+        // verification so valid outputs are still reported and invalid ones
+        // are dropped.
+        let all_valid = verify_range_batch(&batch).is_ok();
+        let mut out = Vec::new();
+        for (i, c) in candidates.into_iter().enumerate() {
+            let ok = if all_valid {
+                true
+            } else {
+                BulletproofRangeProof::verify(&c.commitment, &c.proof)
+            };
+            let _ = i;
+            if ok {
+                out.push(c.out);
             }
         }
         out
@@ -626,6 +726,7 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
 
     use curve25519_dalek::traits::Identity;
     let mut sum_out = curve25519_dalek::ristretto::RistrettoPoint::identity();
+    let mut range_batch: Vec<RangeBatchItem> = Vec::with_capacity(tx.outputs.len() + 1);
     for (i, out) in tx.outputs.iter().enumerate() {
         validate_stealth_pub(&out.stealth_pub).map_err(|_| {
             CoreError::InvalidTransaction(format!("SPV tx: output {i}: invalid stealth key"))
@@ -635,12 +736,11 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
                 "SPV tx: output {i}: invalid/identity commitment"
             ))
         })?;
-        if !BulletproofRangeProof::verify(&out.commitment, &out.range_proof) {
-            return Err(CoreError::InvalidTransaction(format!(
-                "SPV tx: output {i}: range proof failed"
-            )));
-        }
         sum_out += c;
+        range_batch.push(RangeBatchItem {
+            commitment: out.commitment,
+            proof: out.range_proof.clone(),
+        });
     }
 
     let threshold = fee_tier_threshold(tx.fee_tier).ok_or_else(|| {
@@ -649,9 +749,22 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
     let fee_offset = fee_commitment.sub_value(threshold).map_err(|_| {
         CoreError::InvalidTransaction("SPV tx: fee commitment arithmetic failed".into())
     })?;
-    if !BulletproofRangeProof::verify(&fee_offset, fee_proof) {
+    range_batch.push(RangeBatchItem {
+        commitment: fee_offset,
+        proof: fee_proof.clone(),
+    });
+    // v0.6.0: all output range proofs plus the fee range proof are verified in
+    // one parallel batch with identical accept/reject semantics.
+    if let Err(e) = verify_range_batch(&range_batch) {
+        let kostacon_crypto::BatchVerifyError::Item { index, .. } = &e;
+        let index = *index;
+        if index < tx.outputs.len() {
+            return Err(CoreError::InvalidTransaction(format!(
+                "SPV tx: output {index}: range proof failed"
+            )));
+        }
         return Err(CoreError::InvalidTransaction(format!(
-            "SPV tx: fee range proof failed (fee below tier {} threshold {threshold})",
+            "SPV tx: fee range proof failed (fee below tier {} threshold {threshold}): {e}",
             tx.fee_tier
         )));
     }

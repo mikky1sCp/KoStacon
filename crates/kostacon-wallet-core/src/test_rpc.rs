@@ -179,14 +179,14 @@ fn dispatch(method: &str, params: &Value, chain: &MemoryChain) -> Result<Value, 
             let height = chain.height().map_err(|e| (-32000, e.to_string()))?;
             Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "api_version": 3,
+                "api_version": 4,
                 "height": height,
                 "agent": "kostacon-wallet-core-test-rpc",
                 "network": "testnet",
             }))
         }
         "help" => Ok(json!({
-            "api_version": 3,
+            "api_version": 4,
             "methods": ["getblockcount", "getblock", "getinfo", "sendrawtransaction"],
         })),
         other => Err((-32601, format!("method not found: {other}"))),

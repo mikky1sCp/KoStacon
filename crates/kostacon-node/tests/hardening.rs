@@ -33,8 +33,8 @@ fn fixture_transaction_is_valid_and_ring_policy_edges_are_rejected() {
     let err = validate(&duplicate, &fixture).unwrap_err();
     assert!(err.contains("duplicate ring member"), "{err}");
 
-    // Ring of one and ring of 32 are outside consensus policy (8..=16).
-    for size in [1usize, 32] {
+    // Ring of one and ring of 33 are outside consensus policy (8..=32).
+    for size in [1usize, 33] {
         let mut bad = tx.clone();
         let member = bad.inputs[0].ring[0].clone();
         bad.inputs[0].ring = vec![member; size];

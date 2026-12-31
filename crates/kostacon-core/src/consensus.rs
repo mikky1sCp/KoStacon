@@ -276,20 +276,38 @@ pub mod pouw {
         assert_eq!(a.len(), n * n, "matrix A has wrong dimensions");
         assert_eq!(b.len(), n * n, "matrix B has wrong dimensions");
         let p = POUW_MODULUS as u64;
+        // v0.6.0: transpose B once so both operands are read as contiguous
+        // rows (cache-friendly dot products), and accumulate four products
+        // per reduction (4*(p-1)^2 < 2^64). The result is bit-identical to
+        // the v0.5.0 schoolbook kernel (covered by the differential tests).
+        let mut bt = vec![0u32; n * n];
+        for k in 0..n {
+            let row = &b[k * n..(k + 1) * n];
+            for (j, &v) in row.iter().enumerate() {
+                bt[j * n + k] = v;
+            }
+        }
         let mut c = vec![0u32; n * n];
         for i in 0..n {
-            for j in 0..n {
+            let arow = &a[i * n..(i + 1) * n];
+            let crow = &mut c[i * n..(i + 1) * n];
+            for (j, slot) in crow.iter_mut().enumerate() {
+                let brow = &bt[j * n..(j + 1) * n];
                 let mut acc = 0u64;
                 let mut k = 0usize;
-                while k < n {
-                    let end = (k + 4).min(n);
-                    while k < end {
-                        acc += (a[i * n + k] as u64) * (b[k * n + j] as u64);
-                        k += 1;
-                    }
+                while k + 4 <= n {
+                    acc += arow[k] as u64 * brow[k] as u64
+                        + arow[k + 1] as u64 * brow[k + 1] as u64
+                        + arow[k + 2] as u64 * brow[k + 2] as u64
+                        + arow[k + 3] as u64 * brow[k + 3] as u64;
                     acc %= p;
+                    k += 4;
                 }
-                c[i * n + j] = acc as u32;
+                while k < n {
+                    acc += arow[k] as u64 * brow[k] as u64;
+                    k += 1;
+                }
+                *slot = (acc % p) as u32;
             }
         }
         c

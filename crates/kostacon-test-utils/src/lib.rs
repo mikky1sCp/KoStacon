@@ -72,6 +72,9 @@ impl TestFixture {
     /// resulting next height.
     pub fn with_seed(seed: [u8; 32], funding_blocks: u64) -> Self {
         let mut wallet = Wallet::from_seed(seed);
+        // Deterministic fixtures keep the legacy ring size 8 (wallets default
+        // to 16 in v0.6.0); tests that exercise 16/32 configure the ring size.
+        wallet.set_ring_size(8).unwrap();
         for _ in 0..3 {
             wallet.allocate_address();
         }

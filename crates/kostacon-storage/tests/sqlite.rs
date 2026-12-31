@@ -172,7 +172,10 @@ fn persists_blocks_canonical_outputs_key_images_and_pouw_root_across_reopen() {
         // 5 coinbase outputs + 2 regular outputs.
         assert_eq!(store.canonical_output_count().unwrap(), 7);
         assert_eq!(store.canonical_key_image_count().unwrap(), 1);
-        assert_eq!(store.schema_version().unwrap().as_deref(), Some("3"));
+        assert_eq!(
+            store.schema_version().unwrap().as_deref(),
+            Some(SCHEMA_VERSION)
+        );
     }
 
     // Reopen from disk: every derived table and metadata value is restored.
@@ -441,7 +444,10 @@ fn schema_v2_database_requires_explicit_migration_which_archives_and_resets_chai
 
     // Reopen with the v3 storage: chain is empty, metadata preserved.
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap().as_deref(), Some("3"));
+    assert_eq!(
+        store.schema_version().unwrap().as_deref(),
+        Some(SCHEMA_VERSION)
+    );
     assert_eq!(
         store.get_meta("schema_migrated_from").unwrap().as_deref(),
         Some("2")
@@ -475,11 +481,101 @@ fn schema_v2_database_requires_explicit_migration_which_archives_and_resets_chai
     assert_eq!(store.load_all_blocks().unwrap().len(), 2);
     assert_eq!(store.check_integrity().unwrap(), "ok");
 
-    // Migrating twice is refused (already schema 3).
+    // Migrating twice is refused (already at the current schema).
     let err = SqliteStorage::migrate_v2_to_v3(&path)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("already at storage schema version 3"), "{err}");
+    assert!(
+        err.contains("already at the current storage schema version"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn schema_v3_to_v4_migration_is_in_place_and_preserves_chain_data() {
+    let path = temp_db("v3_to_v4");
+    let chain = branch(vec![coinbase_tx(0, 70)], &[(5, vec![coinbase_tx(1, 71)])]);
+    let halt = FinalityHaltRecord {
+        reason: "operator review".into(),
+        block_hash: Some("ab".repeat(32)),
+        height: Some(2),
+        detected_at: 1_700_000_100,
+    };
+    {
+        let store = SqliteStorage::open(&path).unwrap();
+        for b in &chain {
+            store.save_block(b).unwrap();
+        }
+        store.set_canonical_chain(&chain).unwrap();
+        store.save_finality_halt(&halt).unwrap();
+        store.set_meta("operator_note", "keep-me").unwrap();
+    }
+    // Simulate a v0.5.x schema-3 database: mark schema 3 and drop the
+    // additive v4 tables.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '3')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS mempool; DROP TABLE IF EXISTS peer_scores; \
+             DROP TABLE IF EXISTS schema_migrations; DELETE FROM meta WHERE key='mempool_snapshot_meta';",
+        )
+        .unwrap();
+    }
+    // Opening directly must refuse and point at the explicit migration.
+    let err = match SqliteStorage::open(&path) {
+        Ok(_) => panic!("schema-3 database must not open directly"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("storage schema version 3"), "{err}");
+    assert!(err.contains("migrate_v3_to_v4"), "{err}");
+
+    let report = SqliteStorage::migrate_v3_to_v4(&path).unwrap();
+    assert_eq!(report.blocks_preserved, chain.len() as u64);
+    assert!(report.outputs_preserved > 0);
+    assert!(report.finality_halt_preserved);
+    assert!(report.mempool_table_created);
+    assert!(report.peer_scores_table_created);
+
+    let store = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap().as_deref(),
+        Some(SCHEMA_VERSION)
+    );
+    assert_eq!(
+        store.get_meta("schema_migrated_from").unwrap().as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        store.get_meta("operator_note").unwrap().as_deref(),
+        Some("keep-me")
+    );
+    assert_eq!(store.load_all_blocks().unwrap().len(), chain.len());
+    assert_eq!(store.load_finality_halt().unwrap(), Some(halt));
+    assert_eq!(store.check_integrity().unwrap(), "ok");
+    // New schema-4 tables are usable after migration.
+    let snapshot = kostacon_core::mempool::MempoolSnapshot::default();
+    store.save_mempool_snapshot(&snapshot).unwrap();
+    assert!(store.load_mempool_snapshot().unwrap().is_some());
+    store
+        .save_peer_scores(&[kostacon_core::storage::PeerScoreRecord {
+            addr: "10.0.0.1:18080".into(),
+            score: 75,
+            events: 2,
+            banned_until: 0,
+            updated_at: 123,
+        }])
+        .unwrap();
+    assert_eq!(store.load_peer_scores().unwrap().len(), 1);
+    // Migrating again is refused.
+    let err = SqliteStorage::migrate_v3_to_v4(&path)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already at storage schema version 4"), "{err}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

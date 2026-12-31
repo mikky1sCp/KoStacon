@@ -98,7 +98,7 @@ jobs:
           target/debug/kostacon-devnet --help > /dev/null
           target/debug/kostacon-doctor --help > /dev/null
           target/debug/kostacon-doctor --json > doctor.json || true
-          python3 -c "import json; d=json.load(open('doctor.json')); assert 'checks' in d and d['version'] == '0.5.1'"
+          python3 -c "import json; d=json.load(open('doctor.json')); assert 'checks' in d and d['version'] == '0.6.0'"
 
   docs:
     name: docs and link check
@@ -123,10 +123,10 @@ jobs:
           python3 scripts/package_release.py \
             --target x86_64-unknown-linux-gnu \
             --out dist
-          mkdir -p serve/v0.5.1
-          cp dist/kostacon-v0.5.1-x86_64-unknown-linux-gnu.tar.gz serve/v0.5.1/
-          cp dist/SHA256SUMS serve/v0.5.1/
-          tar -tzf serve/v0.5.1/kostacon-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
+          mkdir -p serve/v0.6.0
+          cp dist/kostacon-v0.6.0-x86_64-unknown-linux-gnu.tar.gz serve/v0.6.0/
+          cp dist/SHA256SUMS serve/v0.6.0/
+          tar -tzf serve/v0.6.0/kostacon-v0.6.0-x86_64-unknown-linux-gnu.tar.gz
       - name: Serve local release and install with install.sh
         run: |
           set -euo pipefail
@@ -134,8 +134,8 @@ jobs:
           SERVER_PID=$!
           trap 'kill $SERVER_PID' EXIT
           sleep 1
-          sh install.sh --dry-run --version 0.5.1 --base-url http://127.0.0.1:8765 --bin-dir "$HOME/.local/bin"
-          sh install.sh --version 0.5.1 --base-url http://127.0.0.1:8765 \
+          sh install.sh --dry-run --version 0.6.0 --base-url http://127.0.0.1:8765 --bin-dir "$HOME/.local/bin"
+          sh install.sh --version 0.6.0 --base-url http://127.0.0.1:8765 \
             --bin-dir "$HOME/.local/bin" --no-modify-path
           export PATH="$HOME/.local/bin:$PATH"
           kostacond --version
@@ -146,8 +146,8 @@ jobs:
           kostacon-doctor --version
           kostacon-devnet --help > /dev/null
           # The installer must reject a tampered checksum file.
-          printf '0000000000000000000000000000000000000000000000000000000000000000  kostacon-v0.5.1-x86_64-unknown-linux-gnu.tar.gz\n' > serve/v0.5.1/SHA256SUMS
-          if sh install.sh --version 0.5.1 --base-url http://127.0.0.1:8765 \
+          printf '0000000000000000000000000000000000000000000000000000000000000000  kostacon-v0.6.0-x86_64-unknown-linux-gnu.tar.gz\n' > serve/v0.6.0/SHA256SUMS
+          if sh install.sh --version 0.6.0 --base-url http://127.0.0.1:8765 \
               --bin-dir "$HOME/.local/bin-bad" --no-modify-path; then
             echo "installer accepted a bad checksum" >&2
             exit 1
@@ -187,6 +187,55 @@ jobs:
           cargo test --locked -p kostacon-net --test parser_properties
       - name: Decoy properties and statistical tests
         run: cargo test --locked -p kostacon-wallet --test decoy_properties
+
+  v6_depth:
+    name: v0.6.0 depth tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: CLSAG/Bulletproof batch + ring 8/16/32
+            command: cargo test --locked -p kostacon-crypto --test v6_batch_ring
+          - name: PoUW matmul differential
+            command: cargo test --locked -p kostacon-core --features pouw --test v6_core
+          - name: mempool persistence + RBF
+            command: cargo test --locked -p kostacon-node --test v6_core_mempool
+          - name: node v6 features (watch-only, restart, partition)
+            command: cargo test --locked -p kostacon-node --test v6_features -- --skip cover_traffic_distribution
+          - name: cover-traffic statistical indistinguishability
+            command: cargo test --locked -p kostacon-node --features cover_traffic --test v6_features cover_traffic
+          - name: wallet ring sizes, one-time subaddresses, scan equivalence
+            command: cargo test --locked -p kostacon-wallet --test v6_wallet
+          - name: wallet privacy statistics (100k decoys, subaddress linkability)
+            command: cargo test --locked -p kostacon-wallet --test v6_privacy_stats
+          - name: peer scoring and P2P rate limiting
+            command: cargo test --locked -p kostacon-net --test scoring
+          - name: SPV range proofs and pipelined headers
+            command: cargo test --locked -p kostacon-spv --test integration
+          - name: v6 policy feature flags compile
+            command: cargo check --locked -p kostacon-node --all-targets --features "pouw tor tls cover_traffic batch_verify rbf watch_only"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.command }}
+
+  benches:
+    name: criterion benches compile + PoUW sample
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile every criterion benchmark
+        run: |
+          cargo bench --locked -p kostacon-core --features pouw --bench matmul --no-run
+          cargo bench --locked -p kostacon-crypto --bench batch_verify --no-run
+          cargo bench --locked -p kostacon-wallet --bench scanning --no-run
+      - name: Run a bounded PoUW matmul sample (published numbers live in docs/BENCHMARKS.md)
+        run: cargo bench --locked -p kostacon-core --features pouw --bench matmul -- --warm-up-time 1 --measurement-time 2 --sample-size 10
 
   coverage:
     name: coverage (llvm-cov, line/branch/function gates)

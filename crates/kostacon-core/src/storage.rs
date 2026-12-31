@@ -5,8 +5,19 @@
 //! canonical heights, metadata) live behind this trait so RocksDB/LevelDB can
 //! be substituted without touching consensus logic.
 use crate::error::CoreError;
+use crate::mempool::MempoolSnapshot;
 use crate::types::{Block, Hash32};
 use serde::{Deserialize, Serialize};
+
+/// Persisted reputation record for one peer address (v0.6.0 peer scoring).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerScoreRecord {
+    pub addr: String,
+    pub score: i64,
+    pub events: u64,
+    pub banned_until: u64,
+    pub updated_at: u64,
+}
 
 /// Persistent record of a finality-depth halt (INV-FINALITY-HALT).
 ///
@@ -78,5 +89,47 @@ pub trait Storage: Send + Sync {
     /// confirmation via the `resetfinalityhalt` RPC).
     fn clear_finality_halt(&self) -> Result<(), CoreError> {
         self.set_meta("finality_halt", "")
+    }
+
+    // ------------------------------------------------------------------
+    // Persistent mempool (v0.6.0, schema 4)
+    // ------------------------------------------------------------------
+
+    /// Persist the mempool snapshot. The default implementation stores JSON
+    /// under the `mempool_snapshot` meta key; SQLite overrides it with the
+    /// dedicated `mempool` table from schema v4.
+    fn save_mempool_snapshot(&self, snapshot: &MempoolSnapshot) -> Result<(), CoreError> {
+        let json = serde_json::to_string(snapshot)
+            .map_err(|e| CoreError::Storage(format!("serialize mempool snapshot: {e}")))?;
+        self.set_meta("mempool_snapshot", &json)
+    }
+
+    /// Load the persisted mempool snapshot, if any.
+    fn load_mempool_snapshot(&self) -> Result<Option<MempoolSnapshot>, CoreError> {
+        match self.get_meta("mempool_snapshot")? {
+            None => Ok(None),
+            Some(s) if s.trim().is_empty() => Ok(None),
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| CoreError::Storage(format!("parse mempool snapshot: {e}"))),
+        }
+    }
+
+    /// Persist peer reputation records (schema v4 `peer_scores` table in
+    /// SQLite; JSON under `peer_scores` meta for other backends).
+    fn save_peer_scores(&self, records: &[PeerScoreRecord]) -> Result<(), CoreError> {
+        let json = serde_json::to_string(records)
+            .map_err(|e| CoreError::Storage(format!("serialize peer scores: {e}")))?;
+        self.set_meta("peer_scores", &json)
+    }
+
+    /// Load persisted peer reputation records.
+    fn load_peer_scores(&self) -> Result<Vec<PeerScoreRecord>, CoreError> {
+        match self.get_meta("peer_scores")? {
+            None => Ok(Vec::new()),
+            Some(s) if s.trim().is_empty() => Ok(Vec::new()),
+            Some(s) => serde_json::from_str(&s)
+                .map_err(|e| CoreError::Storage(format!("parse peer scores: {e}"))),
+        }
     }
 }

@@ -207,13 +207,13 @@ proptest! {
 
     #[test]
     fn prop_clsag_policy_boundaries(
-        n in prop_oneof![Just(1usize), Just(2usize), Just(17usize), Just(32usize)],
+        n in prop_oneof![Just(1usize), Just(2usize), Just(32usize), Just(33usize)],
         msg in message(),
     ) {
         let seed = [0x31u8; 32];
         let (pubs, comms, keys, c_in, delta) = ring_inputs(n, 0, seed);
         let result = ring::sign(&msg, &pubs, &comms, 0, &keys[0], &c_in, &delta);
-        if n == 2 {
+        if n == 2 || n == 32 {
             prop_assert!(result.is_ok());
         } else {
             prop_assert!(result.is_err(), "ring size {n} must be outside 2..={}", ring::MAX_RING_SIZE);

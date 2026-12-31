@@ -16,17 +16,23 @@ pub const TX_VERSION: u8 = 3;
 /// and carries the PoUW result commitment `pouw_root`).
 pub const BLOCK_VERSION: u32 = 3;
 /// Human-readable protocol version reported by RPC/diagnostics.
-pub const PROTOCOL_VERSION: &str = "0.3.0";
+/// v0.6.0 keeps the v0.3.0 wire/transaction/block formats (`TX_VERSION = 3`,
+/// `BLOCK_VERSION = 3`, `P2P_PROTOCOL_VERSION = 3`) so v0.5.0 nodes remain
+/// wire-compatible; the release deepens policy, storage (schema 4) and RPC
+/// (API v4 with v3 compatibility) rather than changing consensus encodings.
+pub const PROTOCOL_VERSION: &str = "0.6.0";
 
 /// Number of confirmations before a coinbase output can be spent.
 /// v0.3.0 raises this from 5 to 10 and reuses the value as the minimum age of
 /// any decoy used in a ring signature.
 pub const COINBASE_MATURITY: u64 = 10;
 
-/// Default ring size (8: one real output + seven decoys). Consensus accepts
-/// any size in `MIN_RING_SIZE..=MAX_RING_SIZE`, so wallets/nodes can configure
-/// larger rings without a hard fork.
-pub use kostacon_crypto::{DEFAULT_RING_SIZE as RING_SIZE, MAX_RING_SIZE, MIN_RING_SIZE};
+/// Default ring size (16: one real output + fifteen decoys). Consensus accepts
+/// any size in `MIN_RING_SIZE..=MAX_RING_SIZE` (8..=32), so wallets can
+/// configure 8, 16 or 32 without a hard fork.
+pub use kostacon_crypto::{
+    DEFAULT_RING_SIZE as RING_SIZE, MAX_RING_SIZE, MIN_RING_SIZE, SUPPORTED_RING_SIZES,
+};
 
 pub const MAX_TX_INPUTS: usize = 16;
 pub const MAX_TX_OUTPUTS: usize = 16;
@@ -65,6 +71,29 @@ pub const DECOY_MIN_AGE_BLOCKS: u64 = COINBASE_MATURITY;
 /// Deterministic cap on the gamma sampler (in gaps) so a pathological RNG draw
 /// can never push a decoy past the tip.
 pub const DECOY_GAMMA_MAX_GAP: u64 = 1_000_000;
+
+// ---------------------------------------------------------------------------
+// Temporal decoy window (v0.6.0, wallet policy; consensus only requires that
+// ring members exist and are unlocked)
+// ---------------------------------------------------------------------------
+
+/// Maximum decoy age as a fraction of the chain height: `numerator/denominator`
+/// of `next_height`. At height 1_000_000 this is 100_000 blocks. The wallet
+/// never picks a decoy older than `max(DECOY_MIN_AGE_BLOCKS, height * 1/10)`.
+pub const DECOY_MAX_AGE_FRACTION_NUM: u64 = 1;
+pub const DECOY_MAX_AGE_FRACTION_DEN: u64 = 10;
+/// Minimum half-width (blocks) of the randomized temporal window around the
+/// calibrated mode; the actual window is jittered uniformly in
+/// `[1, 1 + DECOY_WINDOW_JITTER_BLOCKS]` per transaction so an observer cannot
+/// assume a fixed cutoff.
+pub const DECOY_WINDOW_JITTER_BLOCKS: u64 = 32;
+/// Minimum number of outputs required to calibrate the decoy gamma parameters
+/// from the on-chain age histogram. Below this the static defaults are used.
+pub const DECOY_CALIBRATION_MIN_OUTPUTS: usize = 256;
+/// Gamma shape bounds accepted from calibration (guards against a degenerate
+/// chain distribution producing k < 1 or an unbounded shape).
+pub const DECOY_GAMMA_K_MIN: f64 = 1.5;
+pub const DECOY_GAMMA_K_MAX: f64 = 64.0;
 
 // ---------------------------------------------------------------------------
 // Proof of Work (SHA-256)

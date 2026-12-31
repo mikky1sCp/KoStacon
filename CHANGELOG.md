@@ -4,6 +4,370 @@ All notable changes to KoStacon are recorded here. Severity uses
 Critical / High / Medium / Low. "Test" names are Rust test functions or CI
 checks that fail if the regression returns.
 
+## [0.6.0] - 2026-12-31 - Protocol Depth & Hardening Release
+
+**Testnet only; no external audit.** v0.6.0 deepens protocol policy and
+hardening: variable ring sizes, wallet-driven calibrated decoy selection,
+one-time subaddresses, parallel batch verification, a persistent mempool with
+RBF, peer scoring/rate limiting/bans, watch-only wallet RPCs, SPV proof
+validation and header pipelining, opt-in cover traffic and storage schema v4.
+It adds no new asset types, tokens, contracts, VM, NFTs or governance. It does
+not implement proof aggregation, algebraic batch verification, GPU acceleration
+or a hardware wallet.
+
+Release identity: workspace/software version `0.6.0`; `PROTOCOL_VERSION`
+`0.6.0` (raised from `0.3.0` as a human-readable protocol identity, not a
+wire-format change); `TX_VERSION` 3, `BLOCK_VERSION` 3 and
+`P2P_PROTOCOL_VERSION` 3 unchanged, so v0.5.x peers remain wire-compatible;
+RPC API v4 with v3 compatibility (`SUPPORTED_API_VERSIONS = [4, 3]`); storage
+schema `"4"` with an additive in-place `migrate_v3_to_v4`; wallet file v3
+unchanged. Daemon agent string `kostacond/0.6.0`; SPV agent string
+`kostacon-spv/0.6.0`.
+
+Consensus now accepts ring sizes `8..=32` (v0.5.x accepted at most 16), so a
+transaction with 17..=32 ring members needs v0.6.0+ validators; ring 16 and
+below remain accepted by v0.5.x. Decoy-selection changes are wallet-side policy
+only and are not enforced by consensus. **A separate independent audit of the
+cryptographic changes (batch verification, SPV proof validation) and of the
+decoy-selection and ring changes is required before any mainnet
+consideration.** See [SECURITY.md](SECURITY.md) and
+[docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md).
+
+### Added
+
+* **Variable ring sizes** - consensus accepts any per-input ring size in
+  `8..=32`, signalled implicitly by `TxInput::ring.len()`; the transaction
+  encoding is unchanged. The wallet default stays 16, the offered presets are
+  8/16/32, and the wallet file stores the configured size (`setringsize` RPC
+  and `Wallet::set_ring_size`). On a young chain the wallet degrades to the
+  largest ring it can fill from mature candidates (clamped to `8..=32`) and
+  errors only when fewer than 8 members exist; it never goes below 8. Ring 8 is
+  consensus-valid but is a smaller anonymity set than the default 16.
+* **Wallet-driven, calibrated gamma decoy selection** -
+  `DecoyPolicy::calibrate` fits `Gamma(k, theta)` to the mature output-age
+  distribution by method of moments (at least 256 outputs; static defaults
+  below that), then samples an age from the calibrated density over the
+  available ages and a uniform output within the chosen age bucket. The minimum
+  decoy age is 10. The temporal window caps ages at
+  `max(10, next_height / 10)` plus a per-input jitter uniform in `0..=32`;
+  if the window cannot supply enough candidates the policy falls back to the
+  uncapped calibrated law. `Wallet::build_transaction` now uses this
+  calibrated policy; the legacy `select_decoys` helper remains only for tests
+  and property tests. The cap, jitter and calibration are wallet policy, not
+  consensus rules: the node only requires ring members to exist, be unlocked
+  and be unique. Tests: 100,000-sample chi-square and KS comparisons of sampled
+  ages against the actual output-age law, plus 4,096-subaddress
+  linkability/uniformity checks (see
+  [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md)).
+* **One-time subaddresses** - `Wallet::allocate_one_time_subaddress` hands out
+  a fresh per-index subaddress (index 0, the main address, is rejected by the
+  one-time API). Every index derives its own view and spend keys, and
+  subaddresses share no public key material with the main address or with each
+  other, so a fresh index can be used per invoice. Address format, scan key
+  derivation and the wallet-file format are unchanged.
+* **Parallel batch verification** - `kostacon-crypto` adds
+  `verify_clsag_batch` / `verify_range_batch`, the `BatchVerifier` trait with
+  `ClsagBatchVerifier` and `RangeBatchVerifier`, which fan out the unchanged
+  single-proof verifiers across
+  `std::thread::scope` workers. A batch succeeds iff every independent
+  verification succeeds (logical AND), reports the lowest failing index, and
+  treats a worker panic as a failure. This is parallel fan-out, **not**
+  randomized algebraic multi-scalar batching and **not** proof aggregation: the
+  transaction format still carries one 672-byte range proof per output and no
+  wire format changed. Criterion benchmarks cover N = 1, 10, 100 and 1000 for
+  CLSAG and Bulletproofs; results are in
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+* **Cover traffic (opt-in)** - a self-transfer emitter gated at compile time by
+  the `cover_traffic` Cargo feature and at run time by `--cover-traffic` /
+  `cover_traffic = true` (default off; period 60 s,
+  `--cover-traffic-interval <SECS>` / `cover_traffic_interval_secs`). Each
+  emission is a real self-transfer built with the same wallet transaction
+  builder. The amount defaults to 1 KST (100,000,000 atomic units) and is
+  configurable with `--cover-traffic-amount-atomic <N>` / config key
+  `cover_traffic_amount_atomic` (`NodeService::set_cover_traffic_amount`);
+  `0` makes every tick skip, and larger amounts require a correspondingly
+  larger spendable balance. The reserve of `10 * MIN_FEE` is unchanged and,
+  together with the fee and the amount, must remain spendable, otherwise the
+  emission is skipped. `--cover-traffic` on a binary built without the feature
+  is refused. A feature-gated statistical test compares default-amount cover
+  self-transfers with ordinary wallet self-transfers (shape and age
+  distribution); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and
+  [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md) for the bounded claims.
+* **Persistent mempool** - schema v4 adds `mempool`, `peer_scores` and
+  `schema_migrations` tables. Pending transactions are saved as a versioned
+  snapshot and restored at node start; the TTL (default 3600 s) keeps counting
+  from the original arrival time. Expired, mined, invalid or conflicting
+  entries are dropped on restore. A missing snapshot means an empty pool; a
+  corrupt/truncated or unknown-version snapshot is an explicit load error that
+  the node treats as an empty pool and logs. Node tests cover persistence,
+  TTL/eviction after restore and crash/corrupt snapshot handling.
+* **Replace-by-fee (RBF)** - RBF is a mempool policy, not a new RPC method.
+  `sendrawtransaction` accepts a replacement only when exactly one pending
+  transaction conflicts on key images, the replacement's key-image set is
+  identical to that transaction's, and the replacement's public `fee_tier` is
+  strictly higher. Exact fees are hidden, so a higher actual fee at the same or
+  a lower public tier cannot replace. A successful replacement removes the old
+  pending entry and retains the old-to-new txid mapping in the persisted
+  mempool snapshot; a failed replacement leaves the old entry intact.
+* **Peer scoring, bans and per-connection rate limiting** - a per-address
+  reputation table in `kostacon-net` (new peer starts at 100, cap 200; valid
+  message +1; handshake failure -10; malformed/invalid data and rate-limit
+  excess -25). A score at or below 0 bans the address for 3600 s; the network
+  loop records valid-message, handshake-failure and rate-limit events. Each
+  connection has a token bucket (default 200 messages/second, burst 400);
+  exhausting it counts the message, records a rate-limit event and closes that
+  connection. Scores and bans are persisted in the schema v4 `peer_scores`
+  table (written on explicit bans and disconnects) and loaded when the network
+  attaches at startup. New RPCs: `getpeerscores` and the admin/mTLS-gated
+  `banpeer` (the admin list now also includes `createwatchwallet`). A ban
+  refuses new inbound connections; it does not force-close existing ones.
+* **Network partition/healing and DDoS integration tests** - independently mined
+  forks partition and then heal to the heaviest chain and resume sync and
+  transaction propagation; peer-flood tests run a real TCP connection past the
+  token bucket and check disconnect, penalties and eventual ban. Local peer
+  policy, scoring and rate limiting do not change the v3 wire format.
+* **Watch-only wallet RPCs** - new in-memory view-key-only wallet
+  (`kostacon-wallet/src/watch_only.rs`) and node methods `createwatchwallet`
+  (admin/mTLS-gated), `watchonlyaddaddress`, `watchonlyoutputs`,
+  `watchonlybalance` and `watchonlysend`. A watch-only wallet scans the active
+  chain and reports recognised outputs and total/available/immature balance,
+  but holds no spend key: it cannot create key images or determine spent status
+  (`spent` is `null`, the spent balance is 0 and every recognised output counts
+  as total), and can never sign or broadcast. `watchonlysend` always fails
+  (`-32012`) and never builds or submits a transaction. State is in-memory only
+  and is lost on restart; each address index needs its own view key. A
+  watch-only balance is gross, can overstate funds and is not a spendable
+  balance.
+* **SPV proof validation, caching and header pipelining** - `SPVClient`
+  validates a transaction's output range proofs, fee-offset range proof and
+  Pedersen balance consistency (and canonical encodings) without the UTXO set;
+  it still does not verify CLSAG signatures or ring-member existence/maturity.
+  Verified transaction proofs are cached by txid under
+  `(block_height, block_hash, merkle_root)`; a repeated tuple is reused only
+  while the transaction still hashes to the requested txid. Header requests are
+  pipelined: while one batch is validated the next `GetHeaders` request is
+  already in flight. Benchmark over real loopback TCP: 100,000 headers accepted;
+  connect + pipelined header sync 267.9 ms
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) section 5).
+* **Fuzzing** - new `batch` fuzz target asserting that the range-proof batch
+  verifier's accept/reject result equals the AND of the independent verifiers
+  (up to 32 proof pairs); the RPC fuzz target now also exercises the
+  watch-only and peer RPC methods (`createwatchwallet`, `watchonlyaddaddress`, `watchonlyoutputs`,
+  `watchonlybalance`, `watchonlysend`, `getpeerscores`, `banpeer`); the
+  deterministic corpus generator was extended accordingly.
+* **CI** - new `v6_depth` matrix job (batch/ring tests, PoUW matmul
+  differential, mempool persistence/RBF, watch-only/restart/partition,
+  feature-gated cover-traffic statistics, wallet ring/one-time subaddress/scan
+  equivalence, 100k-decoy and subaddress privacy statistics, peer scoring, SPV
+  integration, and a compile check with all v6 policy features) and a `benches`
+  job that compiles every Criterion benchmark (core matmul, crypto batch
+  verification, wallet scanning) and runs a bounded PoUW sample.
+* **Documentation** - new [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (methodology
+  and measured results), [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md)
+  (quantitative engineering analysis, not an assurance report) and
+  [docs/HARDWARE_WALLET.md](docs/HARDWARE_WALLET.md) (design-only hardware
+  signer interface planned for a later release; **no implementation in
+  v0.6.0**). Updated [docs/SPEC.md](docs/SPEC.md),
+  [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md),
+  [docs/INVARIANTS.md](docs/INVARIANTS.md),
+  [docs/TRACEABILITY.md](docs/TRACEABILITY.md),
+  [docs/MIGRATION.md](docs/MIGRATION.md), [docs/RPC.md](docs/RPC.md) and
+  [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md).
+* **Formal-verification status** - Kani was unavailable and was not run; no
+  Kani, Prusti, Creusot or other machine-checked proof exists for v0.6.0.
+  Manual proof sketches were strengthened, and property, differential and
+  statistical tests were added. This is documented explicitly in
+  [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) and the invariant register.
+
+### Changed
+
+* Workspace/software version `0.5.1` -> `0.6.0`; daemon/SPV agent strings and
+  lockfile versions updated.
+* `PROTOCOL_VERSION` `0.3.0` -> `0.6.0` as the human-readable protocol
+  identity. `TX_VERSION` 3, `BLOCK_VERSION` 3, `P2P_PROTOCOL_VERSION` 3,
+  the `/v3` chain domains, the embedded genesis and the `/v2` wallet/crypto
+  domains are unchanged; the handshake still checks protocol version 3 and the
+  chain id, so v0.5.x peers remain compatible.
+* RPC API version 3 -> 4 (`SUPPORTED_API_VERSIONS = [4, 3]`); v3 requests keep
+  working, v1/v2 requests are rejected. `help` returns `api_version: 4`,
+  `p2p_protocol_version: 3` and a `v4_additions` list; the new watch-only and
+  peer methods and the schema/v4 fields are additive. A v4 request sent to a
+  v0.5.x server fails because that server accepts only v3.
+* Storage schema `"3"` -> `"4"`: explicit, additive in-place
+  `SqliteStorage::migrate_v3_to_v4` (reached through kostacond
+  `--migrate-storage`) creates the new tables in one transaction and leaves
+  chain, output, key-image, finality-halt and operator metadata untouched, so
+  the node keeps its chain and tip and does not resync. `migrate_v2_to_v3`
+  archives the v2 chain tables and now lands directly on schema 4, providing
+  the v2 -> v4 path. There is no down migration; v0.5.x cannot open schema 4.
+  The old pending mempool and peer reputation are not migrated (the new tables
+  start empty).
+* Consensus ring-size maximum 16 -> 32; the default remains 16.
+* Wallet decoy selection changed from the static gamma policy to calibrated,
+  age-first gamma selection with a temporal window (and a uniform output within
+  the sampled age bucket). This is a wallet privacy-policy change only;
+  consensus does not validate decoy ages.
+* Wallet ring selection now degrades on young chains: it uses the largest ring
+  it can fill from mature candidates (clamped to 8..=32) and only errors when
+  fewer than 8 members can be formed; it never goes below 8.
+* Node transaction validation uses the parallel batch helpers for CLSAG and
+  range proofs, with per-proof AND semantics; no proof format or
+  proof-verification rule changed.
+* SPV clients pipeline header requests and use the verified-proof cache; none
+  of this changes the `TxProof` format.
+* `kostacon-test-utils` deterministic fixtures pin the legacy ring size 8;
+  tests that exercise 16/32 configure it explicitly.
+* Feature flags: `cover_traffic` is a real compile-time gate plus runtime
+  opt-in. `batch_verify`, `rbf` and `watch_only` are compatibility feature
+  names in v0.6.0 - their functionality is always compiled in; the flags are
+  accepted so existing build scripts keep working.
+
+### Fixed
+
+* **[Low, devnet/Windows shutdown]** `kostacon-devnet down` could fail to
+  remove the devnet directory on Windows when a just-killed `kostacond` still
+  held file handles (`taskkill /F` can return before handles are released).
+  Removal now retries sharing/lock errors for a bounded period and, under
+  restricted tokens where `taskkill` does not stop the process, falls back to
+  PowerShell `Stop-Process`. Non-lock errors are not retried.
+* **[Test, statistical harness]** The new decoy chi-square/KS test's KS
+  upper-tail helper initially doubled/clamped the statistic and reported
+  p = 1.0000. It was corrected before release; this was a test-harness bug with
+  no protocol impact.
+
+### Security notes
+
+* **No external audit and no machine-checked proof.** v0.6.0 is testnet-only.
+  Kani was unavailable and not run; no Prusti/Creusot or other mechanized
+  verification was performed. Assurance rests on manual proof sketches,
+  property/differential tests and statistical tests
+  ([docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md),
+  [docs/INVARIANTS.md](docs/INVARIANTS.md)). A separate independent audit of
+  the cryptographic, decoy-selection and ring changes is required before
+  mainnet; mainnet is not ready.
+* **Rings:** consensus now permits ring size 8, which gives a smaller anonymity
+  set than the 16 default. Ring size is chosen by the wallet (8..=32) and
+  carried per input; v0.5.x validators accept at most 16. Decoy calibration
+  (method of moments, >= 256 outputs), the 10-block minimum, the temporal cap
+  `max(10, height/10)` + jitter `0..=32` and the unbounded fallback are
+  wallet policy, not consensus rules. Real spends are not age-restricted, and
+  the 100k-sample decoy tests and the 4,096-subaddress test use synthetic data
+  (the latter from one seed); they are evidence for the sampler and
+  calibration, not a proof of anonymity on a real chain.
+* **RBF and mempool persistence:** replacement requires the identical key-image
+  set and a strictly higher public fee tier; because exact fees are hidden, a
+  higher actual fee at the same/lower tier cannot replace. A failed replacement
+  leaves the old transaction in place. The mempool snapshot persists pending
+  transactions and the old-to-new txid mapping across restarts; a
+  corrupt/truncated/unknown-version snapshot is treated as an empty pool and
+  logged. Peer-score crash loss is bounded by the last disconnect/operator save.
+* **Peer scoring/bans:** scores and bans are local policy and do not change the
+  P2P wire format. Bans block new inbound connections but do not force-close
+  existing ones; an attacker can reconnect from new source ports to evade an
+  address-keyed ban. The per-connection token bucket and scoring are not a
+  defense against a compromised local machine.
+* **Watch-only:** a view key reveals every incoming output (amount and timing)
+  for the addresses it watches; treat it as sensitive. Without a spend key a
+  watch-only wallet cannot see spent status, so its reported balance is gross
+  and can overstate funds; it cannot spend, and `watchonlysend` never builds a
+  transaction. `createwatchwallet` is an admin method; watch-only state is
+  in-memory only. A node watch-only wallet is not a hardware signer.
+* **Cover traffic:** off by default; requires both the `cover_traffic` compile
+  feature and runtime `--cover-traffic`. By default it produces a real 1-KST
+  self-transfer (`--cover-traffic-amount-atomic` changes the amount in atomic
+  units; `0` skips every tick) that pays fees, requires a `10 * MIN_FEE`
+  spendable reserve plus the fee and the amount, and is skipped when
+  underfunded or the node is finality-halted. The statistical test compares
+  default-amount cover self-transfers with ordinary 1-KST wallet self-transfers
+  from the same builder on small samples; it is not a guarantee of
+  unlinkability or of anonymity against network or chain analysis. A
+  non-default amount changes the shape being matched.
+* **SPV:** now validates output range proofs, the fee-offset proof and Pedersen
+  balance consistency, but still does not verify CLSAG signatures or ring-member
+  existence/maturity, follows no forks and does not hide requested txids. SPV
+  clients have weaker guarantees than full nodes. Verified-proof caching is
+  keyed by txid under the block height/hash/merkle-root tuple.
+* **Batch verification:** parallel fan-out of the unchanged verifiers; it
+  preserves per-proof semantics and soundness assumptions but provides no proof
+  aggregation and no algebraic batching. A worker panic is reported as a
+  failure.
+* **Upgrade:** schema v4 has no down migration and v0.5.x cannot open it. Back
+  up the whole datadir (including `chain.sqlite-wal` and `chain.sqlite-shm`)
+  before `--migrate-storage`. The wallet file remains v3 and needs no
+  migration.
+* **Unchanged cryptographic core:** BIP39 derivation, view/spend key
+  derivation, stealth addresses, CLSAG and Bulletproof constructions, the
+  Argon2id + AES-256-GCM wallet file and the v3 transaction/block encodings are
+  unchanged. No new asset types, contracts, VM, NFT or governance functionality
+  was added; no hardware-wallet implementation, GPU PoUW or proof aggregation
+  was added.
+
+### Verification status
+
+Evidence is published in the repository. Final local verification on
+2026-12-31: `cargo test --offline --workspace --all-features` ran 66 test
+binaries/suites with **424 passed, 0 failed, 0 ignored** (including the
+devnet, cover-traffic, RBF, watch-only, SPV, migration and statistical
+suites); `cargo fmt --all -- --check`, `scripts/check_docs.py` and
+`scripts/check_lockfile.py` pass. Coverage, mutation and coverage-guided fuzz
+campaigns run in CI and were not available as local tools in this offline
+environment; see the CI workflow for their commands and gates.
+
+* Published benchmark results ([docs/BENCHMARKS.md](docs/BENCHMARKS.md), measured
+  2026-12-31 on an Intel Core i3-12100 with 8 logical CPUs, Windows 10,
+  rustc 1.99.1, release profile): batch verification N = 1, 10, 100, 1000
+  (CLSAG ring 16 and Bulletproofs); SPV 100,000-header pipelined sync 267.9 ms;
+  wallet scanning, decoy selection and load measurements. These are
+  single-machine engineering measurements, not independent certification.
+* Published privacy analysis
+  ([docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md)): 100,000-sample
+  chi-square/KS decoy-age tests and 4,096-subaddress linkability/uniformity
+  tests, with the bounded claims and non-claims stated there.
+* CI depth coverage: the `v6_depth` matrix job and the Criterion compile job
+  described above; see [docs/TRACEABILITY.md](docs/TRACEABILITY.md) for the
+  test-to-invariant matrix and evidence status.
+* Formal verification: Kani was not available and was not run; no
+  machine-checked proof exists. Manual proofs plus property, differential and
+  statistical tests are the assurance claimed; see
+  [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md).
+* Migration and compatibility matrices: [docs/MIGRATION.md](docs/MIGRATION.md).
+
+### Notes / known limitations
+
+* Testnet only, no external audit. Mainnet is not ready and requires a separate
+  independent audit of the cryptographic (batch verification, SPV),
+  decoy-selection and ring-policy changes.
+* No proof aggregation: the transaction still carries one 672-byte Bulletproof
+  per output. Batch verification is parallel fan-out only and its speedup
+  plateaus with available cores; N = 1 is not faster.
+* No GPU acceleration: PoUW matmul remains a CPU kernel; the new parallelism
+  is CPU threading in batch verification, wallet scanning and SPV paths.
+* No hardware-wallet implementation.
+  [docs/HARDWARE_WALLET.md](docs/HARDWARE_WALLET.md) records a design-only
+  `HardwareSigner` interface plan for a later release; watch-only is a
+  view-key scanner, not a hardware signer.
+* Decoy calibration needs at least 256 mature outputs; before that the static
+  defaults apply. Calibration, the temporal window and jitter are wallet policy;
+  real spends are not age-restricted and a wallet other than this one can
+  weaken them without consensus noticing. Statistical evidence comes from
+  synthetic chains, not KoStacon's public testnet.
+* Cover traffic is off by default, requires the compile feature and
+  `--cover-traffic`, pays fees, depends on spendable volume and is tested only
+  with the default 1-KST amount. A custom `--cover-traffic-amount-atomic`
+  value changes the transaction amount (and therefore its public shape); `0`
+  disables emission.
+* Watch-only cannot know spent status, so its balance is gross; watch-only state
+  is not persisted across restarts.
+* RBF compares only public fee tiers and requires an identical key-image set; it
+  cannot compare exact hidden fees.
+* Peer bans are address-keyed, persisted locally and do not force-close existing
+  connections; source-port rotation can evade them.
+* The schema v3 -> v4 migration is one-way; v0.5.x cannot open schema 4, and the
+  v0.5.x in-memory mempool and peer reputation are not carried over.
+* The offline preparation environment did not include Kani or other formal
+  tools; coverage, mutation and fuzz numeric results are produced by CI/nightly
+  jobs and are not claimed here. Benchmarks are single-host measurements.
+
 ## [0.5.1] - 2026-12-30 - Distribution & UX Release
 
 No protocol, transaction/block format, cryptography, P2P wire, storage schema,

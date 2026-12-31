@@ -68,8 +68,15 @@ use std::time::{Duration, Instant};
 
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// KoStacon JSON-RPC API version implemented by this crate.
-pub const RPC_API_VERSION: u32 = 3;
+/// KoStacon JSON-RPC API version implemented by this crate (v0.6.0: 4).
+pub const RPC_API_VERSION: u32 = 4;
+/// API versions accepted by the v0.6.0 server: current v4 plus v3 for
+/// backward compatibility with existing v0.5.x clients.
+pub const SUPPORTED_API_VERSIONS: &[u32] = &[4, 3];
+
+fn api_version_supported(v: u32) -> bool {
+    SUPPORTED_API_VERSIONS.contains(&v)
+}
 pub const API_VERSION_HEADER: &str = "x-kostacon-api-version";
 pub const AUTH_HEADER: &str = "authorization";
 
@@ -88,6 +95,8 @@ pub const ADMIN_METHODS: &[&str] = &[
     "encryptwallet",
     "restorewallet",
     "setringsize",
+    "createwatchwallet",
+    "banpeer",
 ];
 
 /// Per-IP token-bucket rate limit for JSON-RPC and metrics requests.
@@ -651,11 +660,12 @@ fn handle_connection(
     // API version negotiation via HTTP header (absent = current version).
     if let Some(v) = header_value(API_VERSION_HEADER) {
         let trimmed = v.trim();
-        if trimmed != RPC_API_VERSION.to_string() {
+        let parsed = trimmed.parse::<u32>().ok();
+        if parsed.is_none_or(|n| !api_version_supported(n)) {
             let payload = jsonrpc_error_response(
                 -32600,
                 format!(
-                    "unsupported API version '{trimmed}'; this server implements KoStacon RPC API version {RPC_API_VERSION}"
+                    "unsupported API version '{trimmed}'; this server implements KoStacon RPC API version {RPC_API_VERSION} (supported: {SUPPORTED_API_VERSIONS:?})"
                 ),
             );
             return write_http(stream, 400, "application/json", &payload, &[]);
@@ -958,15 +968,19 @@ fn check_request_api_version(obj: &Map<String, Value>) -> Result<(), String> {
         return Ok(());
     };
     let matches = match v {
-        Value::Number(n) => n.as_u64() == Some(RPC_API_VERSION as u64),
-        Value::String(s) => s.trim() == RPC_API_VERSION.to_string(),
+        Value::Number(n) => n.as_u64().is_some_and(|n| api_version_supported(n as u32)),
+        Value::String(s) => s
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .is_some_and(api_version_supported),
         _ => false,
     };
     if matches {
         Ok(())
     } else {
         Err(format!(
-            "unsupported API version {v}; this server implements KoStacon RPC API version {RPC_API_VERSION}"
+            "unsupported API version {v}; this server implements KoStacon RPC API version {RPC_API_VERSION} (supported: {SUPPORTED_API_VERSIONS:?})"
         ))
     }
 }
@@ -1220,7 +1234,7 @@ mod tests {
         let server = RpcServer::start("127.0.0.1:0", Arc::new(Echo)).unwrap();
         let url = server.url();
         let addr = url.trim_start_matches("http://").trim_end_matches('/');
-        assert_eq!(RPC_API_VERSION, 3);
+        assert_eq!(RPC_API_VERSION, 4);
 
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"echo","params":{"v":3}}"#;
         let ok = format!(

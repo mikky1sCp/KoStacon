@@ -1,4 +1,4 @@
-# Fuzzing KoStacon v0.4.0
+# Fuzzing KoStacon v0.6.0
 
 The offline test suite does not depend on `cargo-fuzz`, `libfuzzer-sys` or
 `arbitrary` (those crates are not in the offline registry used by this
@@ -78,6 +78,11 @@ The v0.4.0 nightly workflow adds four parser targets to the three above:
 | `storage` | Block JSON through SQLite schema-v3 `save_block`/load/integrity |
 | `spv` | SPV `validate_spv_transaction` and transaction hashing |
 | `onion` | `.onion`/host:port syntax helpers (no DNS resolution) |
+| `batch` (v0.6.0) | Decodes up to 32 (commitment, Bulletproof) pairs and asserts batch accept/reject equals the AND of independent verification; seed at `fuzz/corpus/batch/valid.json` |
+
+The v0.6.0 RPC target surface adds `createwatchwallet`, `watchonlyaddaddress`,
+`watchonlyoutputs`, `watchonlybalance`, `watchonlysend`, `getpeerscores` and
+`banpeer`; `scripts/generate_fuzz_corpus.py` generates seeds for them.
 
 `scripts/generate_fuzz_corpus.py --count 1000` expands the checked-in seeds to
 1,000 deterministic inputs per target. `.github/workflows/nightly.yml` runs
