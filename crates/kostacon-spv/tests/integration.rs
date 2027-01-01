@@ -143,6 +143,32 @@ fn spv_syncs_headers_fetches_proof_and_recognizes_confidential_output() {
         .to_string();
     assert!(err.contains("txid mismatch"), "unexpected: {err}");
 
+    // v0.7.0: a tampered Merkle branch / leaf index / tx count for the
+    // already-cached proof tuple (same txid, height, block hash and root) must
+    // still fail. The cache is consulted only after all structural Merkle
+    // checks have passed.
+    let mut bad_branch = proof.clone();
+    bad_branch.branch.push([0xAB; 32]);
+    let err = client
+        .verify_tx_proof(&coinbase_txid, &bad_branch)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Merkle branch invalid"), "unexpected: {err}");
+    let mut bad_leaf = proof.clone();
+    bad_leaf.leaf_index = proof.leaf_index + 1;
+    let err = client
+        .verify_tx_proof(&coinbase_txid, &bad_leaf)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Merkle branch invalid"), "unexpected: {err}");
+    let mut bad_count = proof.clone();
+    bad_count.tx_count = proof.tx_count + 1;
+    let err = client
+        .verify_tx_proof(&coinbase_txid, &bad_count)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Merkle branch invalid"), "unexpected: {err}");
+
     // Batch verification over a second real proof (block 2 coinbase).
     let block2 = service.get_block_by_height(2).unwrap();
     let txid2 = block2.transactions[0].txid();
@@ -194,6 +220,43 @@ fn spv_syncs_headers_fetches_proof_and_recognizes_confidential_output() {
     while Arc::strong_count(&service) > 1 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
+    drop(service);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spv_validation_rejects_duplicate_ring_outpoints_without_a_utxo_set() {
+    let dir = test_dir("duplicate_ring");
+    let storage = Arc::new(SqliteStorage::open(dir.join("chain.sqlite")).unwrap());
+    let engine: Arc<dyn ConsensusEngine> = Arc::new(Sha256Pow);
+    let service = NodeService::open(
+        storage,
+        engine,
+        genesis_block(),
+        dir.clone(),
+        dir.join("wallet.json"),
+        "127.0.0.1:0".to_string(),
+    )
+    .unwrap();
+    let (_, address) = service.wallet_new_address().unwrap();
+    // Enough blocks that at least eight coinbases are mature for the ring.
+    service.mine_blocks(&address, 20).unwrap();
+    let tx = service
+        .wallet_build_transaction(&address, 1_000_000, None)
+        .unwrap();
+    assert!(tx.inputs[0].ring.len() >= 2);
+    // The valid transaction passes SPV validation without any UTXO set.
+    kostacon_spv::validate_spv_transaction(&tx, service.height() + 1).unwrap();
+
+    // Repeating a ring outpoint is rejected structurally, before any chain
+    // lookup or CLSAG verification.
+    let mut duplicate = tx.clone();
+    duplicate.inputs[0].ring[1] = duplicate.inputs[0].ring[0].clone();
+    let err = kostacon_spv::validate_spv_transaction(&duplicate, service.height() + 1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("duplicate ring member"), "unexpected: {err}");
+
     drop(service);
     let _ = std::fs::remove_dir_all(&dir);
 }

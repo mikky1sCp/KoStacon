@@ -15,10 +15,12 @@ members = [
   "crates/kostacon-wallet-tui",
   "crates/kostacon-wallet-gui",
   "crates/kostacon-devnet",
+  "crates/kostacon-testnet",
+  "crates/kostacon-audit",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 

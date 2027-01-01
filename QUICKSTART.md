@@ -1,10 +1,15 @@
-# KoStacon v0.6.0 - Quick Start (5 minutes)
+# KoStacon v0.7.0 - Quick Start (5 minutes)
 
 This walkthrough takes you from a fresh install to a funded test wallet, one
 test transaction and a clean shutdown. Everything runs locally against a
 throwaway devnet; **KoStacon is TESTNET ONLY, has no external audit, and coins
-have no real value**. v0.6.0 wallets use ring sizes 8..=32 (default 16) and
-wallet-side calibrated decoy selection; see [SECURITY.md](SECURITY.md) and
+have no real value**. v0.7.0 is the Audit & Stabilization Release: it fixes
+internal-review findings, freezes the protocol for v0.7.x and ships the
+public-testnet software (`--network testnet`, faucet, explorer, health probe
+and Docker rehearsal). Wallets use ring sizes 8..=32 (default 16) and
+wallet-side calibrated decoy selection carried from v0.6.0; see
+[SECURITY.md](SECURITY.md), [docs/TESTNET.md](docs/TESTNET.md),
+[docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) and
 [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md).
 
 ## 1. Install (about 30 seconds)
@@ -49,7 +54,12 @@ kostacon-devnet --version
 kostacon-doctor --version
 ```
 
-All should print `0.6.0`. If a binary is missing, see [FAQ.md](FAQ.md). To upgrade an existing node datadir from v0.5.x, follow [docs/MIGRATION.md](docs/MIGRATION.md) (back up first; the schema v3 -> v4 migration is explicit and one-way).
+All should print `0.7.0`. If a binary is missing, see [FAQ.md](FAQ.md). Release
+archives also include `kostacon-faucet`, `kostacon-explorer` and
+`kostacon-testnet-health`; check them with `--version` as well. To upgrade an
+existing v0.5.x node datadir (schema v3 -> v4), follow
+[docs/MIGRATION.md](docs/MIGRATION.md) (back up first; the migration is
+explicit and one-way). A v0.6.x datadir needs no migration.
 
 ## 2. Start a local devnet (about 20 seconds)
 
@@ -205,11 +215,11 @@ kostacon-doctor
 Example healthy output while the devnet is running:
 
 ```text
-KoStacon doctor v0.6.0 (TESTNET ONLY)
+KoStacon doctor v0.7.0 (TESTNET ONLY)
 Node: http://127.0.0.1:18081
 [OK]   Node reachable     getinfo answered (height 40, 0 peers)
-[OK]   Version            node 0.6.0, wallet tools 0.6.0; protocol 0.6.0 (expected 0.6.0), RPC API v4
-[OK]   RPC API            api_version=4, protocol_version=0.6.0
+[OK]   Version            node 0.7.0, wallet tools 0.7.0; protocol 0.7.0 (expected 0.7.0), RPC API v4
+[OK]   RPC API            api_version=4, protocol_version=0.7.0
 [OK]   Chain height       height 40, mempool 0 transaction(s)
 [WARN] Peers              0 connected peer(s)
 [OK]   Wallet             1 wallet(s) in ~/.kostacon/devnet/wallet; default: devnet; saved node URL: http://127.0.0.1:18081
@@ -244,9 +254,20 @@ Nothing outside the devnet directory is touched.
   contacts, auto-lock, settings and the CLI/TUI/GUI reference.
 * Read [FAQ.md](FAQ.md) for common questions and error fixes.
 * Read [SECURITY.md](SECURITY.md) before using KoStacon with anything you care
-  about (and remember: testnet coins have no real value). v0.6.0 adds rings as
-  small as 8, wallet-side calibrated decoys, RBF, watch-only RPCs, peer scoring
-  and opt-in cover traffic; their limits are listed there.
+  about (and remember: testnet coins have no real value). The v0.6.0 features
+  carried into v0.7.0 (rings as small as 8, calibrated decoys, RBF, watch-only
+  RPCs, peer scoring, opt-in cover traffic) and the v0.7.0 hardening limits are
+  listed there.
+* To use the public testnet preset instead of a local devnet, start a node
+  with `KOSTACOND_WALLET_PASSWORD=... kostacond --network testnet` and point
+  the wallet at `http://127.0.0.1:18081`. The compiled-in seed hostnames are
+  reserved defaults and are not verified live; see [docs/TESTNET.md](docs/TESTNET.md)
+  for the Docker three-seed rehearsal, faucet, explorer and health probe.
+* v0.7.0 is unaudited testnet-only software: no external audit or
+  machine-checked proof has been completed. See
+  [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md),
+  [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) and
+  [docs/PROTOCOL_FREEZE.md](docs/PROTOCOL_FREEZE.md).
 * To connect to an existing node instead of the devnet, set the node URL in
   **Settings** or pass `--node <URL>`; if the node requires a bearer token, set
   `KOSTACON_RPC_TOKEN`.
@@ -254,7 +275,8 @@ Nothing outside the devnet directory is touched.
   (`createwatchwallet`, `watchonlyaddaddress`, `watchonlyoutputs`,
   `watchonlybalance`); `watchonlysend` always refuses. A watch-only balance is
   gross because spent status is unknown. See [docs/RPC.md](docs/RPC.md).
-* Published v0.6.0 measurements are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
-  privacy evidence in [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md), and
-  the audit-readiness package in [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md)
-  (no external audit has been performed).
+* Latest recorded (v0.6.0, carried forward unchanged) measurements are in
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md), privacy evidence in
+  [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md), and the audit-readiness
+  package in [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) (no external audit
+  has been performed).

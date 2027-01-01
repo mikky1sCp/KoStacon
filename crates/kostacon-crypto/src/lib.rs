@@ -17,6 +17,7 @@
 //! block/transaction domains are `/v3` in `kostacon-core`.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)] // `cfg(kani)` is supplied by `cargo kani`.
 
 pub mod batch;
 pub mod coinbase;
@@ -27,6 +28,49 @@ pub mod keys;
 pub mod range;
 pub mod ring;
 pub mod stealth;
+
+/// Kani harnesses for the pure, bounded parts of the cryptography. These are
+/// compiled only under `cargo kani`; ordinary cargo builds do not include
+/// them. Full curve/group correctness (CLSAG and Bulletproof equations) is
+/// intentionally not stated here: see docs/FORMAL_VERIFICATION.md for why
+/// Kani is not applied to curve25519-dalek arithmetic and which property /
+/// differential suites are used instead.
+#[cfg(kani)]
+mod formal_verification {
+    use super::batch::batch_workers_for;
+    use super::range::{RangeProof, RANGE_BITS};
+
+    #[kani::proof]
+    fn proof_batch_workers_bounded() {
+        let len: usize = kani::any();
+        let parallelism: usize = kani::any();
+        kani::assume(len <= 4096);
+        kani::assume(parallelism <= 64);
+        let workers = batch_workers_for(len, parallelism);
+        assert!(workers >= 1);
+        if len < 2 {
+            assert_eq!(workers, 1);
+        } else {
+            assert!(workers <= len);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_range_proof_shape() {
+        let l_len: usize = kani::any();
+        let r_len: usize = kani::any();
+        kani::assume(l_len <= 16);
+        kani::assume(r_len <= 16);
+        let proof = RangeProof {
+            l: vec![[0u8; 32]; l_len],
+            r: vec![[0u8; 32]; r_len],
+            ..RangeProof::empty()
+        };
+        let expected = l_len == (RANGE_BITS as u32).trailing_zeros() as usize
+            && r_len == (RANGE_BITS as u32).trailing_zeros() as usize;
+        assert_eq!(proof.is_well_formed(), expected);
+    }
+}
 
 pub use batch::{
     verify_clsag_batch, verify_range_batch, BatchVerifier, BatchVerifyError, ClsagBatchItem,

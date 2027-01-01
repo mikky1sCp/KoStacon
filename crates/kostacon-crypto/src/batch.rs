@@ -109,13 +109,22 @@ impl BatchVerifier<RangeBatchItem> for RangeBatchVerifier {
 
 /// Number of worker threads used for a batch of `len` items.
 pub fn batch_workers(len: usize) -> usize {
+    batch_workers_for(
+        len,
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
+}
+
+/// Pure worker-count helper, kept separate from `available_parallelism` so the
+/// Kani harness can quantify over both the batch length and parallelism
+/// without touching OS threading APIs.
+pub(crate) fn batch_workers_for(len: usize, parallelism: usize) -> usize {
     if len < 2 {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(len)
+    parallelism.max(1).min(len)
 }
 
 fn run_parallel<T, F>(items: &[T], verify: F) -> Result<(), BatchVerifyError>

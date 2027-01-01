@@ -1,4 +1,4 @@
-//! `kostacond` — KoStacon v0.6.0 full node daemon.
+//! `kostacond` — KoStacon v0.7.0 full node daemon.
 //!
 //! Wires together: embedded genesis, SQLite storage (schema v4, with explicit
 //! in-place v3 -> v4 and archival v2 -> v4 migration via `--migrate-storage`),
@@ -46,13 +46,14 @@ use kostacon_node::service::COVER_TRAFFIC_RESERVE;
 use kostacon_node::service::{select_engine, NodeService, AGENT, COVER_TRAFFIC_AMOUNT};
 use kostacon_rpc::{RateLimitConfig, RpcConfig, RpcServer, TlsConfig};
 use kostacon_storage::SqliteStorage;
+use kostacon_testnet::TestnetConfig;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "\
- kostacond 0.6.0 — KoStacon private blockchain full node
+ kostacond 0.7.0 — KoStacon private blockchain full node
 
 USAGE:
     kostacond [OPTIONS]
@@ -63,6 +64,12 @@ OPTIONS:
                                  [default: kostacond-data]
     -c, --config <FILE>          Simple `key = value` config file (see docs/TESTNET.md).
                                  CLI flags override config values.
+        --network <NAME>         Network preset: `testnet` or `local` (default `local`).
+                                 `testnet` supplies built-in seed/DNS-seed peers and a
+                                 separate default datadir, so no --seed is needed.
+                                 `mainnet` is not available in v0.7.0. The operator
+                                 override KOSTACON_TESTNET_SEEDS replaces the built-in
+                                 seed list (used by the local testnet rehearsal).
     -l, --listen <ADDR>          P2P listen address [default: 127.0.0.1:18080]
     -r, --rpc <ADDR>             JSON-RPC listen address [default: 127.0.0.1:18081]
     -s, --seed <ADDR>            Anchor/seed peer address; may be repeated
@@ -111,9 +118,11 @@ ENVIRONMENT:
     KOSTACOND_RPC_TOKEN          Bearer token required for POST /, GET /metrics and
                                  GET /ready. GET /health stays unauthenticated.
     KOSTACON_TOR_PROXY           Default SOCKS5 proxy address for --transport tor.
+    KOSTACON_TESTNET_SEEDS       Comma/space-separated host:port list that replaces
+                                 the built-in testnet seed list (deployment/local rehearsal).
 
 CONFIG FILE KEYS (`key = value`, # comments):
-    datadir, listen, rpc, seeds = [\"addr\", ...], consensus, transport, tor_proxy,
+    network, datadir, listen, rpc, seeds = [\"addr\", ...], consensus, transport, tor_proxy,
     max_outbound, max_inbound, max_outbound_per_ip, dandelion_enabled, stem_hops,
     fluff_probability_percent, per_hop_fluff_probability_percent, epoch_secs,
     epoch_blocks, cover_traffic, cover_traffic_interval_secs, tls_cert, tls_key,
@@ -136,6 +145,12 @@ with real value.
 #[derive(Clone)]
 struct Cli {
     datadir: PathBuf,
+    /// Network preset selected by `--network` / `network = ...`.
+    network_name: Option<String>,
+    /// True when the user explicitly chose a datadir.
+    datadir_explicit: bool,
+    /// True when the user supplied at least one explicit seed.
+    seeds_explicit: bool,
     listen: String,
     rpc: String,
     seeds: Vec<String>,
@@ -160,6 +175,9 @@ impl Cli {
     fn defaults() -> Self {
         Self {
             datadir: PathBuf::from("kostacond-data"),
+            network_name: None,
+            datadir_explicit: false,
+            seeds_explicit: false,
             listen: "127.0.0.1:18080".to_string(),
             rpc: "127.0.0.1:18081".to_string(),
             seeds: Vec::new(),
@@ -247,12 +265,31 @@ fn parse_list(v: &str, key: &str) -> Result<Vec<String>, String> {
 /// that map 1:1 to config keys).
 fn apply_setting(cli: &mut Cli, key: &str, value: &str) -> Result<(), String> {
     match key {
-        "datadir" => cli.datadir = PathBuf::from(strip_quotes(value)),
+        "network" => {
+            let v = strip_quotes(value).trim().to_ascii_lowercase();
+            match v.as_str() {
+                "testnet" => cli.network_name = Some("testnet".to_string()),
+                "local" | "default" | "devnet" => cli.network_name = Some("local".to_string()),
+                "mainnet" => {
+                    return Err("network 'mainnet' is not available: v0.7.0 is testnet-only".into())
+                }
+                other => {
+                    return Err(format!(
+                        "network must be 'testnet' or 'local', got '{other}'"
+                    ))
+                }
+            }
+        }
+        "datadir" => {
+            cli.datadir = PathBuf::from(strip_quotes(value));
+            cli.datadir_explicit = true;
+        }
         "listen" => cli.listen = strip_quotes(value),
         "rpc" => cli.rpc = strip_quotes(value),
         "seeds" | "seed" => {
             let list = parse_list(value, key)?;
             cli.seeds.extend(list);
+            cli.seeds_explicit = true;
         }
         "consensus" => {
             let v = strip_quotes(value).trim().to_ascii_lowercase();
@@ -389,6 +426,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--epoch-secs",
     "--epoch-blocks",
     "--consensus",
+    "--network",
     "--transport",
     "--tor-proxy",
     "--cover-traffic-interval",
@@ -416,7 +454,10 @@ fn apply_flag(cli: &mut Cli, flag: &str, value: Option<&str>) -> Result<(), Stri
     let val =
         || -> Result<&str, String> { value.ok_or_else(|| format!("{flag} requires a value")) };
     match flag {
-        "--datadir" => cli.datadir = PathBuf::from(val()?),
+        "--datadir" => {
+            cli.datadir = PathBuf::from(val()?);
+            cli.datadir_explicit = true;
+        }
         "--config" => cli.config_path = Some(PathBuf::from(val()?)),
         "--listen" => cli.listen = val()?.to_string(),
         "--rpc" => cli.rpc = val()?.to_string(),
@@ -427,6 +468,7 @@ fn apply_flag(cli: &mut Cli, flag: &str, value: Option<&str>) -> Result<(), Stri
                     cli.seeds.push(part.to_string());
                 }
             }
+            cli.seeds_explicit = true;
         }
         "--max-outbound" => cli.network.max_outbound = parse_u32_arg(flag, val()?)? as usize,
         "--max-inbound" => cli.network.max_inbound = parse_u32_arg(flag, val()?)? as usize,
@@ -441,6 +483,7 @@ fn apply_flag(cli: &mut Cli, flag: &str, value: Option<&str>) -> Result<(), Stri
         "--epoch-secs" => apply_setting(cli, "epoch_secs", val()?)?,
         "--epoch-blocks" => apply_setting(cli, "epoch_blocks", val()?)?,
         "--consensus" => apply_setting(cli, "consensus", val()?)?,
+        "--network" => apply_setting(cli, "network", val()?)?,
         "--transport" => apply_setting(cli, "transport", val()?)?,
         "--tor-proxy" => apply_setting(cli, "tor_proxy", val()?)?,
         "--cover-traffic-interval" => apply_setting(cli, "cover_traffic_interval_secs", val()?)?,
@@ -527,6 +570,7 @@ fn parse_args() -> Result<Option<Cli>, String> {
         return Err(format!("unknown argument: {a}\n\n{USAGE}"));
     }
 
+    apply_network_preset(&mut cli)?;
     if cli.network.max_outbound == 0 {
         return Err("--max-outbound must be at least 1".into());
     }
@@ -534,6 +578,33 @@ fn parse_args() -> Result<Option<Cli>, String> {
         return Err("--max-outbound-per-ip must be at least 1".into());
     }
     Ok(Some(cli))
+}
+
+/// Apply the selected network preset after config-file and CLI parsing.
+/// Explicit `--seed`/`seeds` values always win; otherwise `--network testnet`
+/// fills the built-in/DNS seed list (or the KOSTACON_TESTNET_SEEDS override).
+fn apply_network_preset(cli: &mut Cli) -> Result<(), String> {
+    if cli.network_name.as_deref() != Some("testnet") {
+        return Ok(());
+    }
+    let preset = TestnetConfig::public();
+    preset
+        .validate()
+        .map_err(|error| format!("invalid built-in testnet configuration: {error}"))?;
+    if preset.protocol_version != kostacon_core::params::PROTOCOL_VERSION {
+        return Err(format!(
+            "testnet preset protocol {} does not match binary protocol {}; refusing to start",
+            preset.protocol_version,
+            kostacon_core::params::PROTOCOL_VERSION
+        ));
+    }
+    if !cli.datadir_explicit {
+        cli.datadir = PathBuf::from("kostacond-testnet-data");
+    }
+    if !cli.seeds_explicit {
+        cli.seeds = preset.bootstrap_peers();
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -730,6 +801,10 @@ fn run() -> Result<(), String> {
         "  chain_id:   {}",
         kostacon_crypto::hash::hex_encode(&service.chain_id)
     );
+    println!(
+        "  network:    {}",
+        cli.network_name.as_deref().unwrap_or("local")
+    );
     println!("  datadir:    {}", cli.datadir.display());
     println!("  consensus:  {}", service.engine_name());
     println!("  transport:  {}", network.transport_name());
@@ -818,5 +893,59 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod network_preset_tests {
+    use super::*;
+
+    #[test]
+    fn network_setting_accepts_testnet_and_rejects_mainnet() {
+        let mut cli = Cli::defaults();
+        apply_setting(&mut cli, "network", "testnet").unwrap();
+        assert_eq!(cli.network_name.as_deref(), Some("testnet"));
+        let mut cli = Cli::defaults();
+        let err = apply_setting(&mut cli, "network", "mainnet").unwrap_err();
+        assert!(err.contains("testnet-only"));
+        let mut cli = Cli::defaults();
+        assert!(apply_setting(&mut cli, "network", "regtest").is_err());
+    }
+
+    #[test]
+    fn testnet_preset_sets_separate_datadir_and_bootstrap_peers() {
+        let mut cli = Cli::defaults();
+        cli.network_name = Some("testnet".into());
+        let previous = std::env::var(kostacon_testnet::config::TESTNET_SEEDS_ENV).ok();
+        std::env::remove_var(kostacon_testnet::config::TESTNET_SEEDS_ENV);
+        apply_network_preset(&mut cli).unwrap();
+        assert_eq!(cli.datadir, PathBuf::from("kostacond-testnet-data"));
+        assert_eq!(cli.seeds, TestnetConfig::public().built_in_peers());
+        assert!(!cli.seeds.is_empty());
+        if let Some(previous) = previous {
+            std::env::set_var(kostacon_testnet::config::TESTNET_SEEDS_ENV, previous);
+        }
+    }
+
+    #[test]
+    fn explicit_seed_and_datadir_win_over_the_preset() {
+        let mut cli = Cli::defaults();
+        cli.network_name = Some("testnet".into());
+        cli.datadir = PathBuf::from("my-testnet-node");
+        cli.datadir_explicit = true;
+        cli.seeds = vec!["127.0.0.1:28080".to_string()];
+        cli.seeds_explicit = true;
+        apply_network_preset(&mut cli).unwrap();
+        assert_eq!(cli.datadir, PathBuf::from("my-testnet-node"));
+        assert_eq!(cli.seeds, vec!["127.0.0.1:28080"]);
+    }
+
+    #[test]
+    fn local_mode_leaves_the_classic_defaults_untouched() {
+        let mut cli = Cli::defaults();
+        cli.network_name = Some("local".into());
+        apply_network_preset(&mut cli).unwrap();
+        assert_eq!(cli.datadir, PathBuf::from("kostacond-data"));
+        assert!(cli.seeds.is_empty());
     }
 }

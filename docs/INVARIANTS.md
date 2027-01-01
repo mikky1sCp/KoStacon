@@ -1,16 +1,21 @@
-# KoStacon v0.6.0 — Protocol Invariants and Verification Notes
+# KoStacon v0.7.0 — Protocol Invariants and Verification Notes
 
-> **v0.6.0 status.** This is the **Protocol Depth & Hardening Release**,
-> testnet-only and not externally audited. INV-1 through INV-16 are retained
-> from the v0.3/v0.4 register and updated where v0.6 changes the enforcement
-> (ring range, decoy policy, SPV validation, storage schema, cover traffic).
-> INV-17 through INV-28 are new. The proofs below are **human-written proof
-> sketches**, not machine-checked proofs. Kani was not run because the tool
-> was unavailable; no bounded-model-checking claim is made. v0.6 strengthens
-> the evidence with manual arguments, property and differential tests, and
-> statistical tests, and adds no new assets, contracts or VM.
+> **v0.7.0 status.** This is the **Audit & Stabilization Release**,
+> testnet-only and **unaudited** (no external audit commissioned or
+> completed). INV-1 through INV-16 are retained from the v0.3/v0.4 register
+> and updated where v0.6 changed the enforcement (ring range, decoy policy,
+> SPV validation, storage schema, cover traffic). INV-17 through INV-28 were
+> added in v0.6.0 and are carried forward. INV-29 through INV-36 are the
+> v0.7.0 hardening, testnet-service and audit-honesty invariants. The proofs
+> below are **human-written proof sketches**, not machine-checked proofs.
+> Kani was not run because the tool was unavailable; all four Kani
+> obligations are `NotRun` and `proven_count() == 0` (see
+> [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md)). v0.7.0 strengthens the
+> evidence with manual arguments, property/differential/statistical tests and
+> regression tests for AUD-001..AUD-008, and adds no new assets, contracts or
+> VM.
 
-This document records the protocol invariants that the v0.6.0 code is intended
+This document records the protocol invariants that the v0.7.0 code is intended
 to preserve, where each is enforced, the manual argument or assumption behind
 it, and the tests that exercise it. The proofs are reasoning, not a substitute
 for an independent audit. The Rust crates forbid `unsafe` code, and arithmetic
@@ -459,9 +464,14 @@ sync because v2 blocks are not valid v0.3+ blocks. Schema 1 is rejected.
 ## 3. Formal-tool status and counterexample hunting
 
 * **Kani / Prusti / Creusot:** Kani was not run because the tool was
-  unavailable in this environment; the other tools were not used either. No
-  bounded model-checking, deductive-verification or machine-checked claim is
-  made. The manual arguments above are reasoning, not proof.
+  unavailable in this environment; the other tools were not used either. The
+  v0.7.0 `FormalVerificationHarness` register (`crates/kostacon-audit`)
+  records FV-01..FV-04 as test-backed `HypothesisPassed` and FV-05..FV-08 as
+  Kani `NotRun` with committed inline `#[cfg(kani)]` harnesses. Prusti
+  non-applicability is documented in
+  [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md). No bounded
+  model-checking, deductive-verification or machine-checked claim is made.
+  The manual arguments above are reasoning, not proof.
 * **Proptest:** crypto properties are in
   `crates/kostacon-crypto/tests/properties.rs` and
   `hardening_properties.rs`; decoy properties in
@@ -491,13 +501,13 @@ sync because v2 blocks are not valid v0.3+ blocks. Schema 1 is rejected.
 
 ## 4. Invariant-to-test traceability
 
-`docs/TRACEABILITY.md` maps release requirements and the v0.6 delta to
+`docs/TRACEABILITY.md` maps release requirements and the v0.6/v0.7 deltas to
 modules, concrete test names and documentation sections. For the register
 above, test names are the ones used by `cargo test -- --list`; cfg-gated tests
 (`pouw`, `tor`, `tls`, `cover_traffic`) require the corresponding feature when
-not enabled by default. As of this release, INV-17 through INV-28 are the new
-IDs; INV-1 through INV-16 keep their numbers so earlier traceability rows
-remain meaningful.
+not enabled by default. INV-17 through INV-28 keep their v0.6 numbers; INV-29
+through INV-36 are the v0.7.0 additions. INV-1 through INV-16 keep their
+numbers so earlier traceability rows remain meaningful.
 
 ## 5. v0.6 verification update
 
@@ -534,5 +544,30 @@ Prusti/Creusot or other mechanized verification was performed. The v0.6
 evidence is manual proof sketches plus property, differential and statistical
 tests. Coverage, mutation and nightly fuzz-campaign results are CI artifacts,
 not values asserted by this document; the offline environment did not have
-the external cargo tools. A green v0.6 release gate requires those jobs and
-an external audit, neither of which is claimed here.
+the external cargo tools. A green v0.7.0 release gate requires those jobs; no
+external audit has been commissioned, and neither is claimed here.
+
+## 6. v0.7.0 verification update
+
+v0.7.0 changes no cryptographic construction or wire encoding. It adds eight
+internal-review fixes (AUD-001..AUD-008), bounded hardening in RPC/P2P/SPV,
+off-chain testnet operator services, and an honest audit/freeze gate. The new
+invariants are:
+
+| ID | Invariant | Primary enforcement | Evidence |
+|---|---|---|---|
+| INV-29 | RBF replacement capacity failure is atomic: the original transaction and old-to-new mapping are unchanged if a capacity eviction cannot make room. | `crates/kostacon-core/src/mempool.rs` (`replace` capacity planning before mutation) | `rbf_byte_capacity_eviction_failure_keeps_original_and_mapping` (`v7_mempool_hardening`) |
+| INV-30 | RBF replacement history (`replaced_by`) never exceeds `MAX_RBF_HISTORY = 1024` on insertion, snapshot, restore, SQLite load or file load; pruning is deterministic by old-txid order. | `mempool.rs` (`trim_rbf_history`/`snapshot`/`restore_snapshot_at`), `kostacon-storage` load path | `rbf_history_is_bounded_on_snapshot_restore_and_load`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` |
+| INV-31 | Mempool snapshots with an unknown `version` are rejected without mutating live state; JSON encoding of `replaced_by` is a lossless lowercase-hex string map within schema v4. | `mempool.rs` (`from_snapshot`, `replaced_by_hex`, `MEMPOOL_SNAPSHOT_VERSION`), `kostacon-storage` mempool meta save/load | `snapshot_version_is_enforced_on_load_restore_and_from_snapshot`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` |
+| INV-32 | RPC limits hold: batches reject >64 items and charge every item to the rate limiter; concurrent connections are capped at 64; request/TLS reads have absolute deadlines (HTTP 408); wallet-read/chain-info and secret/irreversible methods require mTLS when configured. | `crates/kostacon-rpc/src/lib.rs` (`MAX_BATCH_ITEMS`, `MAX_CONCURRENT_CONNECTIONS`, `REQUEST_DEADLINE`, `TLS_HANDSHAKE_DEADLINE`, `ADMIN_METHODS`) | `batch_items_are_capped_and_charged_against_the_rate_limit`; `mtls_is_required_for_admin_methods_only`; `jsonrpc_single_batch_and_errors`; `rate_limit_returns_429_with_retry_after_and_health_bypasses_it` |
+| INV-33 | P2P readers allocate from received bytes only and release large decoded buffers; `Version.listen_addr` is ≤128 bytes and syntax-validated without DNS; gossip accepts only IP literals and valid v3 `.onion` addresses; frame length 0 or >`MAX_FRAME_BYTES` is rejected. | `crates/kostacon-net/src/protocol.rs` (`FrameReader`, `validate_message`, `MAX_LISTEN_ADDR_BYTES`), `transport.rs` (`is_valid_peer_addr`, `is_valid_listen_addr`) | `frame_reader_never_preallocates_from_an_untrusted_length`; `frame_reader_releases_a_large_buffer_after_decoding`; `version_listen_addr_length_and_format_are_enforced`; `host_port_and_onion_validation`; `v7_net_properties` property suite |
+| INV-34 | SPV consults the verified-proof cache only after txid binding, header lookup and full Merkle branch/index/count verification; future header timestamps beyond drift and duplicate ring members are rejected. | `crates/kostacon-spv/src/lib.rs` (`verify_and_cache` ordering, timestamp predicate, duplicate-ring check) | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`; `spv_header_rejects_timestamp_beyond_future_drift_bound`; `spv_validation_rejects_duplicate_ring_outpoints_without_a_utxo_set` |
+| INV-35 | Testnet operator services enforce their trust boundary: faucet validates the address, persists per-address cooldown/hourly cap before sending, rolls back on send failure, fails closed on corrupt state and holds no keys; explorer is read-only and calls only allowlisted public RPCs with no wallet/balance reads; health exits non-zero on unhealthy/halted/protocol-mismatched targets; compiled-in seed/DNS defaults are reserved, not asserted live. | `crates/kostacon-testnet/src/{config,faucet,explorer,health,http}.rs`; `kostacond` testnet preset in `crates/kostacon-node/src/main.rs` | `kostacon-testnet` unit/HTTP tests (`cooldown_and_retry_after_are_exact`, `rate_limit_survives_restart`, `failed_send_rolls_back_the_reservation`, `corrupt_state_fails_closed`, `status_is_allowlisted_and_calls_only_public_methods`, `address_balance_is_explicitly_unsupported`, `halted_node_is_unhealthy_even_if_http_200`) and node preset tests |
+| INV-36 | Audit/freeze honesty: `AuditReport::unaudited_v070()` reports `NotCommissioned`/`UnauditedTestnet`, `is_audited_release() == false`, `proven_count() == 0`; an audited claim fails closed without a completed audit, report URL and fixed/tested serious findings; frozen protocol/wire/RPC/schema versions are pinned and changes require an explicit hard fork plus CHANGELOG entry. | `crates/kostacon-audit/src/lib.rs` (`AuditReport::assess`, `FormalVerificationHarness::validate`, `AuditScope::v070`); `docs/PROTOCOL_FREEZE.md` | `kostacon-audit` tests (`unaudited_default_is_never_reported_as_audited`, `open_critical_or_high_finding_blocks_the_audited_claim`, `fixed_high_finding_needs_a_regression_test`, `formal_register_is_complete_and_honest_about_not_run_proofs`, `scope_pins_frozen_versions_from_the_crates`) |
+
+**v0.7.0 non-claims.** The AUD-001..AUD-008 fixes are internal-review
+findings, not external-auditor findings. The property, differential and
+statistical suites sample inputs and do not prove unbounded claims. Kani,
+Prusti, cargo-fuzz, cargo-mutants and cargo-llvm-cov were unavailable offline;
+their CI workflows are defined but no local numeric result is claimed.
+

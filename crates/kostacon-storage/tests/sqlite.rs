@@ -1013,3 +1013,44 @@ fn tip_hash_meta_roundtrip_and_missing_db_is_empty() {
     assert_eq!(hex_decode_32(&hex_encode(&[7u8; 32])).unwrap(), [7u8; 32]);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history() {
+    use kostacon_core::mempool::{MempoolSnapshot, MAX_RBF_HISTORY, MEMPOOL_SNAPSHOT_VERSION};
+
+    let path = temp_db("mempool_version_history");
+    let store = SqliteStorage::open(&path).unwrap();
+
+    // A stored meta record with an unsupported version must not be loaded.
+    let wrong_version = MempoolSnapshot {
+        version: MEMPOOL_SNAPSHOT_VERSION + 1,
+        ..Default::default()
+    };
+    store.save_mempool_snapshot(&wrong_version).unwrap();
+    let err = store.load_mempool_snapshot().unwrap_err().to_string();
+    assert!(
+        err.contains("unsupported mempool snapshot version"),
+        "{err}"
+    );
+
+    // A current-version snapshot with oversized replacement history is
+    // bounded on load (schema v4 and the serialized format are unchanged).
+    let mut snapshot = MempoolSnapshot::default();
+    let total = MAX_RBF_HISTORY + 16;
+    for i in 0..total {
+        let mut old = [0u8; 32];
+        old[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let mut new = [0xCCu8; 32];
+        new[8..16].copy_from_slice(&(i as u64).to_be_bytes());
+        snapshot.replaced_by.insert(old, new);
+    }
+    store.save_mempool_snapshot(&snapshot).unwrap();
+    let loaded = store
+        .load_mempool_snapshot()
+        .unwrap()
+        .expect("saved mempool snapshot");
+    assert_eq!(loaded.version, MEMPOOL_SNAPSHOT_VERSION);
+    assert_eq!(loaded.replaced_by.len(), MAX_RBF_HISTORY);
+    drop(store);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

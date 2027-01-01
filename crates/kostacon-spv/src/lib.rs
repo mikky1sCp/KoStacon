@@ -74,10 +74,10 @@ use kostacon_core::encode::header_hash;
 use kostacon_core::error::CoreError;
 use kostacon_core::merkle::verify_merkle_branch;
 use kostacon_core::params::{
-    block_subsidy, fee_tier_threshold, BLOCK_VERSION, MAX_FEE_TIER, MAX_RING_SIZE, MAX_TX_INPUTS,
-    MAX_TX_OUTPUTS, MIN_RING_SIZE, P2P_PROTOCOL_VERSION, TX_VERSION,
+    block_subsidy, fee_tier_threshold, BLOCK_VERSION, MAX_FEE_TIER, MAX_FUTURE_DRIFT_SECS,
+    MAX_RING_SIZE, MAX_TX_INPUTS, MAX_TX_OUTPUTS, MIN_RING_SIZE, P2P_PROTOCOL_VERSION, TX_VERSION,
 };
-use kostacon_core::types::{Block, BlockHeader, Hash32, Transaction, TxProof};
+use kostacon_core::types::{Block, BlockHeader, Hash32, OutPoint, Transaction, TxProof};
 use kostacon_core::validation::{validate_coinbase, validate_genesis};
 use kostacon_crypto::batch::{verify_range_batch, RangeBatchItem};
 use kostacon_crypto::hash::{decompress_non_identity, hex_encode};
@@ -89,7 +89,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// User agent advertised by the SPV client in the P2P `Version` handshake.
 pub const SPV_AGENT: &str = concat!("kostacon-spv/", env!("CARGO_PKG_VERSION"));
@@ -140,6 +140,13 @@ pub struct HeadersSyncReport {
 /// [`CoreError::Network`].
 fn net_err(msg: impl Into<String>) -> CoreError {
     CoreError::Network(msg.into())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Header-only SPV client connected to a single full-node peer over TCP.
@@ -398,6 +405,11 @@ impl SPVClient {
 
     /// Validate `header` as the direct child of the current accepted tip.
     fn validate_next_header(&self, header: &BlockHeader) -> Result<(), CoreError> {
+        self.validate_next_header_at(header, unix_now())
+    }
+
+    /// Timestamp bound variant with an explicit `now` for deterministic tests.
+    fn validate_next_header_at(&self, header: &BlockHeader, now: u64) -> Result<(), CoreError> {
         let expected_height = self.headers.len() as u64;
         if header.version != BLOCK_VERSION {
             return Err(CoreError::Consensus(format!(
@@ -427,6 +439,12 @@ impl SPVClient {
         if header.timestamp < parent.timestamp {
             return Err(CoreError::Consensus(format!(
                 "SPV header at height {}: timestamp older than parent",
+                header.height
+            )));
+        }
+        if header.timestamp > now.saturating_add(MAX_FUTURE_DRIFT_SECS) {
+            return Err(CoreError::Consensus(format!(
+                "SPV header at height {}: timestamp too far in the future",
                 header.height
             )));
         }
@@ -492,14 +510,6 @@ impl SPVClient {
 
     /// Verify a proof received out-of-band against the accepted header chain.
     pub fn verify_tx_proof(&mut self, txid: &Hash32, proof: &TxProof) -> Result<(), CoreError> {
-        // v0.6.0: cached verification. Re-verify if the proof claims a
-        // different height than the one already accepted.
-        if self.verified_proofs.get(txid)
-            == Some(&(proof.block_height, proof.block_hash, proof.merkle_root))
-            && proof.tx.txid() == *txid
-        {
-            return Ok(());
-        }
         let actual_txid = proof.tx.txid();
         if actual_txid != *txid {
             return Err(CoreError::InvalidTransaction(format!(
@@ -545,6 +555,17 @@ impl SPVClient {
                 proof.tx_count,
                 hex_encode(&header.merkle_root)
             )));
+        }
+        // Cached verification is consulted only after the txid, accepted
+        // header binding and Merkle branch (including leaf index, tx count and
+        // branch length) have been checked. A cache hit therefore never
+        // bypasses structural or Merkle verification; it only avoids repeating
+        // the expensive transaction range-proof validation for the identical
+        // verified proof tuple.
+        if self.verified_proofs.get(txid)
+            == Some(&(proof.block_height, proof.block_hash, proof.merkle_root))
+        {
+            return Ok(());
         }
         validate_spv_transaction(&proof.tx, proof.block_height)?;
         self.verified_proofs.insert(
@@ -778,6 +799,15 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
                 "SPV tx: input {idx}: ring size {ring_len} outside {MIN_RING_SIZE}..={MAX_RING_SIZE}"
             )));
         }
+        let mut seen_outpoints: std::collections::HashSet<&OutPoint> =
+            std::collections::HashSet::new();
+        for (member_idx, op) in input.ring.iter().enumerate() {
+            if !seen_outpoints.insert(op) {
+                return Err(CoreError::InvalidTransaction(format!(
+                    "SPV tx: input {idx}: duplicate ring member at position {member_idx}"
+                )));
+            }
+        }
         decompress_non_identity(&input.key_image).map_err(|_| {
             CoreError::InvalidTransaction(format!("SPV tx: input {idx}: invalid key image"))
         })?;
@@ -797,4 +827,85 @@ pub fn validate_spv_transaction(tx: &Transaction, height: u64) -> Result<(), Cor
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kostacon_core::consensus::Sha256Pow;
+    use std::net::{TcpListener, TcpStream};
+
+    fn client_with_parent(parent: BlockHeader, parent_hash: Hash32) -> SPVClient {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        SPVClient {
+            engine: Arc::new(Sha256Pow),
+            stream,
+            chain_id: parent_hash,
+            headers: vec![parent],
+            hashes: vec![parent_hash],
+            peer_height: 0,
+            peer_agent: String::new(),
+            verified_proofs: std::collections::HashMap::new(),
+        }
+    }
+
+    fn parent_header() -> BlockHeader {
+        BlockHeader {
+            version: BLOCK_VERSION,
+            height: 0,
+            prev_hash: [0u8; 32],
+            merkle_root: [0x11; 32],
+            timestamp: 1_767_225_600,
+            difficulty_bits: 0,
+            nonce: 0,
+            pouw_root: [0u8; 32],
+        }
+    }
+
+    fn next_header(parent: &BlockHeader, parent_hash: Hash32, timestamp: u64) -> BlockHeader {
+        BlockHeader {
+            version: BLOCK_VERSION,
+            height: parent.height + 1,
+            prev_hash: parent_hash,
+            merkle_root: [0x22; 32],
+            timestamp,
+            difficulty_bits: 0,
+            nonce: 0,
+            pouw_root: [0u8; 32],
+        }
+    }
+
+    #[test]
+    fn spv_header_rejects_timestamp_beyond_future_drift_bound() {
+        let parent = parent_header();
+        let parent_hash = header_hash(&parent);
+        let client = client_with_parent(parent.clone(), parent_hash);
+        let now = parent.timestamp + 10_000;
+        let mut header = next_header(&parent, parent_hash, now + MAX_FUTURE_DRIFT_SECS + 1);
+        let err = client
+            .validate_next_header_at(&header, now)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("future"), "{err}");
+
+        // Exactly at the drift bound is not a timestamp failure; the synthetic
+        // header proceeds to the difficulty check and fails there instead.
+        header.timestamp = now + MAX_FUTURE_DRIFT_SECS;
+        let err = client
+            .validate_next_header_at(&header, now)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("future"), "{err}");
+
+        // Older-than-parent timestamps remain rejected.
+        header.timestamp = parent.timestamp - 1;
+        let err = client
+            .validate_next_header_at(&header, now)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("older than parent"), "{err}");
+    }
 }

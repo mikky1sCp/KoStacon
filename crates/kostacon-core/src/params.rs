@@ -16,11 +16,11 @@ pub const TX_VERSION: u8 = 3;
 /// and carries the PoUW result commitment `pouw_root`).
 pub const BLOCK_VERSION: u32 = 3;
 /// Human-readable protocol version reported by RPC/diagnostics.
-/// v0.6.0 keeps the v0.3.0 wire/transaction/block formats (`TX_VERSION = 3`,
-/// `BLOCK_VERSION = 3`, `P2P_PROTOCOL_VERSION = 3`) so v0.5.0 nodes remain
-/// wire-compatible; the release deepens policy, storage (schema 4) and RPC
-/// (API v4 with v3 compatibility) rather than changing consensus encodings.
-pub const PROTOCOL_VERSION: &str = "0.6.0";
+/// v0.7.0 is an audit-and-stabilization release: wire, transaction and block
+/// encodings stay at their v0.3.0 values (`TX_VERSION = 3`, `BLOCK_VERSION = 3`,
+/// `P2P_PROTOCOL_VERSION = 3`), storage remains schema 4 and RPC API remains v4
+/// (accepting v3). Only the human-readable protocol identity advances.
+pub const PROTOCOL_VERSION: &str = "0.7.0";
 
 /// Number of confirmations before a coinbase output can be spent.
 /// v0.3.0 raises this from 5 to 10 and reuses the value as the minimum age of

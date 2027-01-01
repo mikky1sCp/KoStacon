@@ -5,12 +5,12 @@ Usage:
     python scripts/check_coverage.py lcov.info
 
 Thresholds (percent):
-    global  line >= 90, branch >= 85, function >= 95
-    crypto  line >= 95, branch >= 90
+    global  line >= 92, branch >= 88, function >= 96
+    crypto  line >= 96, branch >= 92
 
 The crypto threshold applies to the `kostacon-crypto` crate. Function coverage
 is enforced globally; the crypto line/branch gates are stricter as required by
-the v0.4.0 acceptance criteria. The script writes a Markdown table to
+the v0.7.0 acceptance criteria. The script writes a Markdown table to
 GITHUB_STEP_SUMMARY when that environment variable is present.
 """
 
@@ -170,11 +170,11 @@ def render(rows: list[tuple[str, Counts]], crypto: Counts) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("lcov", type=Path)
-    parser.add_argument("--global-line", type=float, default=90.0)
-    parser.add_argument("--global-branch", type=float, default=85.0)
-    parser.add_argument("--global-function", type=float, default=95.0)
-    parser.add_argument("--crypto-line", type=float, default=95.0)
-    parser.add_argument("--crypto-branch", type=float, default=90.0)
+    parser.add_argument("--global-line", type=float, default=92.0)
+    parser.add_argument("--global-branch", type=float, default=88.0)
+    parser.add_argument("--global-function", type=float, default=96.0)
+    parser.add_argument("--crypto-line", type=float, default=96.0)
+    parser.add_argument("--crypto-branch", type=float, default=92.0)
     args = parser.parse_args()
 
     if not args.lcov.exists():

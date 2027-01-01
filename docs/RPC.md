@@ -1,19 +1,32 @@
-# KoStacon JSON-RPC API v4 (v0.6.0)
+# KoStacon JSON-RPC API v4 (v0.7.0)
 
 KoStacon exposes a dependency-free HTTP/1.1 + JSON-RPC 2.0 server (optionally
-TLS via rustls). API version **4** is current in v0.6.0 and is additive over v3:
+TLS via rustls). API version **4** is current in v0.7.0 and is additive over v3:
 the server also accepts requests declaring API version **3**
 (`SUPPORTED_API_VERSIONS = [4, 3]`), with the same methods and request/response
 shapes. Requests that omit the version are treated as v4. All v0.3.0–v0.5.x
 methods, request forms and response shapes below remain valid. Requests
 declaring v1/v2 are rejected; see §3 and [`docs/MIGRATION.md`](MIGRATION.md).
 
-v0.6.0 adds the watch-only wallet surface (`createwatchwallet`,
+v0.6.0 added the v4 watch-only wallet surface (`createwatchwallet`,
 `watchonlyaddaddress`, `watchonlyoutputs`, `watchonlybalance`,
 `watchonlysend`) and peer reputation methods (`getpeerscores`, `banpeer`); see
-§5.3.2. The v0.5.0 UX methods (`contacts_*`, `backup_export`, `backup_import`,
-`seed_export`) remain available, as does the rest of the v3 surface. v0.6.0
-remains testnet-only and has not undergone an external audit.
+§5.3.2. These are carried unchanged in v0.7.0. The v0.5.0 UX methods
+(`contacts_*`, `backup_export`, `backup_import`, `seed_export`) remain
+available, as does the rest of the v3 surface.
+
+v0.7.0 is the Audit & Stabilization Release and keeps API v4 unchanged (no
+method, request shape or error code removed). It hardens the transport and
+dispatch (AUD-005): JSON-RPC batches are capped at `MAX_BATCH_ITEMS = 64` and
+every item is charged to the per-IP rate limiter; concurrent connections are
+capped at `MAX_CONCURRENT_CONNECTIONS = 64`; request and TLS-handshake reads
+have absolute deadlines (an over-deadline HTTP request receives HTTP 408); and
+wallet-read/chain-info methods (`getinfo`, `getblockchaininfo`, `getbalance`,
+`getwalletinfo`, `getwalletoutputs`, `gethistory`, `getsubaddresses`,
+`getaddresses`, `watchonlybalance`, `watchonlyoutputs`) join `ADMIN_METHODS`
+for mTLS gating when `require_mtls_for_admin` is enabled. v0.7.0 remains
+testnet-only and has **not** undergone an external audit; the protocol surface
+is frozen for v0.7.x ([PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md)).
 
 ## 1. Transport and endpoints
 
@@ -86,8 +99,11 @@ when it is smuggled into a batch; non-admin methods still work. Admin methods:
 | `restorewallet` | Replaces embedded wallet from mnemonic |
 | `resetfinalityhalt` | Clears the fail-closed safety halt |
 | `setringsize` | Changes wallet transaction policy |
-| `createwatchwallet` | Installs a view-key-only watch wallet from a view secret and address (v0.6.0) |
-| `banpeer` | Persists a peer ban and changes P2P admission policy (v0.6.0) |
+| `createwatchwallet` | Installs a view-key-only watch wallet from a view secret and address (v0.6.0 API v4) |
+| `banpeer` | Persists a peer ban and changes P2P admission policy (v0.6.0 API v4) |
+| `getinfo`, `getblockchaininfo` | Chain/operator information exposed to the wallet control plane (v0.7.0 AUD-005) |
+| `getbalance`, `getwalletinfo`, `getwalletoutputs`, `gethistory`, `getsubaddresses`, `getaddresses` | Wallet-read methods; gated when mTLS admin is configured (v0.7.0 AUD-005) |
+| `watchonlybalance`, `watchonlyoutputs` | Watch-only wallet reads; gated when mTLS admin is configured (v0.7.0 AUD-005) |
 
 The bearer token is not accepted in the URL/query string and is not logged.
 Secrets/passwords belong in request bodies over TLS, never in command-line
@@ -160,7 +176,7 @@ addresses or keys; wallet methods are owner surfaces.
 | `getpeers` | `[]` | `{count, peers: [PeerInfo...]}` |
 | `ping` | `[]` | `"pong"` |
 
-`getinfo` includes `version` (`"0.6.0"`), `protocol_version` `"0.6.0"`,
+`getinfo` includes `version` (`"0.7.0"`), `protocol_version` `"0.7.0"`,
 `api_version` 4, `p2p_protocol_version` 3, `chain_id`, `height`, `blocks`,
 `best_block_hash`,
 `tip_difficulty_bits`, `next_difficulty_bits`, `engine`, `engine_pouw`,
@@ -284,7 +300,7 @@ Wrong password/tamper yields `-32012`, invalid params `-32602`.
 Never log or persist a successful response. `seed_export` is in
 `ADMIN_METHODS` and receives the same optional mTLS gate as `getseed`.
 
-### 5.3.2 v0.6.0 additions (API v4)
+### 5.3.2 v0.7.0 additions (API v4)
 
 All additions are additive. `help` now returns `api_version: 4`,
 `p2p_protocol_version: 3` and a `v4_additions` array alongside the earlier
@@ -331,7 +347,7 @@ spending wallet or a hardware signer`. No transaction is created, admitted or
 relayed, and the normal spending wallet is never consulted. The call still
 fails before that point if the address is invalid (`-32602`) or no watch-only
 wallet exists (`-32012`). The refusal message suggests a hardware signer, but
-hardware-wallet support is **planned only** in v0.6.0: there is no
+hardware-wallet support is **planned only** in v0.7.0: there is no
 `HardwareSigner` implementation or device transport. See
 [`docs/HARDWARE_WALLET.md`](HARDWARE_WALLET.md).
 
@@ -384,7 +400,7 @@ difficulty. Restrict RPC access.
 | `getready` | `[]` | Readiness JSON (same body as `/ready`) |
 | `getmetrics` | `[]` | `{format:"prometheus_text", content:"..."}` |
 | `getdiagnostics` | `[]` | Agent/version, health, chain (height/tip/known blocks/side tips/halt), storage (schema `"4"`, expected schema, integrity, prunable side branches), mempool, network stats/peers, wallet encryption metadata, privacy counters |
-| `getnetworkinfo` | `[]` | Network stats, Dandelion config/epoch/counters, eclipse limits, transport, `p2p_protocol_version`, privacy (including `decoy_selection` and `cover_traffic` counters), peers. v0.6.0 network stats add `rate_limited_messages`, `peer_bans` and `banned_connections_rejected` |
+| `getnetworkinfo` | `[]` | Network stats, Dandelion config/epoch/counters, eclipse limits, transport, `p2p_protocol_version`, privacy (including `decoy_selection` and `cover_traffic` counters), peers. v0.7.0 network stats add `rate_limited_messages`, `peer_bans` and `banned_connections_rejected` |
 | `getfinalityhalt` | `[]` | `{halted, finality_halt, record}`; also present in health/getinfo/diagnostics |
 | `help` | `[]` | Method lists and API/protocol versions (`api_version: 4`, `p2p_protocol_version: 3`, including a `v4_additions` array) |
 
@@ -396,9 +412,9 @@ difficulty. Restrict RPC access.
 {
   "status": "ok",
   "healthy": true,
-  "agent": "kostacond/0.6.0",
-  "version": "0.6.0",
-  "protocol_version": "0.6.0",
+  "agent": "kostacond/0.7.0",
+  "version": "0.7.0",
+  "protocol_version": "0.7.0",
   "api_version": 4,
   "height": 20,
   "engine": "sha256-pow-v3-lwma",

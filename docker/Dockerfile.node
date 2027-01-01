@@ -1,6 +1,6 @@
 # KoStacon node image (testnet only).
 # Build from the repository root:
-#   docker build -f docker/Dockerfile.node -t kostacon/kostacon-node:0.5.1 .
+#   docker build -f docker/Dockerfile.node -t kostacon/kostacon-node:0.7.0 .
 #
 # The image runs the native Rust daemon `kostacond` as an unprivileged user.
 # It does not run a wallet GUI and does not expose any host filesystem except

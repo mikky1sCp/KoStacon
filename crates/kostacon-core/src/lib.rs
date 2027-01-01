@@ -11,6 +11,7 @@
 //! * `kostacon-node` — binary wiring all components together.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)] // `cfg(kani)` is supplied by `cargo kani`.
 
 pub mod builder;
 pub mod consensus;
@@ -23,6 +24,41 @@ pub mod state;
 pub mod storage;
 pub mod types;
 pub mod validation;
+
+/// Kani harnesses for bounded consensus arithmetic. Full block validation,
+/// UTXO/key-image state transitions and curve equations are outside the Kani
+/// model used for v0.7.0; see docs/FORMAL_VERIFICATION.md.
+#[cfg(kani)]
+mod formal_verification {
+    use super::params::{
+        block_subsidy, fee_tier_for_fee, fee_tier_threshold, INITIAL_SUBSIDY, MAX_FEE_TIER, MIN_FEE,
+    };
+
+    #[kani::proof]
+    fn proof_block_subsidy_bounded() {
+        let height: u64 = kani::any();
+        let subsidy = block_subsidy(height);
+        assert!(subsidy <= INITIAL_SUBSIDY);
+        if height >= 64u64.saturating_mul(100_000) {
+            assert_eq!(subsidy, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_fee_tier_bounds() {
+        let fee: u64 = kani::any();
+        let tier = fee_tier_for_fee(fee);
+        assert!(tier <= MAX_FEE_TIER);
+        if fee >= MIN_FEE {
+            let threshold = fee_tier_threshold(tier).unwrap();
+            assert!(fee >= threshold);
+        }
+        if tier < MAX_FEE_TIER {
+            let next = fee_tier_threshold(tier + 1).unwrap();
+            assert!(fee < next);
+        }
+    }
+}
 
 pub use error::CoreError;
 pub use mempool::{Mempool, MempoolConfig, MempoolEntryInfo};

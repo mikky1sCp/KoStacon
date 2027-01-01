@@ -1,4 +1,13 @@
-# Fuzzing KoStacon v0.6.0
+# Fuzzing KoStacon v0.7.0
+
+> **v0.7.0 (Audit & Stabilization) note.** No new fuzz target was added for
+> v0.7.0; the eight targets below (including `batch`) are carried forward. The
+> v0.7.0 P2P framing/listen-address/gossip hardening (AUD-006/AUD-007) is
+> covered by the `frame` target plus the checked-in regression/property tests
+> (`frame_bound_probe`, `v7_net_properties`). The nightly workflow now runs
+> each target for **4 hours (14,400 s)** with ≥1,000 generated inputs per
+> target. `cargo-fuzz` was not installed in the offline preparation
+> environment, so **no campaign result is claimed here**.
 
 The offline test suite does not depend on `cargo-fuzz`, `libfuzzer-sys` or
 `arbitrary` (those crates are not in the offline registry used by this
@@ -75,30 +84,32 @@ The v0.4.0 nightly workflow adds four parser targets to the three above:
 | `block_json` | Block JSON, header/merkle hashes, txids |
 | `frame` | P2P length-prefixed frame reader, cap checks, JSON message decode |
 | `rpc` | JSON-RPC method/params through the real `NodeRpcBackend` in a temp datadir |
-| `storage` | Block JSON through SQLite schema-v3 `save_block`/load/integrity |
+| `storage` | Block JSON through SQLite schema-v4 `save_block`/load/integrity |
 | `spv` | SPV `validate_spv_transaction` and transaction hashing |
 | `onion` | `.onion`/host:port syntax helpers (no DNS resolution) |
-| `batch` (v0.6.0) | Decodes up to 32 (commitment, Bulletproof) pairs and asserts batch accept/reject equals the AND of independent verification; seed at `fuzz/corpus/batch/valid.json` |
+| `batch` (v0.6.0, carried forward) | Decodes up to 32 (commitment, Bulletproof) pairs and asserts batch accept/reject equals the AND of independent verification; seed at `fuzz/corpus/batch/valid.json` |
 
-The v0.6.0 RPC target surface adds `createwatchwallet`, `watchonlyaddaddress`,
+The v0.6.0 API v4 RPC surface adds `createwatchwallet`, `watchonlyaddaddress`,
 `watchonlyoutputs`, `watchonlybalance`, `watchonlysend`, `getpeerscores` and
-`banpeer`; `scripts/generate_fuzz_corpus.py` generates seeds for them.
+`banpeer`; `scripts/generate_fuzz_corpus.py` generates seeds for them. v0.7.0
+hardens RPC batches/connections/deadlines and admin gating, covered by the
+`kostacon-rpc` unit tests rather than a new per-limit fuzz target.
 
 `scripts/generate_fuzz_corpus.py --count 1000` expands the checked-in seeds to
 1,000 deterministic inputs per target. `.github/workflows/nightly.yml` runs
-each target for 3,600 seconds with `-rss_limit_mb=4096 -timeout=30`; a crash,
-panic, OOM or timeout fails the job and uploads the artifact/corpus. The
-generated corpus is a CI artifact and is not committed (it is roughly 100 MB
-for all seven targets).
+each target for 14,400 seconds (4 hours) with `-rss_limit_mb=4096 -timeout=30`;
+a crash, panic, OOM or timeout fails the job and uploads the artifact/corpus.
+The generated corpus is a CI artifact and is not committed (it is roughly
+100 MB for all eight targets).
 
 ```bash
 python3 scripts/generate_fuzz_corpus.py --count 1000
 cd fuzz
-cargo fuzz run rpc generated_corpus/rpc -- -max_total_time=3600 -rss_limit_mb=4096 -timeout=30
+cargo fuzz run rpc generated_corpus/rpc -- -max_total_time=14400 -rss_limit_mb=4096 -timeout=30
 ```
 
 The offline preparation environment did not have `cargo-fuzz` or network
-access, so the one-hour campaign result is **not claimed here**. The
+access, so the four-hour campaign result is **not claimed here**. The
 deterministic replay/mutation suite remains the offline smoke test.
 
 ## Optional coverage-guided cargo-fuzz targets

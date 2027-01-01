@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/mikky1sCp/KoStacon/main/install.sh | sh
-#   sh install.sh --version 0.6.0 --bin-dir "$HOME/.local/bin"
+#   sh install.sh --version 0.7.0 --bin-dir "$HOME/.local/bin"
 #
 # The script downloads the release archive for this OS/architecture from GitHub
 # Releases, verifies its SHA-256 checksum against the published SHA256SUMS,
@@ -14,7 +14,7 @@
 set -eu
 
 REPO="mikky1sCp/KoStacon"
-VERSION="${KOSTACON_VERSION:-0.6.0}"
+VERSION="${KOSTACON_VERSION:-0.7.0}"
 BIN_DIR="${KOSTACON_INSTALL_DIR:-$HOME/.local/bin}"
 BASE_URL="${KOSTACON_BASE_URL:-https://github.com/$REPO/releases/download}"
 NO_MODIFY_PATH="${KOSTACON_NO_MODIFY_PATH:-0}"
@@ -25,7 +25,7 @@ usage() {
 Install KoStacon prebuilt binaries (testnet only).
 
 Options:
-  --version <v>    Release version without or with leading v (default: 0.6.0)
+  --version <v>    Release version without or with leading v (default: 0.7.0)
   --bin-dir <dir>  Install directory (default: ~/.local/bin)
   --base-url <u>   Override release download base URL (default: GitHub Releases)
   --dry-run        Print the detected target and URLs without installing
@@ -235,7 +235,7 @@ fi
 
 mkdir -p "$BIN_DIR"
 installed=""
-for name in kostacond kostacon-node kostacon-wallet-cli kostacon-wallet-tui kostacon-wallet-gui kostacon-devnet kostacon-doctor; do
+for name in kostacond kostacon-node kostacon-wallet-cli kostacon-wallet-tui kostacon-wallet-gui kostacon-devnet kostacon-doctor kostacon-faucet kostacon-explorer kostacon-testnet-health; do
     if [ -f "$SRC_DIR/$name" ]; then
         cp "$SRC_DIR/$name" "$BIN_DIR/$name"
         chmod 755 "$BIN_DIR/$name"

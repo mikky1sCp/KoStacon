@@ -1,9 +1,13 @@
-# KoStacon v0.6.0 — Protocol Specification
+# KoStacon v0.7.0 — Protocol Specification
 
-Status: **v0.6.0 testnet release ("Protocol Depth & Hardening Release")**, for a
+Status: **v0.7.0 testnet release ("Audit & Stabilization Release")**, for a
 development/test network only. This document describes what the code implements
-as of v0.6.0. It is not an independent security audit and does not claim
-compatibility with Monero, Pearl or any other chain.
+as of v0.7.0: v0.6.0 wire/policy features are carried forward unchanged, and
+v0.7.0 adds internal-review fixes, audit/freeze/process documents and testnet
+operator software. It is **not** an independent security audit (no external
+audit has been commissioned) and does not claim compatibility with Monero,
+Pearl or any other chain. The protocol surface is frozen for v0.7.x; see
+[PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md).
 
 ## 1. Conventions
 
@@ -21,18 +25,18 @@ compatibility with Monero, Pearl or any other chain.
   little-endian unless stated otherwise; P2P frame lengths are big-endian.
 * "v0.2.0" and "v0.3.0" refer to incompatible protocol/storage eras. v0.3.0
   artifacts are identified by version 3 fields and `/v3` chain hash domains.
-  v0.6.0 keeps those transaction, block and P2P wire formats (version 3) while
-  the human protocol version is `0.6.0`; see §13.
+  v0.7.0 keeps those transaction, block and P2P wire formats (version 3) while
+  the human protocol version is `0.7.0`; see §13.
 
 ## 2. Parameters
 
-| Parameter | Value in v0.6.0 | Notes |
+| Parameter | Value in v0.7.0 | Notes |
 |-----------|-----------------|-------|
 | Curve / group | Ristretto255 | `curve25519-dalek 4.1.3` |
 | Atomic units per KST | `10^8` | Display only |
 | Transaction version | `3` | `TX_VERSION`; unchanged from v0.3.0–v0.5.x |
 | Block header version | `3` | `BLOCK_VERSION` |
-| Protocol version (human) | `"0.6.0"` | `PROTOCOL_VERSION`; wire-compatible with v0.5.x |
+| Protocol version (human) | `"0.7.0"` | `PROTOCOL_VERSION`; wire-compatible with v0.5.x |
 | P2P wire version | `3` | `P2P_PROTOCOL_VERSION`; v2 peers are rejected |
 | RPC API version | `4` | `RPC_API_VERSION`; `SUPPORTED_API_VERSIONS = [4, 3]` |
 | Storage schema | `"4"` | `SCHEMA_VERSION` |
@@ -97,7 +101,7 @@ plaintext amount, sender or recipient field. `fee_commitment` and
 coinbases. A coinbase carries `coinbase_height`, exactly one output, and a
 `coinbase_proof`.
 
-v0.6.0 does not add a transaction version or any transaction field. The ring
+v0.7.0 does not add a transaction version or any transaction field. The ring
 size is not a separate field: it is the length of each input's `ring` vector,
 so a wallet may choose any consensus-valid size (8..=32) without a format
 change. Transaction version 3 and all encodings above are carried forward from
@@ -148,7 +152,7 @@ regular) is stored with `unlock_height = inclusion_height + 10`.
 Vec<[u8;32]>, merkle_root }` is an SPV inclusion proof for one confirmed
 transaction. It is sent only in response to `GetTxProof { txid }` and is
 checked against the client's accepted header at `block_height`.
-The `TxProof` format is unchanged in v0.6.0. SPV clients now also verify the
+The `TxProof` format is unchanged in v0.7.0. SPV clients now also verify the
 output and fee Bulletproofs and the Pedersen commitment balance equation
 (§10); the proof gains no new field.
 
@@ -249,7 +253,7 @@ linkable. The wallet's fresh commitment `delta` must be non-zero in practice so
 
 The implementation has been manually checked against the published CLSAG
 equations and exercised by property tests but has **not** been independently
-audited. The single-proof verifier is unchanged in v0.6.0; a parallel batch
+audited. The single-proof verifier is unchanged in v0.7.0; a parallel batch
 fan-out (§4.9) invokes this same verifier once per proof. It is **not**
 randomized algebraic batching.
 
@@ -273,10 +277,11 @@ canonical scalars/points, the linear relation for `t_hat`, the binding of
 `A`/`S`/`T1`/`T2`, and the inner-product argument. A proof is bound to the
 commitment and transcript; a proof for a different commitment, value or
 tampered byte fails. The suite uses property tests over random 64-bit values
-and shifted/tampered commitments. It is not externally audited. v0.6.0 adds
-parallel batch verification of independent proofs (§4.9), but there is still no
-proof aggregation, range-proof aggregation or multi-scalar batching; each proof
-remains a 672-byte single-value proof and the transaction format is unchanged.
+and shifted/tampered commitments. It is not externally audited. v0.6.0 added
+parallel batch verification of independent proofs (§4.9), carried unchanged
+through v0.7.0; there is still no proof aggregation, range-proof aggregation or
+multi-scalar batching; each proof remains a 672-byte single-value proof and
+the transaction format is unchanged.
 
 ### 4.5 Fee proof
 
@@ -322,10 +327,10 @@ wallet derivation) remain `/v2` and are intentionally unchanged since v0.2.0 so
 v0.2.0 BIP39 phrases restore to the same addresses; the changed transaction
 and block versions prevent old chain artifacts entering a v0.3.0 chain. Merkle
 domains and the H generator remain `/v1`. This split is deliberate and must be
-kept in mind when reviewing "v3" claims. v0.6.0 does not change any of these
+kept in mind when reviewing "v3" claims. v0.7.0 does not change any of these
 domains or the embedded genesis.
 
-### 4.9 Parallel batch verification (v0.6.0)
+### 4.9 Parallel batch verification (v0.7.0)
 
 `kostacon-crypto/src/batch.rs` adds `BatchVerifier`, `ClsagBatchVerifier`,
 `RangeBatchVerifier`, `verify_clsag_batch`, `verify_range_batch`, and the
@@ -394,7 +399,7 @@ that each ring member exist, be unlocked at the inclusion height and be unique
 within the input, and that the ring size is in `8..=32`. A member's age, gamma
 weight or temporal window is a wallet-side privacy choice (§12.4).
 
-### 5.1 Mempool policy and persistence (v0.6.0)
+### 5.1 Mempool policy and persistence (v0.7.0)
 
 Mempool rules live in `kostacon-core/src/mempool.rs` and are **node policy, not
 consensus**: a miner may include any independently valid transaction. Default
@@ -610,7 +615,7 @@ Each frame is a 4-byte big-endian payload length followed by UTF-8 JSON. Length
 0, length > 64 MiB, unknown message types and malformed JSON are rejected before
 dispatch. Handshake messages carry `protocol = 3`, `chain_id` (genesis hash),
 height/tip, listen address and agent string; mismatched protocol or chain id
-disconnects. `PROTOCOL_VERSION` is the human string `"0.6.0"`, but the numeric
+disconnects. `PROTOCOL_VERSION` is the human string `"0.7.0"`, but the numeric
 `protocol` field remains 3 and the handshake checks protocol and chain id, not
 the human version string; v0.5.x peers therefore remain wire-compatible. Peer
 connection caps and per-IP outbound caps apply before handshake completion.
@@ -626,7 +631,7 @@ Messages:
 | `NewBlock{block}` | both | Announce new block |
 | `StemTx{tx,hops}` | relay | Dandelion++ stem |
 | `FluffTx{tx}` | relay | Diffusion |
-| `NewTx{tx}` | accepted input alias | Legacy fluff alias; never emitted by v0.6.0 |
+| `NewTx{tx}` | accepted input alias | Legacy fluff alias; never emitted by v0.7.0 |
 | `GetTxProof{txid}` / `TxProof{proof: Option<TxProof>}` | SPV | Inclusion proof |
 | `GetPeers` / `Peers{addrs}` | both | Peer discovery |
 | `Ping{nonce}` / `Pong{nonce}` | both | Liveness |
@@ -637,7 +642,7 @@ difficulty, timestamp and Merkle root before any body request. The node serves
 unknown/mempool-only txids. `GetTxProof` exposes the transaction and branch to
 the requesting peer; SPV privacy limits are in `docs/THREAT_MODEL.md`.
 
-### 8.1 Peer reputation, bans and P2P rate limiting (v0.6.0)
+### 8.1 Peer reputation, bans and P2P rate limiting (v0.7.0)
 
 `kostacon-net/src/scoring.rs` adds a per-address `PeerScoring` table. A newly
 seen address starts at 100, the score is capped at 200, a valid protocol
@@ -678,7 +683,7 @@ correlation of traffic volumes remains out of scope.
 `SPVClient` (`kostacon-spv/src/lib.rs`) stores accepted headers only. It
 validates the genesis under the engine, handshakes with a full node, requests
 headers in batches, and checks each new header as described in §6/§4 and the
-structural header rules. v0.6.0 pipelines header requests: while the current
+structural header rules. v0.7.0 pipelines header requests: while the current
 batch is being validated the next `GetHeaders` request is already on the wire
 when the peer's advertised height covers it, hiding one round trip per batch;
 TCP's ordered responses keep request/response association unambiguous. It
@@ -715,9 +720,12 @@ full nodes.
 ## 11. Storage schema v4
 
 SQLite (`journal_mode=WAL`, foreign keys on, synchronous normal). Schema 4 is
-additive over schema 3: the chain tables are unchanged and v0.6.0 adds the
-`mempool`, `peer_scores` and `schema_migrations` tables
-(`crates/kostacon-storage/src/lib.rs`, `SCHEMA_VERSION = "4"`).
+additive over schema 3: the chain tables are unchanged and v0.6.0 introduced
+the `mempool`, `peer_scores` and `schema_migrations` tables
+(`crates/kostacon-storage/src/lib.rs`, `SCHEMA_VERSION = "4"`), unchanged in
+v0.7.0. v0.7.0 hardens the schema-4 persistence paths (mempool snapshot
+version rejection, bounded RBF history and JSON-safe RBF map encoding) without
+changing the schema version or table layout.
 
 Chain tables (unchanged from schema 3):
 
@@ -732,7 +740,7 @@ Chain tables (unchanged from schema 3):
 * `finality_halt(id CHECK id=1, reason, block_hash, height, detected_at)`
 * `meta(key TEXT PK, value)`
 
-v0.6.0 additions:
+v0.6.0 schema-4 additions (unchanged in v0.7.0):
 
 | Table | Columns | Purpose |
 |-------|---------|---------|
@@ -798,7 +806,8 @@ phrase always reproduces them); `restore_height` skips blocks below the stated
 birth height when scanning. With no passphrase, restoration is deterministic
 for the same phrase. The restore height is persisted in the wallet payload.
 
-v0.6.0 adds one-time subaddress helpers: `Wallet::allocate_one_time_subaddress`
+v0.6.0 added one-time subaddress helpers, unchanged in v0.7.0:
+`Wallet::allocate_one_time_subaddress`
 returns and allocates the next index at or above 1, `one_time_subaddress_at`
 resolves an already allocated index, and `is_one_time_subaddress` reports index
 membership. Each index has its own independently derived view and spend key
@@ -818,7 +827,7 @@ re-encrypted with Argon2id by the node. Plaintext v3 is allowed only through
 the library `save` path and the daemon's explicit `--no-encryption`; it emits a
 warning. v1 files are rejected with migration instructions. Saving writes the
 file directly (no atomic rename yet), so a crash during save can corrupt it;
-the BIP39 phrase is the recovery root. v0.6.0 does not change the wallet file
+the BIP39 phrase is the recovery root. v0.7.0 does not change the wallet file
 format; v0.5.x v3 wallet files open unchanged.
 
 ### 12.3 Scanning, balance, history, exports
@@ -837,7 +846,7 @@ after proving the node wallet password (constant-time comparison) or, for
 plaintext dev wallets, the explicit `SHOW_SEED` confirmation; it is an admin
 method.
 
-v0.6.0 adds `scan_blocks_parallel` (contiguous chunks scanned across
+v0.6.0 added `scan_blocks_parallel` (contiguous chunks scanned across
 `std::thread::scope` workers and merged in block order), `WalletScanState` with
 `scan_incremental`/`scan_incremental_parallel` (only blocks above
 `last_height`, de-duplicated by outpoint), and a per-scan cache of derived
@@ -894,17 +903,27 @@ consensus and no random draw is persisted.
 RPC API v4 (current) exposes chain, mempool, wallet, diagnostic, finality,
 network, watch-only and peer-management methods. Requests declaring API version
 3 are also accepted (`SUPPORTED_API_VERSIONS = [4, 3]`). See
-[`docs/RPC.md`](RPC.md) for exact parameters and shapes. New in v0.6.0:
-`createwatchwallet`, `watchonlyaddaddress`, `watchonlyoutputs`,
-`watchonlybalance`, `watchonlysend`, `getpeerscores` and `banpeer`. Methods that
-touch secrets or irreversible state are in `ADMIN_METHODS`: `exportwallet`,
-`importwallet`, `getseed`, `resetfinalityhalt`, `encryptwallet`, `restorewallet`,
-`setringsize`, `createwatchwallet` and `banpeer`. Chain methods never return
-plaintext amounts, addresses or keys; `/metrics` has no balance/address/key
-series. RBF is exercised through ordinary `sendrawtransaction` admission, not a
-separate RPC method.
+[`docs/RPC.md`](RPC.md) for exact parameters and shapes. New in v0.6.0 (API v4,
+unchanged in v0.7.0): `createwatchwallet`, `watchonlyaddaddress`,
+`watchonlyoutputs`, `watchonlybalance`, `watchonlysend`, `getpeerscores` and
+`banpeer`. Methods that touch secrets or irreversible state are in
+`ADMIN_METHODS`: `exportwallet`, `importwallet`, `getseed`,
+`resetfinalityhalt`, `encryptwallet`, `restorewallet`, `setringsize`,
+`createwatchwallet`, `banpeer` and, as of the v0.7.0 RPC hardening fix
+(AUD-005), the wallet-read/chain-info methods (`getinfo`,
+`getblockchaininfo`, `getbalance`, `getwalletinfo`, `getwalletoutputs`,
+`gethistory`, `getsubaddresses`, `getaddresses`, `watchonlybalance`,
+`watchonlyoutputs`; full list in `ADMIN_METHODS` and `docs/RPC.md`). v0.7.0 also caps JSON-RPC
+batches at `MAX_BATCH_ITEMS = 64` with per-item rate-limit charging, caps
+concurrent connections at `MAX_CONCURRENT_CONNECTIONS = 64`, enforces absolute
+request/TLS read deadlines (HTTP 408 on request timeout), and adds SPV bindings
+for future timestamps and duplicate ring members. No RPC method name, request
+shape or error code was removed. Chain methods never return plaintext amounts,
+addresses or keys; `/metrics` has no balance/address/key series. RBF is
+exercised through ordinary `sendrawtransaction` admission, not a separate RPC
+method.
 
-### 12.6 Watch-only wallets (v0.6.0)
+### 12.6 Watch-only wallets (v0.7.0)
 
 `kostacon-wallet/src/watch_only.rs` implements `WatchOnlyWallet`: a view secret
 plus one or more public addresses, and never a spend key. Addresses must match
@@ -925,9 +944,9 @@ balance is 0, and every recognised output is counted (maturity is taken from
 `height + COINBASE_MATURITY`). These are owner surfaces; the RPC details and
 refusal behavior are in [`docs/RPC.md`](RPC.md).
 
-### 12.7 Hardware wallets (planned, not implemented in v0.6.0)
+### 12.7 Hardware wallets (planned, not implemented in v0.7.0)
 
-v0.6.0 ships **no** `HardwareSigner` implementation, hardware transport or
+v0.7.0 ships **no** `HardwareSigner` implementation, hardware transport or
 device signing app; no hardware-wallet claim is made by this testnet release.
 The proposed transport-independent `HardwareSigner` interface (`device_info`,
 `export_public_address`, `sign_clsag`, optional `prove_range`), its security
@@ -939,15 +958,24 @@ wallet-file change is implied by the plan.
 
 ## 13. Versioning and compatibility
 
-v0.6.0 is **wire-compatible with v0.5.x** for chains, blocks and transactions;
-it is not compatible with v0.2.0 or earlier (v0.3.0 introduced the current v3
-chain format). Transaction version 3, block version 3, the `pouw_root` header
-field, the `/v3` block/tx/sighash/txid domains, the embedded genesis and the
-`/v2` crypto primitive domains are unchanged.
+v0.7.0 is **wire-compatible with v0.5.x and v0.6.x** for chains, blocks and
+transactions; it is not compatible with v0.2.0 or earlier (v0.3.0 introduced
+the current v3 chain format). Transaction version 3, block version 3, the
+`pouw_root` header field, the `/v3` block/tx/sighash/txid domains, the embedded
+genesis and the `/v2` crypto primitive domains are unchanged. The v0.7.x
+protocol surface is frozen under [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md);
+changes require an explicit hard fork and a CHANGELOG entry.
 
-* **P2P:** protocol 3; v2 peers are rejected at handshake, while v0.5.x peers
-  (also protocol 3, same chain id) remain compatible. `PROTOCOL_VERSION` is the
-  human string `"0.6.0"` and is not part of the handshake decision.
+* **P2P:** protocol 3; v2 peers are rejected at handshake, while v0.5.x and
+  v0.6.x peers (also protocol 3, same chain id) remain compatible.
+  `PROTOCOL_VERSION` is the human string `"0.7.0"` and is not part of the
+  handshake decision. v0.7.0 also hardens frame handling: readers reserve only
+  received bytes and release large buffers after decode, and
+  `VersionMessage::listen_addr` is bounded to 128 bytes with syntax-only
+  validation (IP literal, v3 onion or DNS hostname, never resolved). Gossip
+  accepts only IP literals and valid v3 `.onion` addresses; hostnames are
+  allowed only for operator seeds and syntactically valid listen
+  announcements.
 * **RPC:** API 4 is current; requests declaring API 3 are accepted. Versions 1
   and 2 are rejected with HTTP 400 (header) or JSON-RPC `-32600` (body). A
   v0.5.x server implements only API 3, so clients that need to talk to older
@@ -956,14 +984,15 @@ field, the `/v3` block/tx/sighash/txid domains, the embedded genesis and the
   place with `migrate_v3_to_v4` (chain preserved, no resync); schema 2 still
   requires the archival `migrate_v2_to_v3`, which now creates schema 4 and
   requires a resync; schema 1 is rejected. v0.5.x cannot open schema 4.
-* **Wallet file:** v3 for new/rewritten wallets and unchanged in v0.6.0; v2
+* **Wallet file:** v3 for new/rewritten wallets and unchanged in v0.7.0; v2
   encrypted envelopes are readable and upgraded, plaintext v2 payloads load and
   upgrade on save; v1 is rejected. BIP39 seed derivation and addresses are
   unchanged, so v0.2.0 phrases restore their deterministic addresses.
-* **Ring size:** the consensus validation range is now `8..=32`. v0.5.x
-  validators enforce their own maximum of 16, so transactions with rings
-  17..=32 require v0.6.0+ validators; the new default of 16 is still accepted
-  by v0.5.x. The size remains implicit in `TxInput::ring.len()`.
+* **Ring size:** the consensus validation range is `8..=32` (introduced in
+  v0.6.0 and unchanged in v0.7.0). v0.5.x validators enforce their own maximum
+  of 16, so transactions with rings 17..=32 require v0.6.0+ validators; the
+  default of 16 is still accepted by v0.5.x. The size remains implicit in
+  `TxInput::ring.len()`.
 * **Policies, not encodings:** wallet decoy selection, ring-size defaulting and
   degradation, RBF and mempool persistence, peer scoring, cover traffic and
   watch-only wallets add no transaction/block fields. RBF and mempool
@@ -977,15 +1006,15 @@ field, the `/v3` block/tx/sighash/txid domains, the embedded genesis and the
 See [`docs/MIGRATION.md`](MIGRATION.md) for the operator procedure, backup,
 migration idempotence and rollback.
 
-### 13.1 Build features (v0.6.0)
+### 13.1 Build features (v0.7.0)
 
 `kostacon-node` has `default = ["pow"]` and the features below. The `pouw`, `tor`
 and `tls` features enable their respective engine/transport/listener; the
 cover-traffic feature is a real compile-time gate. The remaining three names
 are compatibility-only flags: no code is gated on them and the functionality is
-always compiled in v0.6.0.
+always compiled in v0.7.0.
 
-| Feature | Default | Effect in v0.6.0 |
+| Feature | Default | Effect in v0.7.0 |
 |---------|---------|------------------|
 | `pow` | yes | Enables the SHA-256 PoW engine (`kostacon-core/pow`). |
 | `pouw` | no | Enables the matmul PoUW engine (`kostacon-core/pouw`). |
@@ -1000,3 +1029,18 @@ Lower-level crates expose the corresponding `pow`/`pouw` (core), `tor` (net),
 `tls` (RPC) and `tls`/`test-support` (wallet-core) features. A build that omits a
 real gate fails explicitly when the corresponding option is requested; the
 compatibility-only names above do not change behavior.
+
+### 13.2 Testnet preset and operator services (v0.7.0, non-consensus)
+
+`kostacon-testnet` compiles the public-testnet bootstrap defaults into the
+`kostacond --network testnet` preset: static seeds
+`seed1.testnet.kostacon.org:18080`, `seed2.testnet.kostacon.org:18080`,
+`seed3.testnet.kostacon.org:18080` and DNS seed
+`seed.testnet.kostacon.org:18080`, overridable with
+`KOSTACON_TESTNET_SEEDS`. These hostnames are **reserved defaults and not
+verified live services**; the preset does not change genesis or consensus and
+`--network mainnet` is rejected as testnet-only. Operator binaries
+`kostacon-faucet` (private node RPC, persisted per-address/hourly limits, no
+keys), `kostacon-explorer` (read-only public RPC allowlist, no wallet/balance
+RPCs) and `kostacon-testnet-health` are off-chain services and not part of the
+P2P/consensus protocol. See [TESTNET.md](TESTNET.md).

@@ -1,0 +1,184 @@
+# KoStacon v0.7.0 local three-seed testnet rehearsal (TESTNET ONLY).
+#
+#   docker compose -f docker-compose.testnet.yml up -d --build
+#   curl http://127.0.0.1:28183/status
+#   curl http://127.0.0.1:28185/api/status
+#   kostacon-testnet-health --target a=http://127.0.0.1:28181 \
+#       --target b=http://127.0.0.1:28182 --target c=http://127.0.0.1:28184
+#   docker compose -f docker-compose.testnet.yml down -v
+#
+# Three seed nodes run on one host with different published ports. P2P is
+# published only on loopback in this rehearsal profile; RPC is loopback-only.
+# A real public deployment publishes seed P2P ports, provisions DNS for
+# seed1/2/3.testnet.kostacon.org and terminates TLS in front of the faucet and
+# explorer. Never publish the node RPC port directly. KOSTACON_TESTNET_SEEDS
+# below is the operator override of the compiled-in public seed list.
+#
+# Faucet node-a holds the funded test wallet. `--bootstrap-blocks 30` runs once
+# when the faucet service first starts and mines spendable test coins to that
+# wallet. Restarting the faucet with that flag mines again; set it to 0 after
+# bootstrap on any retained deployment.
+services:
+  node-a:
+    image: kostacon/kostacon-testnet:0.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.testnet
+    command:
+      - "--network"
+      - "testnet"
+      - "--datadir"
+      - "/data"
+      - "--listen"
+      - "0.0.0.0:18080"
+      - "--rpc"
+      - "0.0.0.0:18081"
+      - "--max-outbound"
+      - "16"
+    environment:
+      KOSTACOND_WALLET_PASSWORD: "rehearsal-node-a-password-2026"
+      KOSTACON_TESTNET_SEEDS: "node-b:18080,node-c:18080"
+    healthcheck:
+      test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    ports:
+      - "127.0.0.1:28080:18080"
+      - "127.0.0.1:28181:18081"
+    volumes:
+      - testnet-node-a-data:/data
+    restart: unless-stopped
+
+  node-b:
+    image: kostacon/kostacon-testnet:0.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.testnet
+    command:
+      - "--network"
+      - "testnet"
+      - "--datadir"
+      - "/data"
+      - "--listen"
+      - "0.0.0.0:18080"
+      - "--rpc"
+      - "0.0.0.0:18081"
+      - "--max-outbound"
+      - "16"
+    environment:
+      KOSTACOND_WALLET_PASSWORD: "rehearsal-node-b-password-2026"
+      KOSTACON_TESTNET_SEEDS: "node-a:18080,node-c:18080"
+    healthcheck:
+      test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    ports:
+      - "127.0.0.1:28082:18080"
+      - "127.0.0.1:28182:18081"
+    volumes:
+      - testnet-node-b-data:/data
+    restart: unless-stopped
+
+  node-c:
+    image: kostacon/kostacon-testnet:0.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.testnet
+    command:
+      - "--network"
+      - "testnet"
+      - "--datadir"
+      - "/data"
+      - "--listen"
+      - "0.0.0.0:18080"
+      - "--rpc"
+      - "0.0.0.0:18081"
+      - "--max-outbound"
+      - "16"
+    environment:
+      KOSTACOND_WALLET_PASSWORD: "rehearsal-node-c-password-2026"
+      KOSTACON_TESTNET_SEEDS: "node-a:18080,node-b:18080"
+    healthcheck:
+      test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    ports:
+      - "127.0.0.1:28084:18080"
+      - "127.0.0.1:28184:18081"
+    volumes:
+      - testnet-node-c-data:/data
+    restart: unless-stopped
+
+  faucet:
+    image: kostacon/kostacon-testnet:0.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.testnet
+    entrypoint: ["kostacon-faucet"]
+    command:
+      - "--rpc"
+      - "http://node-a:18081"
+      - "--bind"
+      - "0.0.0.0:18082"
+      - "--state-file"
+      - "/faucet/state.json"
+      - "--amount-atomic"
+      - "1000000000"
+      - "--cooldown-secs"
+      - "3600"
+      - "--max-grants-per-hour"
+      - "60"
+      - "--confirm-blocks"
+      - "1"
+      - "--bootstrap-blocks"
+      - "30"
+    depends_on:
+      node-a:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18082"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    ports:
+      - "127.0.0.1:28183:18082"
+    volumes:
+      - testnet-faucet-data:/faucet
+    restart: unless-stopped
+
+  explorer:
+    image: kostacon/kostacon-testnet:0.7.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.testnet
+    entrypoint: ["kostacon-explorer"]
+    command:
+      - "--rpc"
+      - "http://node-a:18081"
+      - "--bind"
+      - "0.0.0.0:18083"
+    depends_on:
+      node-a:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18083"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    ports:
+      - "127.0.0.1:28185:18083"
+    restart: unless-stopped
+
+volumes:
+  testnet-node-a-data:
+  testnet-node-b-data:
+  testnet-node-c-data:
+  testnet-faucet-data:

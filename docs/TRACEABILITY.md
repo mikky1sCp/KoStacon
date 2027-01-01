@@ -1,20 +1,25 @@
-# KoStacon v0.6.0 — Requirements-to-Implementation-and-Test Traceability
+# KoStacon v0.7.0 — Requirements-to-Implementation-and-Test Traceability
 
-> **v0.6.0 note.** This document keeps the v0.4.0 requirement matrix as
-> release lineage and adds the v0.6.0 delta. v0.5.0 and v0.5.1 added wallet
-> frontends, devnet and packaging without protocol changes; v0.6.0 adds the
-> policy, storage, networking and verification changes mapped below. This is
-> a testnet-only, non-externally-audited release. No machine-checked proof
-> exists, and Kani was not run (tool unavailable). Test names are Rust
+> **v0.7.0 note.** This document keeps the v0.4.0 requirement matrix as
+> release lineage, carries the v0.6.0 policy/storage/networking delta unchanged,
+> and maps the v0.7.0 Audit & Stabilization delta. v0.5.0 and v0.5.1 added wallet
+> frontends, devnet and packaging without protocol changes; v0.6.0 added the
+> calibrated decoys, rings 8..=32, batch verification, one-time subaddresses,
+> watch-only, persistent mempool/RBF, peer scoring/bans, partition healing,
+> SPV batching and schema v4; v0.7.0 adds the internal-review fixes
+> AUD-001..AUD-008, protocol freeze, audit/formal registers and off-chain
+> testnet operator software without changing the wire format, consensus
+> rules or storage schema. This is a testnet-only, **unaudited** release (no
+> external audit commissioned). No machine-checked proof exists; all four
+> Kani obligations are `NotRun` (tool unavailable). Test names are Rust
 > function names and were checked against the checked-in files; this document
-> does not assert that the suites were executed or green for this
-> documentation update.
+> does not assert that unused CI-only gates were executed.
 
-This matrix maps the v0.6.0 release requirements, the retained v0.4.0
-acceptance criteria, and the invariant register to implementation boundaries
-and tests. Feature-gated tests need the named cargo feature. The default
-suite plus feature suites is defined by `.github/workflows/ci.yml`; see
-`docs/TEST_PLAN.md` for the gate definitions.
+This matrix maps the v0.7.0 release requirements, the retained v0.4.0
+acceptance criteria, the v0.6.0 delta and the invariant register to
+implementation boundaries and tests. Feature-gated tests need the named cargo
+feature. The default suite plus feature suites is defined by
+`.github/workflows/ci.yml`; see `docs/TEST_PLAN.md` for the gate definitions.
 
 Legend: **U** = unit test, **P** = property-based test (proptest),
 **I** = integration test over sockets/files/threads, **F** = deterministic
@@ -23,10 +28,10 @@ benchmark measurement.
 
 ## 1. Release lineage and current identity
 
-| Item | v0.6.0 value |
+| Item | v0.7.0 value |
 |---|---|
-| Software version | `0.6.0` |
-| Protocol version string | `PROTOCOL_VERSION = "0.6.0"` |
+| Software version | `0.7.0` |
+| Protocol version string | `PROTOCOL_VERSION = "0.7.0"` |
 | Transaction / block format | 3 (unchanged from v0.3.0) |
 | P2P protocol | 3 |
 | RPC API | 4; request API versions 3 and 4 accepted |
@@ -39,9 +44,24 @@ benchmark measurement.
 |---|---|
 | v0.4.0 | Coverage/hardening: property, differential, parser, decoy and consensus tests; deterministic fuzz corpus; coverage/mutation/fuzz gates. Protocol unchanged |
 | v0.5.0 / v0.5.1 | wallet-core, CLI, TUI, GUI, devnet, installers and packaging; no protocol, transaction/block, P2P-wire or storage-schema change |
-| v0.6.0 | This matrix: calibrated decoys and temporal window; rings 8..=32; batch verification; one-time subaddresses; watch-only; persistent mempool and RBF; peer scoring/rate limiting/bans; partition-healing coverage; SPV range batch and pipelined headers; schema v4; PoUW kernel optimization; RPC API 4 |
+| v0.6.0 | Protocol Depth & Hardening Release: calibrated decoys and temporal window; rings 8..=32; batch verification; one-time subaddresses; watch-only; persistent mempool and RBF; peer scoring/rate limiting/bans; partition-healing coverage; SPV range batch and pipelined headers; schema v4; PoUW kernel optimization; RPC API 4 |
+| v0.7.0 | Audit & Stabilization Release: internal-review findings AUD-001..AUD-008 fixed with regressions; RPC/mempool/net/SPV hardening; audit/formal/freeze registers; testnet preset, faucet, explorer, health, Docker rehearsal; stronger coverage/mutation/fuzz gates and ≥20 property tests per module. No wire/consensus/schema change; no external audit |
 
-## 2. v0.6.0 delta traceability
+## 2. v0.7.0 delta traceability (Audit & Stabilization)
+
+| # | Requirement | Implementation boundary | Tests (primary) | Documentation map |
+|---|---|---|---|---|
+| 1 | AUD-001: RBF capacity eviction is atomic — plan evictions before mutation; keep original tx and mapping if capacity cannot be made | `kostacon-core/src/mempool.rs` (`Mempool::replace` capacity planning) | `rbf_byte_capacity_eviction_failure_keeps_original_and_mapping` | AUDIT_REPORT §3 AUD-001; INV-29; THREAT_MODEL §9.1 |
+| 2 | AUD-002: RBF replacement history bounded at `MAX_RBF_HISTORY = 1024` on insertion/snapshot/restore/SQLite/file load | `mempool.rs` (`trim_rbf_history`, snapshot/restore), `kostacon-storage/src/lib.rs` load path | `rbf_history_is_bounded_on_snapshot_restore_and_load`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` | INV-30 |
+| 3 | AUD-003/AUD-004: snapshot version rejected without mutating live state; JSON `replaced_by` hex-string map lossless in schema v4 | `mempool.rs` (`from_snapshot`, `replaced_by_hex`, `MEMPOOL_SNAPSHOT_VERSION`), storage mempool meta JSON | `snapshot_version_is_enforced_on_load_restore_and_from_snapshot`; `rbf_history_is_bounded_on_snapshot_restore_and_load`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` | INV-31 |
+| 4 | AUD-005: RPC batch cap 64 with per-item rate charging, 64 concurrent connections, absolute request/TLS deadlines (HTTP 408), wallet/chain-info methods in `ADMIN_METHODS` | `kostacon-rpc/src/lib.rs` (`MAX_BATCH_ITEMS`, `MAX_CONCURRENT_CONNECTIONS`, `REQUEST_DEADLINE`, `TLS_HANDSHAKE_DEADLINE`, `ADMIN_METHODS`) | `batch_items_are_capped_and_charged_against_the_rate_limit`; `mtls_is_required_for_admin_methods_only`; `jsonrpc_single_batch_and_errors`; `rate_limit_returns_429_with_retry_after_and_health_bypasses_it` | INV-32; SPEC §12; RPC.md |
+| 5 | AUD-006/AUD-007: frame readers allocate from received bytes only and release large buffers; `Version.listen_addr` ≤128 bytes syntax-only; gossip accepts IP literals and valid v3 `.onion` only, never resolves DNS | `kostacon-net/src/protocol.rs` (`FrameReader`, `validate_message`, `MAX_LISTEN_ADDR_BYTES`), `transport.rs` (`is_valid_peer_addr`, `is_valid_listen_addr`, `split_host_port`) | `frame_reader_never_preallocates_from_an_untrusted_length`; `frame_reader_releases_a_large_buffer_after_decoding`; `version_listen_addr_length_and_format_are_enforced`; `host_port_and_onion_validation`; `v7_net_properties` (12 proptests); `frame_bound_probe` | INV-33; SPEC §10, §13.1 |
+| 6 | AUD-008: SPV cache consulted only after txid/header/Merkle verification; future header timestamp bound; duplicate ring members rejected without a UTXO set | `kostacon-spv/src/lib.rs` (`verify_and_cache` ordering, timestamp predicate, duplicate-ring check) | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`; `spv_header_rejects_timestamp_beyond_future_drift_bound`; `spv_validation_rejects_duplicate_ring_outpoints_without_a_utxo_set` | INV-34; THREAT_MODEL §4.12 |
+| 7 | Audit/freeze honesty gate: `NotCommissioned`/`UnauditedTestnet`, 0 proven, 4 Kani `NotRun`; audited claim fails closed; frozen versions pinned; changes require hard fork + CHANGELOG | `crates/kostacon-audit/src/lib.rs` (`AuditReport::unaudited_v070`, `AuditReport::assess`, `FormalVerificationHarness::validate`, `AuditScope::v070`); `PROTOCOL_FREEZE.md` | `unaudited_default_is_never_reported_as_audited`; `open_critical_or_high_finding_blocks_the_audited_claim`; `fixed_high_finding_needs_a_regression_test`; `formal_register_is_complete_and_honest_about_not_run_proofs`; `scope_pins_frozen_versions_from_the_crates`; `formal_register_rejects_duplicate_obligation_ids` | AUDIT_REPORT; FORMAL_VERIFICATION; PROTOCOL_FREEZE; INV-36 |
+| 8 | Public testnet operator software: compiled `--network testnet` preset with reserved seed/DNS defaults and `KOSTACON_TESTNET_SEEDS` override; faucet (validated address, persisted cooldown/hourly cap, rollback, fail-closed, no keys, private RPC); explorer (read-only public allowlist, no wallet/balance RPCs); health; Docker rehearsal | `crates/kostacon-testnet/src/{config,faucet,explorer,health,http}.rs`; `crates/kostacon-node/src/main.rs` preset; `docker/Dockerfile.testnet`; `docker-compose.testnet.yml` | `kostacon-testnet` unit/HTTP tests (`cooldown_and_retry_after_are_exact`, `rate_limit_survives_restart`, `failed_send_rolls_back_the_reservation`, `corrupt_state_fails_closed`, `status_is_allowlisted_and_calls_only_public_methods`, `address_balance_is_explicitly_unsupported`, `halted_node_is_unhealthy_even_if_http_200`); node preset tests | TESTNET.md; SPEC §13.2; INV-35 |
+| 9 | Evidence gates: ≥20 property tests per module family, 4h fuzz with ≥1000 generated inputs, 100% differential, privacy tests ≥100k samples, coverage 92/88/96 (crypto 96/92), mutation ≥85% | `crates/kostacon-net/tests/v7_net_properties.rs`; `crates/kostacon-wallet/tests/v7_wallet_properties.rs`; crypto/core existing property suites; `.github/workflows/nightly.yml`; `scripts/check_coverage.py`; `scripts/check_mutants.py` | `v7_net_properties` (12 proptests); `v7_wallet_properties` (11 proptests); crypto 20; core 24; wallet 23; net 22 | TEST_PLAN §5.5; §7 gates |
+
+## 3. v0.6.0 delta traceability (carried forward unchanged)
 
 | # | Requirement | Implementation boundary | Tests (primary) | Documentation map |
 |---|---|---|---|---|
@@ -61,7 +81,7 @@ benchmark measurement.
 | 14 | Supporting RPC API 4 and v0.6 methods (watch-only, peer bans/scores), diagnostics, v3 compatibility | `kostacon-rpc/src/lib.rs` `RPC_API_VERSION` 4, supported [4, 3], admin list; `kostacon-node/src/rpc_backend.rs` handlers/help/metrics | `watch_only_rpc_scans_balances_multi_address_and_refuses_spend`; `peer_bans_and_scores_persist_across_restart`; `rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size`; `every_registered_rpc_method_handles_empty_and_malformed_params` | THREAT_MODEL §4.10, §4.16; INVARIANTS register; INV-14 |
 | 15 | Supporting wallet scanning: per-scan key cache, parallel/incremental scan equivalence (not a protocol invariant) | `kostacon-wallet/src/lib.rs` (`CachedScanKeys`, `scan_blocks_parallel`, `scan_incremental`, `scan_incremental_with_threads`, `WalletScanState`) | `parallel_and_incremental_scanning_match_the_full_scan`; `incremental_and_parallel_scanning_are_equivalent_to_full_scan` | THREAT_MODEL §6 (side channels/implementation notes); no new invariant ID |
 
-## 3. Retained v0.4.0 acceptance criteria (as updated for v0.6)
+## 4. Retained v0.4.0 acceptance criteria (as updated for v0.7)
 
 The v0.4.0 release established the proof/test baseline; the rows below retain
 that acceptance matrix and update the current version boundaries and tests.
@@ -80,11 +100,11 @@ external-audit or machine-proof claim.
 | 8 | SPV client syncs headers and recognizes outputs; integration with full node | `spv/src/lib.rs`; node `transaction_proof`/proof handling; v0.6 range batch/cache/pipelining | I `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output` (header sync, proof, view scan, cache, batch, tamper, range-proof rejection); U Merkle tests | Implemented/tested; no CLSAG/UTXO/fork following |
 | 9 | RPC TLS, rate limiting, expanded Prometheus metrics; v0.6 API 4 and new methods | `rpc/src/lib.rs` (TLS/mTLS, token bucket, endpoints, `RPC_API_VERSION` 4); `rpc_backend.rs` metrics/health/ready/watch-only/ban handlers | U `tls_listener_serves_https_and_refuses_plaintext`; `mtls_is_required_for_admin_methods_only`; `bearer_auth_protects_rpc_metrics_and_ready_but_not_health`; `rate_limit_returns_429_with_retry_after_and_health_bypasses_it`; I `node_rpc_over_tls_with_admin_mtls_end_to_end`; `watch_only_rpc_scans_balances_multi_address_and_refuses_spend` | Implemented/tested; per-IP request limit is not per-method authorization |
 | 10 | Schema v4 with v3 in-place migration, v2 archival migration and extended integrity | `storage/src/lib.rs` (`SCHEMA_VERSION` 4, `migrate_v3_to_v4`, `migrate_v2_to_v3`, `check_integrity`); `--migrate-storage` | I `schema_v3_to_v4_migration_is_in_place_and_preserves_chain_data`; `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain`; `schema_v1_database_is_rejected_with_explicit_migration_error`; `reorg_rebuilds_canonical_state_and_rolls_back_invalid_chain`; `extended_integrity_detects_corrupted_commitment_range_proof_and_key_image` | Implemented/tested; v2 archive requires fresh sync; no fault injection at commit boundary |
-| 11 | Property, fuzz and load tests pass; results documented | Property suites; per-module proptests; `node/tests/fuzz_corpus.rs`; `fuzz/` incl. batch target; benches; `docs/PERFORMANCE.md`, `docs/bench/` | P tests in §2 and §4; F `fuzz_corpus_replay_and_deterministic_mutation`; batch fuzz target; B release runs; CI feature matrix | Tests present; no v0.6 run result asserted here; load evidence is single-host |
-| 12 | Audit package: specification, threat model, invariants, traceability, limitations | `docs/{ARCHITECTURE,SPEC,THREAT_MODEL,INVARIANTS,TRACEABILITY,MIGRATION,TESTNET,PERFORMANCE,RPC,AUDIT_PACKAGE}.md`, `docs/bench/`, `fuzz/README.md` | M by reviewer; this matrix; audit-package checklist | Package assembled for review; external audit not performed |
-| 13 | All unit/integration tests pass; CI green | CI workflows and local commands in §6 | CI jobs: default tests, feature matrix, fmt, clippy, fuzz corpus, coverage/mutation gates | Not asserted for v0.6 by this document; see §7 |
+| 11 | Property, fuzz and load tests pass; results documented | Property suites; per-module proptests including `v7_net_properties`/`v7_wallet_properties`; `node/tests/fuzz_corpus.rs`; `fuzz/` incl. batch target; benches; `docs/PERFORMANCE.md`, `docs/bench/` | P tests in §2, §3 and §5; F `fuzz_corpus_replay_and_deterministic_mutation`; batch fuzz target; B release runs; CI feature matrix | Tests present; CI-only campaigns not asserted here; load evidence is single-host v0.6.0 (carried forward) |
+| 12 | Audit package: specification, threat model, invariants, traceability, limitations | `docs/{ARCHITECTURE,SPEC,THREAT_MODEL,INVARIANTS,TRACEABILITY,MIGRATION,TESTNET,PERFORMANCE,RPC,AUDIT_PACKAGE,AUDIT_REPORT,FORMAL_VERIFICATION,BUG_BOUNTY,PROTOCOL_FREEZE,TESTNET}.md`, `docs/bench/`, `fuzz/README.md` | M by reviewer; this matrix; `scripts/check_docs.py`; audit-package checklist | Package assembled for review; **external audit not commissioned** |
+| 13 | All unit/integration tests pass; CI green | CI workflows and local commands in §7 | CI jobs: default tests, feature matrix, fmt, clippy, fuzz corpus, coverage/mutation gates, `v7_depth`, `formal` | Local v0.7 workspace run recorded in TEST_PLAN §7; CI-only gates not asserted here; see §8 |
 
-## 4. v0.6 invariant traceability (INV-17 through INV-28)
+## 5. v0.6 invariant traceability (INV-17 through INV-28; carried forward)
 
 Each row names the threat-model analysis, the invariant proof sketch, and at
 least one positive test. Negative/boundary tests are listed where they exist;
@@ -105,7 +125,20 @@ a missing negative test is stated rather than implied.
 | INV-27 | §4.12 | §2.15 | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output` | No dedicated pipelining under-delivery/invalid-batch test; header-validation predicate is exercised through the sync test |
 | INV-28 | §4.13 | §2.16 | `schema_v3_to_v4_migration_is_in_place_and_preserves_chain_data` | Direct-open refusal and second-migration refusal in that test; `schema_v1_database_is_rejected_with_explicit_migration_error`; v2 path in `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain` |
 
-## 5. Retained invariant traceability (INV-1 through INV-16)
+### 5.1 v0.7 invariant traceability (INV-29 through INV-36)
+
+| ID | THREAT_MODEL section | INVARIANTS sketch | Positive test(s) | Negative / boundary test(s) |
+|---|---|---|---|---|
+| INV-29 | §4.15, §9.1 | §6 (v0.7 update) | `rbf_byte_capacity_eviction_failure_keeps_original_and_mapping` | Capacity-failure assertions keep original and mapping; equal/lower-tier and conflicting-input tests carried from v0.6 |
+| INV-30 | §4.15, §9.1 | §6 (v0.7 update) | `rbf_history_is_bounded_on_snapshot_restore_and_load`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` | Over-cap history is trimmed to exactly `MAX_RBF_HISTORY = 1024` on every path |
+| INV-31 | §4.15, §9.1 | §6 (v0.7 update) | `rbf_history_is_bounded_on_snapshot_restore_and_load`; `snapshot_version_is_enforced_on_load_restore_and_from_snapshot` | Wrong/unknown snapshot version rejected without mutating live state in memory, file and SQLite paths; JSON `replaced_by` round-trips as hex strings |
+| INV-32 | §4.10, §9.1 | §6 (v0.7 update) | `batch_items_are_capped_and_charged_against_the_rate_limit`; `mtls_is_required_for_admin_methods_only`; `jsonrpc_single_batch_and_errors`; `rate_limit_returns_429_with_retry_after_and_health_bypasses_it` | 65-item batch rejected; batch over-limit charges every item; 65th connection refused; stalled request/TLS read timed out with HTTP 408; admin method without mTLS refused |
+| INV-33 | §4.14, §9.1 | §6 (v0.7 update) | `frame_reader_never_preallocates_from_an_untrusted_length`; `frame_reader_releases_a_large_buffer_after_decoding`; `version_listen_addr_length_and_format_are_enforced`; `host_port_and_onion_validation`; `v7_net_properties` | `prop_version_listen_addr_over_limit_is_rejected`; `prop_gossip_rejects_hostnames_without_resolution`; `prop_gossip_rejects_malformed_onion_even_when_allowed`; `prop_frame_reader_rejects_invalid_length_prefixes_without_growing_buffer`; `frame_bound_probe` |
+| INV-34 | §4.12, §9.1 | §6 (v0.7 update) | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output` | `spv_header_rejects_timestamp_beyond_future_drift_bound`; `spv_validation_rejects_duplicate_ring_outpoints_without_a_utxo_set`; tampered txid/root/branch/index/count assertions; SPV still does not verify CLSAG/rings/forks |
+| INV-35 | §4.17, §9.1 | §6 (v0.7 update) | `kostacon-testnet` faucet/explorer/health/config tests (see §2 row 8); Docker rehearsal in `TESTNET.md` | `failed_send_rolls_back_the_reservation`; `corrupt_state_fails_closed`; `address_balance_is_explicitly_unsupported`; `halted_node_is_unhealthy_even_if_http_200`; compiled-in hostnames are reserved and not verified live |
+| INV-36 | §4.16, §9.1 | §6 (v0.7 update) | `unaudited_default_is_never_reported_as_audited`; `formal_register_is_complete_and_honest_about_not_run_proofs`; `scope_pins_frozen_versions_from_the_crates` | `open_critical_or_high_finding_blocks_the_audited_claim`; `fixed_high_finding_needs_a_regression_test`; `formal_register_rejects_duplicate_obligation_ids`; frozen versions require hard fork + CHANGELOG |
+
+## 6. Retained invariant traceability (INV-1 through INV-16)
 
 The v0.4 positive/negative matrix is retained with v0.6 updates. Tests are
 Rust function names; some are unit tests inside the named source files.
@@ -129,13 +162,27 @@ Rust function names; some are unit tests inside the named source files.
 | INV-15 | `cover_traffic_emits_a_consensus_valid_self_transfer_without_autostart` (feature); `cover_traffic_is_indistinguishable_from_wallet_self_transfer` (feature) | `cover_traffic_is_unavailable_without_the_feature`; reserve/finality-halt assertions in the feature test |
 | INV-16 | `wallet_rpc_export_import_seed_history_and_subaddresses_roundtrip`; `finality_halt_survives_restart_and_needs_confirmed_reset` | Wrong-password/wrong-phrase assertions in those tests; `every_registered_rpc_method_handles_empty_and_malformed_params` |
 
-## 6. Verification commands
+## 7. Verification commands
 
 These are the commands a reviewer should run; they are listed as intended
-evidence, not as already executed results. Commands use the offline lockfile.
+evidence. Commands use the offline lockfile.
 Feature suites require the named feature.
 
-Focused v0.6 suites:
+Focused v0.7 suites:
+
+~~~powershell
+cargo test --offline --locked -p kostacon-audit
+cargo test --offline --locked -p kostacon-testnet
+cargo test --offline --locked -p kostacon-core --test v7_mempool_hardening
+cargo test --offline --locked -p kostacon-net --test frame_bound_probe
+cargo test --offline --locked -p kostacon-net --test v7_net_properties
+cargo test --offline --locked -p kostacon-wallet --test v7_wallet_properties
+cargo test --offline --locked -p kostacon-storage --test sqlite
+cargo test --offline --locked -p kostacon-spv --test integration
+cargo test --offline --locked -p kostacon-rpc
+~~~
+
+Focused v0.6 suites (carried forward):
 
 ~~~powershell
 cargo test --offline --locked -p kostacon-crypto --test v6_batch_ring
@@ -174,36 +221,42 @@ cargo test --offline --locked -p kostacon-node --test fuzz_corpus -- --nocapture
 # libfuzzer-sys/network and is not part of the default offline workspace build.
 ~~~
 
-The v0.4 coverage/mutation/fuzz gates and their procedures remain in
+The coverage/mutation/fuzz/formal gates and their procedures remain in
 `docs/TEST_PLAN.md` §2 and the workflow files; they require external cargo
-tools and CI artifacts. A completed green run is not claimed by this matrix.
+tools and CI artifacts. A completed green run of those gates is not claimed
+by this matrix.
 
-## 7. Evidence status, retained quality gates and known gaps
+## 8. Evidence status, retained quality gates and known gaps
 
 **What is verified here.** All test names in this document were checked
-against the checked-in Rust sources; the v0.6 test files exist and are
-referenced by the named modules. The old v0.4 feature list has been updated
-for rings 8..=32, schema v4, RPC API 4, the calibrated decoy path and the
-watch-only/mempool/peer-scoring modules. This document does **not** assert a
-green v0.6 test run, coverage percentage, mutation score or fuzz-campaign
-result; those are CI artifacts to be attached to the release.
+against the checked-in Rust sources; the v0.6 and v0.7 test files exist and
+are referenced by the named modules. The feature list has been updated for
+v0.7.0: internal findings AUD-001..AUD-008 with regression tests, RPC/mempool/
+net/SPV hardening, audit/formal/freeze registers, testnet operator binaries and
+new property suites. This document does **not** assert CI-only coverage
+percentages, mutation scores, fuzz-campaign runs or Kani results; those are CI
+artifacts or explicitly `NotRun`. Local `cargo test` evidence from the v0.7.0
+working tree is recorded in `docs/TEST_PLAN.md` §7.
 
-**Retained v0.4 quality gates (definitions).**
+**Quality gates (v0.7.0 definitions).**
 
-| Area | Gate | Evidence source | v0.6 status |
+| Area | Gate | Evidence source | v0.7 status |
 |---|---|---|---|
-| Workspace line / branch / function coverage | 90% / 85% / 95% | `scripts/check_coverage.py`, CI `coverage` job | CI-defined; no local v0.6 measurement asserted |
-| `kostacon-crypto` line / branch coverage | 95% / 90% | crypto-only CI run | CI-defined; not asserted here |
-| Crypto and core/consensus mutation score | >= 80% | `scripts/check_mutants.py`, nightly `mutation` job | CI-defined; not asserted here |
-| Property tests | >= 10 per module family | property suites in §2/§4 | Suites exist; v0.6 adds batch, calibration, PoUW-kernel and stats evidence |
-| Fuzz campaign | 0 crashes, 3,600 s, 1,000 seeds per target | nightly cargo-fuzz matrix; v0.6 adds `batch` target | Campaign not asserted here; deterministic corpus tests exist |
-| Differential agreement | 100% | `crypto/tests/differential.rs`; v0.6 batch and matmul differential tests | Tests exist; exact agreement is required by the assertions |
-| Load | <= 10 min per scenario | release `bench`, CI load | Methodology/results in `PERFORMANCE.md`; single-host limits |
+| Workspace line / branch / function coverage | 92% / 88% / 96% | `scripts/check_coverage.py`, CI `coverage` job | CI-defined; not asserted here |
+| `kostacon-crypto` line / branch coverage | 96% / 92% | crypto-only CI run | CI-defined; not asserted here |
+| Crypto and core/consensus mutation score | >= 85% | `scripts/check_mutants.py`, nightly `mutation` job | CI-defined; not asserted here |
+| Property tests | >= 20 per module family | property suites in §2/§3/§5; `v7_net_properties`; `v7_wallet_properties` | crypto 20, core 24, wallet 23, net 22 in working tree; vitest/rust property suites present |
+| Fuzz campaign | 0 crashes, 4 h (14,400 s), ≥1,000 generated inputs per target, 8 targets including `batch` | nightly cargo-fuzz matrix (`.github/workflows/nightly.yml`) | CI-defined; not executed locally; deterministic corpus tests exist |
+| Differential agreement | 100% | `crypto/tests/differential.rs`; batch and matmul differential tests | Tests exist; exact agreement required by assertions |
+| Formal verification | 4 Kani harnesses (`NotRun`), 4 test-backed hypotheses (`HypothesisPassed`), Prusti non-applicability documented, 0 proven | `kostacon-audit` register; `FORMAL_VERIFICATION.md`; CI `formal` job | CI-defined; not executed locally; honesty gate tested |
+| Load | <= 10 min per scenario | release `bench`, CI load | v0.6.0 single-host results in `PERFORMANCE.md` carried forward; no new v0.7 campaign |
 
-**Known gaps and explicit non-claims (v0.6).**
+**Known gaps and explicit non-claims (v0.7.0).**
 
-* No external audit, independent cryptographic review, or machine-checked
-  proof. Kani was not run (tool unavailable); no Prusti/Creusot run either.
+* **No external audit** was commissioned or completed; the audit package is a
+  review-readiness artifact (`AuditStatus::NotCommissioned`). AUD-001..AUD-008
+  are internal-review findings, not auditor findings. No machine-checked proof
+  (0 proven; Kani NotRun; Prusti non-applicability documented).
 * Decoy calibration is tested against synthetic **output-age supply**, not
   observed real-spend ages. Fresh-decoy and old-decoy exposure is quantified
   in `docs/THREAT_MODEL.md` §4.3 but not measured on a live economy. The
@@ -228,10 +281,19 @@ result; those are CI artifacts to be attached to the release.
   effectively sticky for an address string after expiry; there is no unban
   RPC.
 * The v0.5 wallet-core/CLI/TUI/GUI frontends and devnet tooling were added
-  under their own release scope and are not re-audited by this protocol
-  matrix. Their tests are not counted as v0.6 protocol evidence.
-* No new assets, contracts or VM are part of v0.6.0.
+  under their own release scope; their tests are not counted as protocol
+  evidence. The v0.7.0 faucet/explorer/health binaries are off-chain operator
+  tools with their own trust boundaries and are not consensus evidence.
+* Compiled-in public testnet defaults (`seed1/2/3.testnet.kostacon.org:18080`,
+  `seed.testnet.kostacon.org:18080`) are **reserved hostnames, not verified
+  live services**; no public testnet hosting, faucet funds or explorer uptime
+  is claimed. Docker rehearsals are local/CI-defined, not asserted here.
+* No new assets, contracts or VM are part of v0.7.0. The v0.7.x protocol
+  surface is frozen; any change requires an explicit hard fork plus CHANGELOG
+  entry (`docs/PROTOCOL_FREEZE.md`).
 
-A v0.6.0 mainnet gate would require the external audit, the completed
-coverage/mutation/fuzz artifacts, empirical decoy calibration and the other
-items in `docs/THREAT_MODEL.md` §8; none is claimed here.
+A v0.8.0+ mainnet gate would require the external audit (not commissioned for
+v0.7.0), completed coverage/mutation/fuzz/formal artifacts, empirical decoy
+calibration and the other items in `docs/THREAT_MODEL.md` §8; none is claimed
+here.
+

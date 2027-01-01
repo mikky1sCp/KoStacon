@@ -1,450 +1,376 @@
-# KoStacon v0.6.0 — External Audit Package
+# KoStacon v0.7.0 — Audit Package
+
+> **TRUTH STATEMENT: NO EXTERNAL AUDIT HAS BEEN COMMISSIONED OR PERFORMED.**
+> v0.7.0 is an **unaudited testnet-only** release. This package is the
+> preparation and evidence bundle for a future independent audit; it is not
+> an audit report, an audit opinion or a certificate. The machine-readable
+> status is `AuditStatus::NotCommissioned` in `crates/kostacon-audit`, with
+> release posture `UnauditedTestnet` and all Kani outcomes `NotRun`.
+
+| Field | v0.7.0 value |
+|---|---|
+| Release | `0.7.0` — Audit & Stabilization Release |
+| Software version / protocol identity | `0.7.0` / `PROTOCOL_VERSION = "0.7.0"` (human-readable only) |
+| Frozen wire formats | `TX_VERSION = 3`, `BLOCK_VERSION = 3`, P2P protocol `3` |
+| RPC API | v4, accepts `[4, 3]` |
+| Storage schema | `"4"` |
+| Wallet file | v3 (`wallet.v3.json`) |
+| Network posture | **Testnet only** (`mainnet` rejected; coins have no value) |
+| External audit status | **Not commissioned / not completed** |
+| External auditor / report URL | None / none |
+| Internal review findings | AUD-001..AUD-008, all `Fixed` (see [AUDIT_REPORT.md](AUDIT_REPORT.md)) |
+| Formal verification | 0 proven; 4 test-backed hypotheses; 4 Kani harnesses `NotRun` ([FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md)) |
+| Release gate | `cargo test -p kostacon-audit`; posture `UnauditedTestnet` |
+| Change policy after release | [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md) (hard fork + CHANGELOG only) |
 
 ## 1. Purpose and status
 
-This package is the entry point for an independent review of KoStacon
-v0.6.0, an **audit-ready release candidate for a test network**. It is not
-evidence that an audit has occurred. **No external audit, independent
-cryptographic review, machine-checked proof or production soak test has been
-completed for this release.** Kani was not run because the tool was
-unavailable; no Prusti/Creusot or other mechanized verification was run. The
-package exists so a reviewer can find the claims, code, tests, threat
-assumptions and known gaps without reverse-engineering the repository.
+This document gives an independent reviewer everything needed to evaluate
+v0.7.0: scope, entry points, changed files, build/reproduce commands, test
+evidence status, formal-verification limits, internal findings, privacy/protocol
+caveats and the remaining work before an external audit or mainnet can be
+considered.
 
-Release identity: workspace version `0.6.0`; `PROTOCOL_VERSION = "0.6.0"`;
-transaction/block version 3; P2P protocol 3; RPC API 4 (request API versions
-3 and 4 accepted); storage schema `"4"` with an explicit in-place
-`migrate_v3_to_v4` from schema 3; wallet file v3. Ring policy is 8..=32 with
-wallet default 16; decoys are wallet-driven. Repository root: the KoStacon
-workspace containing `Cargo.toml`, `crates/`, `docs/`, `fuzz/` and
-`.github/workflows/ci.yml`.
+It does **not** claim that an external audit occurred. Earlier v0.3–v0.6 audit
+packages were likewise preparation documents. The v0.7.0 audit gate in
+`kostacon-audit` refuses to report `Audited` while:
 
-v0.6.0 is the **Protocol Depth & Hardening Release**. It is testnet-only and
-adds no new assets, tokens, contracts, VM or proof aggregation. The v0.6
-changes are concentrated in crypto batch verification (parallel fan-out),
-variable ring sizes, wallet-driven calibrated decoys with a temporal window,
-one-time subaddresses, a watch-only wallet, persistent mempool and RBF, peer
-scoring/rate limiting/bans, partition-healing coverage, a pipelined
-range-batch SPV path, cover-traffic measurement and storage schema v4. v0.4.0
-supplied test/fuzz/CI hardening; v0.5.0 and v0.5.1 supplied wallet frontends,
-devnet and packaging without protocol changes. The v0.6 delta is what this
-package asks a reviewer to scrutinise; the baseline remains subject to the
-existing external-audit gap.
+* `status != Completed`;
+* no public report URL exists;
+* a Critical/High finding is open/deferred/not resolved or a fixed Critical/High
+  finding lacks regression tests;
+* a Medium finding is open or a deferred/accepted Medium/Low finding lacks a
+  disposition note; or
+* the scope is invalid/missing required areas.
 
-The four v0.6 documents in this set are the authoritative v0.6 delta:
-[THREAT_MODEL.md](THREAT_MODEL.md), [INVARIANTS.md](INVARIANTS.md),
-[TRACEABILITY.md](TRACEABILITY.md) and this package. Companion documents
-(`SPEC.md`, `ARCHITECTURE.md`, `RPC.md`, `TESTNET.md`, `MIGRATION.md`,
-`PERFORMANCE.md`, `TEST_PLAN.md`) describe baseline mechanisms and may be
-revised separately; where a companion still carries an older version
-boundary, the code and these four v0.6 documents govern.
+`AuditReport::unaudited_v070()` currently has only two gate violations:
+`AuditNotCompleted { status: NotCommissioned }` and `ReportNotPublished`. All
+eight internal findings are fixed and test-backed.
 
 ## 2. Package contents and review entry points
 
-| Document | What a reviewer gets |
+| Document / path | Purpose |
 |---|---|
-| [THREAT_MODEL.md](THREAT_MODEL.md) | Assets, adversaries, trust boundaries, cryptographic assumptions, attack catalogue and residual risks. v0.6 adds quantitative temporal analysis (fresh and old decoys), decoy calibration, cover-traffic cost/identifiability, RBF fee-tier limits, watch-only knowledge limits, DoS/scoring limits, partition bounds, crash windows, SPV trust limits and schema-migration analysis |
-| [INVARIANTS.md](INVARIANTS.md) | Invariant register INV-1..INV-16 (retained/updated) and INV-17..INV-28 (new v0.6), enforcement points, manual proof sketches and explicit formal-tool gaps |
-| [TRACEABILITY.md](TRACEABILITY.md) | v0.6 delta matrix, retained v0.4 acceptance criteria, invariant-to-test matrices, commands, evidence status and known gaps |
-| [SPEC.md](SPEC.md) | Baseline protocol description: parameters, data structures, encodings/domains, Pedersen, stealth/subaddress, CLSAG, Bulletproofs, fee and coinbase proofs, key images, validation, PoW/PoUW, LWMA, Dandelion++, P2P, transports, SPV, storage, wallet, versioning |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Component diagram, crate boundaries, runtime flows, trust boundaries, concurrency, feature flags |
-| [TEST_PLAN.md](TEST_PLAN.md) | Test strategy, categories, coverage/mutation/fuzz procedures, gates, determinism rules, entry/exit criteria |
-| [PRIVACY_ANALYSIS.md](PRIVACY_ANALYSIS.md) | v0.6 quantitative privacy analysis (decoy and subaddress statistical runs, bounded claims); engineering analysis, not an assurance report |
-| [HARDWARE_WALLET.md](HARDWARE_WALLET.md) | Design-only hardware-signer interface (`HardwareSigner` trait) planned for a later release; no implementation in v0.6.0 |
-| [CHANGELOG.md](../CHANGELOG.md) | Historical fixes (severity and regression tests), release notes and verification status; v0.6 release notes are maintained separately from this package |
-| [MIGRATION.md](MIGRATION.md) | Schema and protocol migration guidance |
-| [TESTNET.md](TESTNET.md) | Reproducible operator/test scenarios and the finality-halt recovery runbook |
-| [PERFORMANCE.md](PERFORMANCE.md) + [bench/](bench/) | Methodology, release-build results, raw reports, environment and limits of the measurements |
-| [RPC.md](RPC.md) | RPC transport, TLS/mTLS, auth, rate limiting, methods, endpoints, metrics and privacy rules |
-| [fuzz/README.md](../fuzz/README.md) | Corpus layout, deterministic replay/mutation harness, optional coverage-guided targets |
-| [README.md](../README.md) | Project overview, quick start and limitations |
+| [AUDIT_REPORT.md](AUDIT_REPORT.md) | Honest status, internal finding register (AUD-001..008), gate evaluation, limitations |
+| [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md) | FV-01..FV-08 register, Kani harness locations, tool availability, fallbacks |
+| [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md) | Frozen protocol/RPC/schema/identity surface and hard-fork process |
+| [SPEC.md](SPEC.md) | Normative protocol, crypto, validation, mempool, P2P, SPV, storage, wallet, RPC/versioning specification |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | Assets, adversaries, attack catalogue, residual risks and mitigation-to-test map |
+| [INVARIANTS.md](INVARIANTS.md) | Invariant register, proof sketches, automated-test status |
+| [TRACEABILITY.md](TRACEABILITY.md) | Requirements → implementation → tests/gates traceability |
+| [TEST_PLAN.md](TEST_PLAN.md) | Test categories, procedures, CI layout, gates and evidence status |
+| [TESTNET.md](TESTNET.md) | v0.7.0 testnet preset, Docker rehearsal, faucet/explorer/health, operator runbook |
+| [BUG_BOUNTY.md](BUG_BOUNTY.md) | Disclosure/bounty scope, severity, process, safe harbor |
+| [HARDWARE_WALLET.md](HARDWARE_WALLET.md) | Design-only hardware signer interface (not shipped) |
+| [BENCHMARKS.md](BENCHMARKS.md) | Benchmark methodology/results and limitations |
+| [PRIVACY_ANALYSIS.md](PRIVACY_ANALYSIS.md) | Decoy/subaddress/cover-traffic/watch-only privacy analysis and residual risks |
+| [MIGRATION.md](MIGRATION.md) | Compatibility and datadir migration runbook |
+| [ARCHITECTURE.md](ARCHITECTURE.md), [RPC.md](RPC.md), [PERFORMANCE.md](PERFORMANCE.md) | Architecture, RPC reference and performance notes |
+| [../SECURITY.md](../SECURITY.md), [../README.md](../README.md) | User-facing security posture and release overview |
+| [../CHANGELOG.md](../CHANGELOG.md) | Release history, v0.7.0 changes and verification notes |
+| `crates/kostacon-audit/` | Machine-checkable scope, finding register, gate and formal harness metadata |
+| `crates/kostacon-testnet/` | v0.7.0-only testnet services (config, faucet, explorer, health, HTTP) |
+| `crates/kostacon-core/tests/v7_mempool_hardening.rs` | AUD-001..004 regression tests and snapshot/RBF checks |
+| `crates/kostacon-net/tests/frame_bound_probe.rs` | Frame preallocation/buffer-release and listen_addr bounds |
+| `scripts/` | `check_docs.py`, `check_coverage.py`, `check_mutants.py`, `check_lockfile.py`, `package_release.py`, installers |
+| `.github/workflows/` | CI (`v7_depth`, property, coverage, devnet, install-test), nightly fuzz/mutation/formal, release packaging |
 
-Code review entry points (v0.6 files in bold in the tables below):
+## 3. Audit scope (`AuditScope::v070`)
 
-| Boundary | Paths |
-|---|---|
-| Privacy primitives | `crates/kostacon-crypto/src/{commitment,ring,range,stealth,keys,coinbase,hash,batch}.rs`; tests `crates/kostacon-crypto/tests/{properties,differential,hardening_properties,v6_batch_ring}.rs` |
-| Validation and consensus | `crates/kostacon-core/src/{validation,consensus,params,encode,types,state,mempool}.rs`; PoUW module in `consensus.rs`; tests in-module, `v6_core.rs`, `crates/kostacon-node/tests/{pouw_feature,v6_core_mempool}.rs` |
-| Decoys and wallet | `crates/kostacon-wallet/src/{decoy,watch_only,lib}.rs`, `src/bip39.rs`; tests in-module and `tests/{v6_wallet,v6_privacy_stats,decoy_properties}.rs`, node `v6_features.rs` |
-| Dandelion/P2P/Tor | `crates/kostacon-net/src/{network,protocol,transport,scoring}.rs`; `crates/kostacon-net/tests/{network,scoring}.rs`; node handlers in `service.rs` |
-| Finality/fork choice/partition | `crates/kostacon-node/src/service.rs`; tests in `service::tests`, `tests/v2_features.rs`, `tests/v6_features.rs`, `tests/integration.rs` |
-| SPV | `crates/kostacon-spv/src/lib.rs`, `tests/integration.rs`, `examples/spv_sync.rs` |
-| Storage | `crates/kostacon-storage/src/lib.rs`, `tests/sqlite.rs` |
-| RPC/TLS | `crates/kostacon-rpc/src/lib.rs`, `crates/kostacon-node/src/rpc_backend.rs`, `tests/tls_integration.rs` |
-| Daemon/config/migration | `crates/kostacon-node/src/main.rs`, `src/genesis.rs`, `genesis.json` |
-| Fuzz corpus | `fuzz/corpus/` and `crates/kostacon-node/tests/fuzz_corpus.rs`; v0.6 `fuzz/fuzz_targets/batch.rs` and `fuzz/corpus/batch/` |
-| Test infrastructure | `crates/kostacon-test-utils/`; property/differential suites listed in [TEST_PLAN.md](TEST_PLAN.md) |
+In scope:
 
-All library crates, the daemon and benchmarks forbid `unsafe` code. The
-test-only `kostacon-test-utils` crate is also `#![forbid(unsafe_code)]`.
+1. **cryptography** — CLSAG, Bulletproofs, Pedersen commitments,
+   Schnorr/stealth/subaddresses, decoy selection, batch verification,
+   key images, hash domains.
+2. **consensus** — PoW, PoUW, LWMA/cost-aware LWMA, block/transaction
+   validation, fees, coinbase maturity, finality, fork choice.
+3. **p2p** — handshake, framing, Dandelion++, Tor transport, peer scoring,
+   bans, per-connection rate limiting.
+4. **spv** — header validation, range-proof/fee-proof/Pedersen balance,
+   verified-proof cache, pipelining.
+5. **transactions_policy** — RBF, watch-only RPC surface, feature-gated cover
+   traffic, batch-verification integration.
+6. **storage** — schema v4, v2/v3→v4 migrations, mempool/peer-score
+   persistence, crash/corruption behavior.
+7. **rpc** — HTTP/TLS transport, bearer/mTLS auth, admin method classification,
+   rate limiting, batch/deadline limits, privacy-safe formatting.
+8. **testnet_services** — v0.7.0-only surface: compiled bootstrap constants,
+   seed override, faucet rate-limit persistence and node-RPC trust boundary,
+   explorer allowlists, seed health checks.
 
-## 3. Changed crypto, decoy and wallet files (exhaustive)
+Out of scope for v0.7.0: new assets/tokens/smart contracts/VM/NFTs/governance,
+mainnet operation/real-value custody, proof aggregation and algebraic batching,
+production hardware-wallet firmware, auto-update, and hosting/DNS/TLS
+provisioning for any future public testnet.
 
-The table lists every file changed or added under `crates/kostacon-crypto`,
-`crates/kostacon-wallet` and the crypto-adjacent core files in the v0.6
-working-tree delta against the v0.5.1 baseline. “New” means added in v0.6.
+## 4. Release identity and what changed in v0.7.0
 
-| File | Change | What to review |
+v0.7.0 is an audit-and-stabilization release; it adds **no** new chain
+features. Frozen identity: `PROTOCOL_VERSION = "0.7.0"`, `TX_VERSION = 3`,
+`BLOCK_VERSION = 3`, `P2P_PROTOCOL_VERSION = 3`, RPC v4 (`[4, 3]`), schema
+`"4"`, wallet v3. See [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md).
+
+Main changes (full list in [../CHANGELOG.md](../CHANGELOG.md)):
+
+* **Internal audit/stabilization findings fixed**: atomic RBF capacity
+  failure, bounded RBF history (`MAX_RBF_HISTORY = 1024`), snapshot version
+  enforcement, JSON-safe RBF snapshot encoding, RPC batch/concurrency/deadline/
+  admin gating, P2P frame preallocation/buffer release and `listen_addr`
+  validation, gossip hostname resolution removal, SPV proof-cache ordering and
+  future-timestamp/duplicate-ring-member checks.
+* **Public testnet software**: `--network testnet` preset, built-in seed/DNS
+  defaults plus `KOSTACON_TESTNET_SEEDS`, `kostacon-faucet`,
+  `kostacon-explorer`, `kostacon-testnet-health`, three-seed Docker compose
+  rehearsal, packaging/installer inclusion.
+* **Audit/verification tooling**: `kostacon-audit` crate and gate,
+  `docs/AUDIT_REPORT.md`, `docs/FORMAL_VERIFICATION.md`,
+  `docs/BUG_BOUNTY.md`, `docs/PROTOCOL_FREEZE.md`, v0.7 regression suites,
+  CI `v7_depth` job and nightly Kani job.
+* **Docs/gates**: v0.7 thresholds in `scripts/check_coverage.py` (global
+  92/88/96, crypto 96/92) and `scripts/check_mutants.py` (85), required docs
+  in `scripts/check_docs.py`, updated README/QUICKSTART/FAQ/USER_GUIDE/
+  SECURITY/SPEC/THREAT_MODEL/INVARIANTS/TRACEABILITY/TEST_PLAN/BENCHMARKS/
+  PRIVACY_ANALYSIS and testnet runbook.
+
+No audit finding forced a schema v4 or RPC API v4 migration. The AUD-004
+mempool fix changes only the JSON snapshot encoding of the RBF replacement map
+to lowercase hex keys/values; in-memory types and SQLite schema v4 are
+unchanged.
+
+## 5. Changed crypto/protocol/security files (review focus)
+
+| Area | Files (entry points) | Reviewer questions |
 |---|---|---|
-| `crates/kostacon-crypto/src/batch.rs` (new) | Parallel `verify_clsag_batch`/`verify_range_batch`; worker chunks, lowest failing index, worker panic → error | No algebraic/randomized batching, no aggregation; equivalence with single verifiers; panic handling; thread-count behavior; determinism of failure index |
-| `crates/kostacon-crypto/src/lib.rs` | Adds `batch` module/API exports and `SUPPORTED_RING_SIZES` export | No primitive/domain change; public API naming |
-| `crates/kostacon-crypto/src/ring.rs` | `DEFAULT_RING_SIZE` 8 → 16; `MAX_RING_SIZE` 16 → 32; adds `SUPPORTED_RING_SIZES = [8,16,32]` | CLSAG equations unchanged for all lengths; canonical encodings; ring length bounds; compatibility of old 8..=16 rings |
-| `crates/kostacon-crypto/src/error.rs` | Adds `CryptoError::Internal` for a failed batch worker | Fail-closed behavior; error surface |
-| `crates/kostacon-crypto/tests/hardening_properties.rs` | Ring boundary property updated to 1/2/32/33 (32 accepted, 33 rejected) | Boundary coverage; retained property coverage |
-| `crates/kostacon-crypto/tests/v6_batch_ring.rs` (new) | Batch-vs-single tests for CLSAG/range; mixed ring sizes; lowest failing index; property tests; oversized ring rejection | Whether tests actually assert equivalence and failure indices |
-| `crates/kostacon-crypto/benches/batch_verify.rs` (new) | Batch benchmarking | Claims of performance are not security evidence; measure on reviewer hardware |
-| `crates/kostacon-crypto/examples/batch_seed.rs` (new) | Batch example/seed utility | Does not affect consensus; check for misleading claims |
-| `crates/kostacon-crypto/Cargo.toml` | Benchmark/example metadata for the new targets | No dependency/security change beyond target wiring |
-| `fuzz/fuzz_targets/batch.rs` (new) | Differential fuzz target: up to 32 range proofs; batch result must equal independent verifiers | Whether the oracle is genuinely independent; input caps |
-| `fuzz/corpus/batch/valid.json` (new) | Batch fuzz corpus seed | Corpus validity, determinism |
-| `crates/kostacon-wallet/src/decoy.rs` | v0.6 calibrated `DecoyPolicy`, temporal window/jitter, age-bucket sampling, log-density weights, statistics helpers/tests; old `select_decoys` retained for compatibility/tests | Calibration estimator and threshold, age-vs-output weighting, window arithmetic and clamp, fallback branch, bucket depletion/without-replacement behavior, statistical test methodology and thresholds |
-| `crates/kostacon-wallet/src/lib.rs` | Default ring 16; `build_transaction` uses the calibrated selector and unbounded fallback; one-time subaddress API; `watch_only` module/export; scan key cache; parallel/incremental scanning and tests | No real-input/duplicate decoys; ring degradation floor; one-time index semantics; per-index keys; scan equivalence and dedup; cache lifetime (memory only); stale comments noted in §8 |
-| `crates/kostacon-wallet/src/watch_only.rs` (new) | View-key-only wallet; `can_spend() == false`; `try_spend` hard error; `spent = None`; output scan verifies commitment opening and range proof; per-address view keys; `address_index` is entry position | No path to spend/key images; spend-status semantics; foreign/wrong view-key rejection; range-proof check; whether RPC callers can misread gross balance |
-| `crates/kostacon-wallet/tests/v6_wallet.rs` (new) | Rings 8/16/32; degradation; decoy age/exclusion; one-time subaddress distinctness; watch-only scanning/spend refusal; parallel/incremental scan equality | Tests assert the claimed behavior; main-only watch case; spent-status math |
-| `crates/kostacon-wallet/tests/v6_privacy_stats.rs` (new) | 4096 one-time subaddresses: encoding/ECDH-view/view/spend key distinctness vs each other and main; SHA-256 first-byte chi-square uniformity | Statistical test design, extractor choice, thresholds; it is not a proof of unlinkability |
-| `crates/kostacon-wallet/benches/scanning.rs` (new) | Scan benchmarking | Performance-only; not privacy evidence |
-| `crates/kostacon-wallet/Cargo.toml` | Benchmark/test metadata for new targets | No dependency/security change beyond target wiring |
+| Mempool/RBF/snapshot | `crates/kostacon-core/src/mempool.rs`, `crates/kostacon-core/tests/v7_mempool_hardening.rs`, `crates/kostacon-storage/src/lib.rs`, `crates/kostacon-storage/tests/sqlite.rs` | Is replacement capacity planning atomic? Is RBF history bounded deterministically on all paths? Are unknown snapshot versions rejected without mutating live state? Is hex serde representation stable/validated? |
+| P2P frame/handshake | `crates/kostacon-net/src/protocol.rs`, `crates/kostacon-net/src/transport.rs`, `crates/kostacon-net/tests/frame_bound_probe.rs` | No preallocation from untrusted length? Large buffer released after decode? `listen_addr` bounded/validated without DNS resolution? Gossip accepts only IP/onion? |
+| RPC hardening | `crates/kostacon-rpc/src/lib.rs`, `crates/kostacon-node/src/rpc_backend.rs`, `rpc_format.rs` | Batch cap 64 and per-item rate charge? Connection cap 64? Absolute request/TLS deadline? Admin mTLS classification includes wallet-read methods? |
+| SPV | `crates/kostacon-spv/src/lib.rs`, `crates/kostacon-spv/tests/integration.rs` | Cache consulted only after full Merkle verification? Future timestamp bounded? Duplicate ring outpoints rejected without UTXO set? |
+| Testnet services | `crates/kostacon-testnet/src/*`, `crates/kostacon-testnet/src/bin/*`, `crates/kostacon-node/src/main.rs`, `docker-compose.testnet.yml`, `docker/Dockerfile.testnet` | Faucet rate-limit atomicity/fail-closed? No key custody/token leakage? Explorer allowlist and no wallet reads? `--network testnet` defaults/override safe? Rehearsal ports credentials/loopback safe? |
+| Audit metadata | `crates/kostacon-audit/src/lib.rs`, `scripts/check_docs.py`, `scripts/check_coverage.py`, `scripts/check_mutants.py`, workflows | Scope/version pins? Finding gate fail-closed? Formal status honest? Docs/CI thresholds consistent? |
+| Packaging/install | `scripts/package_release.py`, `install.sh`, `install.ps1`, `docker/Dockerfile.*`, `.github/workflows/release.yml` | New binaries included? Checksums mandatory? Docs included? Docker smoke tests? |
 
-Crypto-adjacent core enforcement (changed in v0.6):
+Crypto primitive files (`ring.rs`, `range.rs`, `commitment.rs`, `stealth.rs`,
+`keys.rs`, `hash.rs`, `batch.rs`) are semantically unchanged from v0.6.0
+except the pure `batch_workers_for` helper used by the FV-08 Kani harness.
+Wallet key handling, decoy policy, watch-only and cover traffic are unchanged
+from v0.6.0; their v0.6 evidence remains relevant and is summarized in
+[PRIVACY_ANALYSIS.md](PRIVACY_ANALYSIS.md).
 
-| File | Change | What to review |
-|---|---|---|
-| `crates/kostacon-core/src/params.rs` | `PROTOCOL_VERSION` 0.6.0; ring re-exports incl. `SUPPORTED_RING_SIZES`; decoy window/calibration constants | Constants match wallet/consensus; no unintended protocol encoding change |
-| `crates/kostacon-core/src/validation.rs` | Rings 8..=32; range and CLSAG verification via batch helpers; lowest failure index | Batch use preserves single-verification semantics; ordering of checks; no aggregation |
-| `crates/kostacon-core/src/consensus.rs` | PoUW `matmul_mod` kernel: transpose B, 4-way accumulation per reduction | Bit-identical result vs schoolbook; overflow bounds; no PoUW predicate/consensus change |
-| `crates/kostacon-core/tests/v6_core.rs` (new) | Differential matmul tests for 0..=9, remainder sizes, consensus 32, extreme values, identity/zero/max matrices, determinism and range | Test oracle independence; explicit remainder paths |
-| `crates/kostacon-core/tests/hardening.rs` | Ring-policy edges updated to 1/33; duplicate-ring checks | Test still matches consensus policy |
-| `crates/kostacon-core/benches/matmul.rs` (new) | Matmul benchmarking | Performance-only |
+## 6. Internal findings and remediation
 
-The old decoy selector (`select_decoys`, per-output gamma weights) and its
-v0.4 property/statistical tests remain in `decoy.rs`/`tests/decoy_properties.rs`.
-The wallet's `build_transaction` uses the new age-first `DecoyPolicy`; a
-reviewer should confirm no production path still uses the old per-output
-selector. (The module comments are stale; see §8.)
+All findings are internal-review findings, not external-auditor findings.
+Full descriptions, remediation and regression tests are in
+[AUDIT_REPORT.md](AUDIT_REPORT.md) §4.
 
-## 4. Other changed protocol and test files
+| ID | Severity | Summary | Status |
+|---|---|---|---|
+| AUD-001 | High | RBF capacity failure could partially mutate pool | Fixed + regression test |
+| AUD-002 | Medium | Unbounded persisted RBF replacement history | Fixed + regression test |
+| AUD-003 | Medium | Unknown mempool snapshot version accepted on restore/load | Fixed + regression test |
+| AUD-004 | High | Non-empty RBF history could not serialize to JSON | Fixed + regression test |
+| AUD-005 | High | RPC batch cost/connection cap/deadline/wallet-read admin gating | Fixed + regression tests |
+| AUD-006 | Medium | P2P frame preallocation/buffer pinning/`listen_addr` bounds | Fixed + regression tests |
+| AUD-007 | Medium | Gossip resolved attacker-chosen hostnames | Fixed + regression test |
+| AUD-008 | High | SPV proof cache could bypass re-verification | Fixed + regression tests |
 
-This list is supplied for completeness; the crypto/decoy files above are the
-required exhaustive set. Files are relative to the workspace root.
+No Critical finding was identified internally. No finding is open, deferred or
+accepted as risk.
 
-* **Core:** `crates/kostacon-core/{Cargo.toml,src/mempool.rs,src/storage.rs,src/params.rs,src/validation.rs,src/consensus.rs}`.
-  Mempool adds snapshot types and RBF; storage trait adds mempool/peer-score
-  methods; params/validation/consensus are described above.
-* **Networking:** `crates/kostacon-net/src/{lib.rs,network.rs,scoring.rs}` and
-  `crates/kostacon-net/tests/scoring.rs`. Adds peer score/event/ban types,
-  token bucket, accept-loop ban check, message-loop rate limiting and
-  score metrics; tests cover bans, penalties, persistence and expiry.
-* **Node:** `crates/kostacon-node/{Cargo.toml,src/main.rs,src/rpc_backend.rs,src/service.rs}`,
-  `examples/v6_bench.rs`, and tests
-  `tests/{v6_core_mempool.rs,v6_features.rs,v2_features.rs,hardening.rs,integration.rs,ux_rpc.rs}`.
-  Node changes add watch-only RPC/state, mempool snapshot restore/persist,
-  peer-score persist/load, cover-traffic stats, finality/partition coverage,
-  RPC API 4 handlers and feature wiring.
-* **RPC:** `crates/kostacon-rpc/src/lib.rs` (RPC API 4, supported versions
-  4/3, admin list additions `createwatchwallet`/`banpeer` and tests).
-* **SPV:** `crates/kostacon-spv/src/lib.rs` and `tests/integration.rs`
-  (range batch in transaction validation and view scanning, proof cache,
-  `verify_tx_proofs_batch`, pipelined header sync).
-* **Storage:** `crates/kostacon-storage/{Cargo.toml,src/lib.rs,tests/sqlite.rs}`
-  (schema 4, `migrate_v3_to_v4`, mempool/peer-score tables, schema-migration
-  log, migration tests).
-* **Test infrastructure:** `crates/kostacon-test-utils/src/lib.rs`
-  (fixture/default updates), `crates/kostacon-devnet/src/up.rs` and
-  `crates/kostacon-wallet-core/{src/test_rpc.rs,tests/ux_scenarios.rs}`
-  (supporting assumptions/fixtures), `crates/kostacon-node/tests/ux_rpc.rs`.
-* **Fuzz/tooling:** `fuzz/Cargo.toml`, `fuzz/fuzz_targets/rpc.rs`,
-  `scripts/generate_fuzz_corpus.py`, `.github/workflows/nightly.yml`.
-* **Build/release:** `Cargo.toml` and `Cargo.lock` (version and new targets),
-  plus the crate manifests listed above.
+## 7. Formal verification
 
-## 5. Claims and non-claims
+See [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md). Summary:
 
-### Claimed for this release (subject to the limitations in §8)
+* FV-01..FV-04 (Pedersen balance, key-image uniqueness, CLSAG
+  completeness/soundness, batch equivalence) are **HypothesisPassed** via
+  property/differential/statistical tests; they are not unbounded proofs.
+* FV-05..FV-08 (range-proof shape, subsidy bound, fee-tier bound, worker-count
+  bound) have committed Kani harnesses in inline `#[cfg(kani)]` modules at
+  `crates/kostacon-crypto/src/lib.rs` and `crates/kostacon-core/src/lib.rs`,
+  but Kani was unavailable in the packaging environment. Outcomes are
+  **NotRun**, not proven.
+* Prusti is not applied (unavailable offline; poor fit for curve/stateful/
+  IO/SQLite obligations). Non-applicability is documented; fallback tests are
+  named.
+* `FormalVerificationHarness::v070()` reports 0 proven, 4 hypothesis-passed,
+  4 not-run; `is_fully_machine_checked()` is false.
 
-* Ristretto255 Pedersen commitments, CLSAG (rings 8..=32, default 16),
-  single-value 64-bit Bulletproofs, stealth addresses, per-index key
-  derivation, key images and confidential coinbase are implemented as
-  described and covered by unit/property/integration tests. The prior
-  cryptographic primitives are unchanged; v0.6 adds parallel batch checking
-  of the same predicates and extends the ring range.
-* Wallet-driven decoy selection uses a gamma age law calibrated from eligible
-  output ages (method of moments, static fallback), age-bucket-uniform output
-  choice and a temporal window with bounded jitter, with real-input exclusion
-  and no duplicates. It is tested statistically and by property tests.
-* Batch verification is a parallel fan-out whose acceptance equals the
-  conjunction of single verifications and which reports the lowest failing
-  index; it is not algebraic batching and performs no proof aggregation.
-* One-time subaddresses use independent per-index view/spend keys; the
-  4096-address tests find no shared public linkability tag among sampled
-  addresses, and a view key for one index does not recognize other indices.
-* A watch-only wallet scans watched addresses, verifies commitments and range
-  proofs, refuses all spending, and cannot determine spent status.
-* The mempool snapshot persists across restart and is revalidated against
-  current chain state; RBF accepts only the identical key-image set at a
-  strictly higher public fee tier; failed replacements leave the original.
-* Peer scoring, per-connection token-bucket rate limiting and address-keyed
-  bans are implemented and persisted in schema v4.
-* Partition recovery within the 12-block finality depth is covered by a
-  two-node test; deeper replacements still halt.
-* Cover traffic is compile-time and runtime opt-in, emits a real
-  self-transfer of the configured amount (default 1 KST; atomic-unit flag/config;
-  0 skips) with aggregate-only statistics, and is tested for shape
-  indistinguishability from a wallet self-transfer plus a 16-vs-16 ring-age KS
-  test at the default amount. Non-default amounts are not statistically tested.
-* SPV validates headers, Merkle inclusion, range proofs/commitments and the
-  confidential balance, verifies output/fee range proofs in a parallel batch,
-  caches verified proofs and pipelines up to one next 64-header batch.
-* Storage schema v4 is additive and migrates from schema 3 in place after an
-  explicit call, preserving chain data, the finality halt and operator meta;
-  v2 still requires archival migration and resync.
-* RPC API 4 supports v3 and v4 requests and adds watch-only and peer
-  management methods; `createwatchwallet` and `banpeer` are admin-gated.
-* The PoUW matmul kernel optimization is tested to be bit-identical to the
-  schoolbook kernel; the PoUW predicate and consensus rules are unchanged.
+## 8. Verification evidence status
+
+The following table separates **what was actually run for this package** from
+**CI/nightly-defined gates whose numeric results are not claimed here**. No
+unexecuted tool result is presented as a pass.
+
+| Gate / evidence | Requirement | Definition | Status for this package |
+|---|---|---|---|
+| Workspace tests | all tests pass | `cargo test --locked --workspace --all-targets` | Run locally on the final tree (see CHANGELOG verification notes); CI also runs it |
+| v0.7 regression suites | mempool/RBF, frame bounds, audit, testnet | `cargo test -p kostacon-core --test v7_mempool_hardening`, `-p kostacon-net --test frame_bound_probe`, `-p kostacon-audit`, `-p kostacon-testnet`, node bin tests | Run locally / CI `v7_depth` |
+| Property tests | ≥20 per crypto/consensus/decoy/parser family (v0.7 target; suites organized as listed) | `properties`, `hardening_properties`, `differential`, `consensus_properties`, `parser_properties` (core/net), `decoy_properties` | Suites exist and run under CI `property`; local counts/summary in TRACEABILITY/TEST_PLAN. Tests are sampled. |
+| Differential tests | 100% agreement on generated valid cases and rejection of tampered cases | `crates/kostacon-crypto/tests/differential.rs` | Suite exists; CI property job; sampled evidence |
+| Privacy statistics | ≥100k samples; χ²/KS; subaddress; cover traffic | `decoy.rs` 100k tests, `v6_privacy_stats.rs` (4,096 subaddresses), `v6_features.rs` cover-traffic tests | Deterministic suite exists; v0.6 numbers recorded in PRIVACY_ANALYSIS; cover-traffic feature-gated in CI |
+| Fuzzing | 0 crashes, ≥4h, ≥1000 inputs | `fuzz/` targets (tx_json, block_json, frame, rpc, storage, spv, onion, batch), `scripts/generate_fuzz_corpus.py`, nightly workflow | CI/nightly-defined; not run locally (cargo-fuzz unavailable/offline). No 4h result is claimed here. |
+| Coverage | global line/branch/function ≥92/88/96; crypto ≥96/92 | `cargo llvm-cov --workspace --lcov --output-path target/lcov.info`; `scripts/check_coverage.py` | Thresholds enforced in script/CI; local cargo-llvm-cov unavailable, numeric result not claimed |
+| Mutation | ≥85% crypto and core | `cargo mutants`; `scripts/check_mutants.py` | Nightly workflow and threshold script; local cargo-mutants unavailable, numeric result not claimed |
+| Kani | bounded helpers proven or documented fallback | `cargo kani -p kostacon-crypto`, `-p kostacon-core` | Not run locally; nightly `formal` job configured; outcomes `NotRun` |
+| Docs/links | all required docs/installers/compose/workflows exist, local links valid | `python scripts/check_docs.py` | Run locally; must pass before release |
+| Lockfile/versions | all workspace packages at 0.7.0, pinned deps | `python scripts/check_lockfile.py` | Run locally; must pass before release |
+| Packaging/install | archive includes new binaries/docs; checksum enforced | `scripts/package_release.py`, `install.sh`, `install.ps1`; CI `install-test` | CI-defined/release workflow; scripts updated for v0.7.0 |
+
+## 9. Reproducing the build and checks
+
+Requirements: Rust stable (edition 2021; tested with rustc/cargo 1.99.1), pinned
+`Cargo.lock`, Python 3. Commands work offline once the cargo cache is present.
+
+```sh
+# Full tests (Windows note: if the local temp dir is restricted, point TMP/TEMP
+# at a writable directory such as target/tmp)
+cargo test --offline --locked --workspace --all-targets
+
+# v0.7 focused checks
+cargo test --offline --locked -p kostacon-core --test v7_mempool_hardening
+cargo test --offline --locked -p kostacon-net --test frame_bound_probe --lib
+cargo test --offline --locked -p kostacon-audit
+cargo test --offline --locked -p kostacon-testnet
+
+# Docs, lockfile, scripts
+python scripts/check_docs.py
+python scripts/check_lockfile.py
+python scripts/generate_fuzz_corpus.py --count 1000 --targets tx_json,frame,rpc,storage,spv,onion,batch
+```
+
+CI/nightly-only gates (require tools not bundled in the offline packaging
+environment): `cargo llvm-cov` + `scripts/check_coverage.py`, `cargo mutants` +
+`scripts/check_mutants.py`, `cargo fuzz run ... -max_total_time=14400`,
+`cargo kani -p kostacon-crypto` / `-p kostacon-core`. See
+[TEST_PLAN.md](TEST_PLAN.md) for procedures and exact workflows.
+
+## 10. Testnet services audit notes
+
+* **Bootstrap validation**: `validate_seed` checks `host:port`/`[v6]:port`
+  shape without DNS resolution; `TestnetConfig::validate` rejects non-testnet
+  networks/empty seed sets/zero ports; runtime validates the built-in preset
+  and protocol identity before starting. `KOSTACON_TESTNET_SEEDS` is parsed
+  and deduplicated preserving order. Hostnames are operator seed inputs, not
+  gossip inputs.
+* **Faucet**: `Faucet::grant_at` validates address via the backend, enforces
+  per-address cooldown and optional sliding hourly cap, persists state before
+  send, rolls back on send failure, keeps grant with warning on mining failure;
+  corrupt state fails closed. State file schema is `FAUCET_STATE_SCHEMA = 1`
+  (not chain storage). `NodeRpcFaucet` validations require 64-hex txid/block
+  hashes and boolean `isvalid`. HTTP POST endpoint accepts JSON/form address;
+  GET grant is rejected; errors are sanitized; no address/body logging.
+* **Explorer**: chain-public allowlist, strict 64-hex txid/block selectors,
+  read-only GET, HTML escaping, no wallet-read RPCs, no address balances.
+* **Health**: parses `NAME=URL`, HTTP GET `/health`, extracts node fields,
+  treats halted/unhealthy as failure; timeout bounds checked; JSON/text output.
+* **Docker rehearsal**: all host ports bound to `127.0.0.1`, node RPC not
+  published publicly, throwaway credentials documented as local-only,
+  `--bootstrap-blocks` documented as startup-only rehearsal behavior.
+* **Public deployment**: DNS/seed/faucet/explorer hostnames are reserved
+  defaults and not verified live in this package; operators must deploy and
+  health-check them and update status before claiming availability.
+
+## 11. Claims and non-claims
+
+### Claimed for this release (with limits)
+
+* v0.7.0 is an unaudited, testnet-only stabilization release; README,
+  SECURITY, AUDIT_PACKAGE and AUDIT_REPORT state this truthfully.
+* Protocol identity is `0.7.0`; frozen wire/RPC/schema formats are unchanged
+  from v0.6.0 except the JSON-safe RBF snapshot encoding fix (no schema/RPC
+  migration).
+* The eight internal findings AUD-001..008 are fixed and covered by named
+  regression tests; the audit gate reports `UnauditedTestnet` with only the
+  expected audit-not-completed/unpublished-report violations.
+* `kostacon-testnet` implements the bootstrap defaults, faucet, explorer and
+  health probe; the Docker rehearsal provides a reproducible three-seed test
+  network; `--network testnet` works without manual `--seed`.
+* Formal-verification status is honestly recorded: 0 proven, 4 test-backed
+  hypotheses, 4 Kani obligations not run; Prusti non-applicability documented.
+* Existing v0.6 privacy statistics (100k decoy χ²/KS, 4,096 subaddresses,
+  cover-traffic shape/distribution) and v0.6 benchmarks remain the latest
+  recorded measurements; they are testnet/engineering evidence, not audits.
+* Test/docs/gate thresholds are updated for v0.7.0 (coverage 92/88/96 global,
+  96/92 crypto; mutation 85%; docs required list; CI v7_depth).
 
 ### Not claimed
 
-* **No independent external audit has been performed.** No claim that the
-  cryptography, consensus, wallet, networking or storage has no
-  vulnerabilities. This package is not a certification.
-* **No machine-checked proof** (Kani/Prusti/Creusot or other). Manual proof
-  sketches plus property, differential and statistical tests only. Kani was
-  not run because it was unavailable.
-* **No mainnet readiness, real-value safety or production TPS/soak
-  guarantee.** Benchmark results are single-workstation, small-chain and
-  initial-difficulty where present.
-* **No new assets, tokens, smart contracts or VM.** No ZK-SNARK/STARK, no
-  post-quantum security.
-* **No proof aggregation, Bulletproofs+ or algebraic batch verification.**
-  Batch verification verifies every proof separately and only parallelizes
-  the work.
-* **No hardware-wallet implementation.** A design-only interface plan is in
-  [HARDWARE_WALLET.md](HARDWARE_WALLET.md) (a planned `HardwareSigner` trait for
-  a later release); v0.6.0 implements no Ledger/Trezor transport, device
-  firmware or signing app. The watch-only wallet is not a hardware wallet and
-  no device protocol is included.
-* **No mobile client, no embedded Tor/arti/I2P**, no mixnet, no
-  checkpoint/signed finality, no authenticated Dandelion++ stem graph, no
-  production fee market, no SPV fork following or multi-peer header
-  selection, no compact filters/PIR.
-* **No authenticated peer identities or Sybil-resistant banning.** Peer
-  scores and bans are address-keyed (source port included), inbound has no
-  per-IP cap, and the rate limit counts messages, not bytes.
-* **No guarantee that decoy selection hides real spends.** Gamma calibration
-  and the temporal window are heuristics; the v0.6 tests validate the fitted
-  law against output-age supply, not real-spend ages. See §8.
-* **No compatibility with Monero or Pearl**, and no ML-training utility for
-  PoUW. PoUW's “useful” computation is a deterministic matmul circuit only.
-* **No persistence of watch-only state across restart**, and no guarantee
-  that a watch-only balance is a spendable or final balance.
-* **No atomic wallet save, memory zeroization or secure element.** Secrets
-  exist in process memory.
+* **No external audit**, auditor sign-off, certification, C4-style review,
+  bug-bounty payout guarantee or independent reproduction.
+* **No machine-checked proof** of CLSAG, Bulletproofs, consensus or stateful
+  invariants; Kani harnesses were not executed in packaging.
+* **No mainnet readiness**, real-value safety, exchange integration, tokens,
+  smart contracts, VM, NFTs or governance.
+* **No live public testnet hosting guarantee**: reserved hostnames are not
+  verified reachable; faucet/explorer public URLs are not operated by this
+  package.
+* **No proof aggregation/algebraic batching, GPU acceleration or hardware
+  wallet implementation** (hardware interface is design-only).
+* **No local fuzz/coverage/mutation numeric pass claimed** unless a tool run is
+  recorded in CHANGELOG; those gates are CI/nightly-defined and may be pending
+  in the packaging environment.
+* **No claim that statistical privacy tests prove anonymity** or that decoy
+  policy defeats a global chain analyst.
 
-## 6. Pre-mainnet audit scope
+## 12. Pre-mainnet future audit scope and logistics
 
-Before real-value use, an independent auditor should cover at least the
-following. This is the explicit pre-mainnet scope; **none of it has been
-externally completed**.
+Before any future mainnet consideration (not v0.7.0), commission an
+independent auditor. Suggested review order:
 
-1. **Crypto and decoy layer (primary v0.6 focus):** every changed file in §3
-   — `batch.rs` equivalence and fail-closed behavior; ring-range constants
-   and validation; the PoUW matmul differential; the calibrated decoy
-   estimator, temporal window and fallback; age-bucket sampling; one-time
-   subaddress key separation and the 4096-address tests; watch-only scan and
-   spend boundary. Include the existing carry-over review of CLSAG,
-   Bulletproofs, Pedersen, stealth/subaddress, coinbase and generator
-   derivation.
-2. **Consensus/value conservation:** validation order and batch integration,
-   key-image uniqueness under RBF, range/fee proofs, coinbase schedule,
-   PoW/PoUW engine separation, fork choice, finality-depth guard and
-   partition/reorg behavior.
-3. **Mempool/RBF/persistence:** identical-key-image and strictly-higher-tier
-   rule, validation-before-replace, snapshot restore revalidation/TTL/counters,
-   corruption handling, reorg rebuild, and crash behavior at the chain/snapshot
-   boundary.
-4. **Networking:** peer scoring/penalty arithmetic and ban enforcement,
-   address-keyed identity limitations, token-bucket/per-connection semantics,
-   inbound slot handling, discovery caps, Dandelion++, partition recovery and
-   cover-traffic noticeability.
-5. **SPV:** header validation and pipelining, Merkle/proof binding, range
-   batch and commitment/balance checks, view scanning, proof cache and the
-   documented absence of CLSAG/UTXO/cross-transaction key-image checks and
-   fork following.
-6. **Storage and migration:** schema gate, v3→v4 transaction/atomicity and
-   preservation claims, v2 archival path, downgrade behavior, integrity
-   checks, unencrypted-at-rest exposure and SQLite durability settings.
-7. **RPC/wallet secrets:** API 4 compatibility, TLS/mTLS/bearer enforcement,
-   admin gating of `createwatchwallet`/`banpeer`, watch-only output exposure,
-   wallet KDF/AEAD, export/import, seed disclosure and log/response privacy.
-8. **Tests/claims/evidence:** whether tests assert the claims, whether the
-   statistical tests are sound, CI feature coverage, fuzz targets,
-   deterministic corpus, benchmark methodology and the limits of every
-   “anonymous” or “verified” statement.
+1. Read [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md), [AUDIT_REPORT.md](AUDIT_REPORT.md)
+   and [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md) first.
+2. Cryptography/key handling (`crates/kostacon-crypto`, wallet
+   `decoy.rs`/`lib.rs`, `watch_only.rs`).
+3. Consensus/validation/PoUW/mempool (`crates/kostacon-core`), storage
+   (`crates/kostacon-storage`), SPV (`crates/kostacon-spv`).
+4. P2P/Dandelion++/Tor (`crates/kostacon-net`) and RPC HTTP/TLS auth
+   (`crates/kostacon-rpc`, `crates/kostacon-node/src/rpc_*`).
+5. v0.7 testnet services (`crates/kostacon-testnet`) and deployment scripts.
+6. Reproduce tests, property/differential/statistical suites, fuzz/corpus,
+   coverage/mutation/Kani gates, and review the honest limitations in
+   [THREAT_MODEL.md](THREAT_MODEL.md), [INVARIANTS.md](INVARIANTS.md) and
+   [PRIVACY_ANALYSIS.md](PRIVACY_ANALYSIS.md).
 
-Separately, before any mainnet launch, the v0.5 wallet frontends
-(wallet-core/CLI/TUI/GUI), devnet tooling and installers require their own
-security/UX review; they are outside this protocol audit scope. Hardware
-wallet support is absent and would need a separate design/audit. Mobile,
-embedded Tor and production/multi-host performance remain out of scope.
+Expected auditor deliverables: written severity-labelled report tied to source
+locations; PoCs/reproduction; reviewed commit/file list and uncovered areas;
+re-test statement for remediated Critical/High findings; public-disclosure
+recommendation and redacted report suitable for `docs/AUDIT_REPORT.md`. Access
+to source at the exact tagged commit and build instructions in §9 should be
+provided. The engagement should explicitly state whether it covers only
+v0.7.0 or also the testnet infrastructure and docs.
 
-## 7. Suggested review order and questions for auditors
+## 13. Release exit criteria for an "audited" claim
 
-1. **Crypto/batch/ring:** read `batch.rs`, `ring.rs`, the range verifier and
-   `validation.rs` batch call sites. Check no aggregated/randomized equation
-   is used, worker panics fail closed, lowest-index reporting is correct, ring
-   bounds are enforced at every boundary, and CLSAG/range equations are
-   unchanged. Check the v0.6 matmul kernel against the schoolbook oracle for
-   remainder sizes and overflow.
-2. **Decoys/wallet:** read `decoy.rs` and `build_transaction`. Recompute the
-   calibration estimator, window arithmetic and fallback; verify the age-first
-   vs per-output distinction; check input selection's interaction with old
-   inputs and the temporal cap; check one-time subaddress index semantics and
-   whether any view key/tag links indices; check watch-only cannot reach a
-   spend or key-image path.
-3. **Mempool/RBF/persistence:** read `mempool.rs` (`add_at`, snapshot,
-   restore) and storage/node persistence. Check conflict detection, exact
-   key-image-set equality, tier-only ordering, validation exclusions,
-   removal-after-validation, TTL/sequence restoration and crash windows.
-4. **Networking:** read `scoring.rs`, network accept/read paths and node
-   persistence. Check score transitions, ban checks before slots, token-bucket
-   edge cases, whether source-port/IP rotation evades enforcement, whether
-   inbound/peer-score state is bounded, and whether partition handling can
-   bypass the finality guard.
-5. **SPV:** read `validate_spv_transaction`, `verify_tx_proof`,
-   `sync_headers` and the range batch. Check the missing CLSAG/UTXO checks are
-   correctly disclosed, pipelining cannot accept an unvalidated header, and
-   the proof cache cannot return a false success.
-6. **Storage/RPC:** read the schema gate, `migrate_v3_to_v4`, RPC API 4
-   parsing, admin list and watch-only handlers. Check direct-open/refusal
-   paths, data preservation, mTLS gating and response privacy.
+All must hold before `AuditStatus` becomes `Completed` / posture `Audited`:
 
-Questions we would like an auditor to answer explicitly:
+- [ ] External auditor engaged; report delivered, public URL recorded,
+      auditor named in `AuditReport`.
+- [ ] Scope covers all in-scope areas in §3 at the exact release commit.
+- [ ] No open/deferred Critical/High finding; fixed Critical/High findings
+      have regression tests; Medium/Low deferred/accepted items have written
+      disposition notes; `kostacon-audit` gate returns no violations.
+- [ ] Auditor re-test statement for every remediated Critical/High finding.
+- [ ] Formal-verification register updated with actual tool runs (or
+      documented non-applicability); no unexecuted proof claimed.
+- [ ] Fuzz/coverage/mutation results for the release recorded from actual
+      runs; docs/changelog synchronized.
+- [ ] `PROTOCOL_FREEZE.md` and CHANGELOG record any hard-fork/migration.
+- [ ] Truthful testnet/mainnet posture statement updated; an audit alone does
+      not make testnet coins real-value or authorize mainnet operation.
 
-* **Batch/rings:** Can any batch accept a proof set that single verification
-  would reject, or reject one that singles accept? Can a worker panic or an
-  empty/mixed batch turn into acceptance? Is any form of algebraic batching or
-  proof aggregation actually used? Are all consensus and wallet ring bounds
-  consistent at 8..=32, and is any old 8..=16 assumption still enforced?
-* **Decoys:** Is the calibration estimator statistically sound for the
-  distribution it targets? Does age-first selection actually give the claimed
-  age marginal after bucket depletion? Under what real-spend-age distribution
-  can the fresh-decoy or old-decoy attack identify the real input? Does the
-  oldest-first input order or the small-chain fallback break the temporal-cap
-  claim? Does the temporal cap make long-held inputs uniquely identifiable?
-  Are the 100k-sample chi-square/KS thresholds and test data meaningful?
-* **Subaddresses/watch-only:** Do per-index keys truly avoid a shared public
-  linkability tag, including ECDH view keys? Can a view key for one index
-  recognize another index? Can a watch-only wallet ever create a key image,
-  sign, spend or derive spent status? Does any RPC leak more than the intended
-  watched-output data? Is the gross-balance/`spent = None` presentation
-  unambiguous?
-* **Mempool/RBF:** Can a transaction with a non-identical input set or an
-  equal/lower tier replace an entry under any ordering or race? Is the old
-  entry ever removed before validation? Does restore ever accept a stale,
-  mined, conflicting or tampered transaction? What is lost on a crash between
-  chain commit and snapshot commit? Is the replaced-by map bounded?
-* **Peer scoring/DoS:** What is the cost of evading an address-keyed ban by
-  changing source port/IP? Can one host fill inbound slots? Is the rate limit
-  effective against byte-heavy or verification-expensive messages? Are the
-  score table, ban table or persisted state bounded? Does ban expiry
-  rehabilitate a peer? Are NAT-shared peers falsely banned?
-* **Partition/SPV:** What happens with a losing branch of 13 or more blocks?
-  Can a peer manipulate the headers-first/fork-discovery path to bypass the
-  finality guard? Can a malicious SPV peer make the client accept an invalid
-  spend or a false balance, and are those limits accurately documented? Can
-  pipelined header delivery cause a header to be accepted without validation
-  or unbounded buffering?
-* **Crash/migration/RPC:** Does v3→v4 preserve every chain row, halt, meta key
-  and integrity check, and is the migration atomic under a crash? Is the v2
-  archival path safe and clearly non-upgrading for coins? Can a direct open or
-  rerun silently reinterpret data? Are the new admin methods correctly gated,
-  and can watch-only/peer-management RPC leak secrets or bypass auth?
-* **Claims/evidence:** Do the tests actually assert the properties, or do they
-  restate implementation formulas? Are the statistical and fuzz tests
-  meaningful, and are they in the default/feature CI matrix? Are the
-  statements in the four v0.6 documents consistent with the code, especially
-  where comments still use older ring/gamma wording?
+Until every item is satisfied, v0.7.0 remains **unaudited testnet software**.
 
-## 8. Reproducing the evidence, limitations and stale documentation
+## 14. Related documents
 
-The checked-in performance reports use Windows 10 Pro 22H2, Intel Core
-i3-12100 (4 cores/8 logical CPUs), rustc/cargo 1.99.1 and a release profile;
-other hosts will differ. v0.6 did not add a production soak claim. The
-following commands reproduce the intended evidence; they are not asserted as
-already run for this documentation update.
-
-Focused v0.6 suites:
-
-~~~powershell
-cargo test --offline --locked -p kostacon-crypto --test v6_batch_ring
-cargo test --offline --locked -p kostacon-core --features pouw --test v6_core
-cargo test --offline --locked -p kostacon-net --test scoring
-cargo test --offline --locked -p kostacon-node --test v6_core_mempool
-cargo test --offline --locked -p kostacon-node --test v6_features
-cargo test --offline --locked -p kostacon-node --features cover_traffic --test v6_features cover_traffic_is_indistinguishable_from_wallet_self_transfer -- --nocapture
-cargo test --offline --locked -p kostacon-wallet --test v6_wallet
-cargo test --offline --locked -p kostacon-wallet --test v6_privacy_stats
-cargo test --offline --locked -p kostacon-wallet --lib decoy::tests -- --nocapture
-cargo test --offline --locked -p kostacon-spv --test integration
-cargo test --offline --locked -p kostacon-storage --test sqlite
-~~~
-
-Default, feature, format and lint checks:
-
-~~~powershell
-cargo fmt --all -- --check
-cargo clippy --offline --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --offline --locked --workspace --all-targets
-cargo test --offline --locked -p kostacon-core --no-default-features --features pouw
-cargo test --offline --locked -p kostacon-node --no-default-features --features pouw
-cargo test --offline --locked -p kostacon-net --features tor
-cargo test --offline --locked -p kostacon-rpc --features tls
-cargo test --offline --locked -p kostacon-node --features tls --test tls_integration
-cargo test --offline --locked -p kostacon-node --features cover_traffic --test v2_features
-cargo test --offline --locked -p kostacon-node --no-default-features --features pouw,tor,tls,cover_traffic --no-run
-cargo test --offline --locked -p kostacon-node --test fuzz_corpus -- --nocapture
-~~~
-
-Coverage, mutation and nightly fuzz gates are defined by
-`scripts/check_coverage.py`, `scripts/check_mutants.py` and
-`.github/workflows/`; they require external tools/CI artifacts and are not
-claimed here. The `fuzz/` workspace is separate from the offline workspace
-build; the v0.6 batch target needs `libfuzzer-sys`.
-
-**Evidence status.** Test names in this package and in the three companion
-v0.6 documents were checked against the checked-in Rust sources; the v0.6
-tests and fuzz target exist. No v0.6 test, coverage, mutation or fuzz-campaign
-result is asserted by these documents. Earlier release results recorded in
-[CHANGELOG.md](../CHANGELOG.md) do not establish v0.6 status. A release gate is
-not satisfied until the relevant CI jobs and the external audit are complete
-and their artifacts attached.
-
-**Limitations and known gaps (mainnet-blocking; severity is for real-value
-use).**
-
-| Gap | Why it matters | Current status |
-|---|---|---|
-| No independent external audit | Unknown implementation/protocol defects; critical for real funds | Package ready; audit not performed |
-| No machine-checked proof; Kani unavailable/not run | Assurance rests on manual arguments and tests | Manual proofs + property/differential/statistical tests only |
-| Calibration targets output-age supply, not observed spend ages | Fresh-decoy attacks when real spends are younger than supply; the v0.6 health/static test does not measure real spending | Quantified in THREAT_MODEL §4.3; empirical calibration deferred |
-| Temporal cap exposes real inputs older than the cap; oldest-first tie order can select old inputs; small-chain fallback removes cap | Age alone can identify the real input for long-held outputs | Documented; no dedicated end-to-end privacy test for fallback/old-input interaction |
-| Ring default 16, range 8..=32 | Small anonymity set; larger rings do not fix distribution mismatch | Implemented/tested; no anonymity proof |
-| Watch-only gross balance, entry-position `address_index`, no persistence | Operators may mistake gross for spendable; labels may not match derivation indices | Documented/tested for core claims; UX disclosure incomplete |
-| RBF is node-local and tier-only; replaced-by map unbounded; crash can revert a replacement | No consensus finality; fee bump within tier impossible; memory growth | Implemented/tested for acceptance; residual documented |
-| Mempool persistence is best-effort; chain/snapshot separate transactions; `synchronous = NORMAL` | Recent pending txs or score updates can be lost on a crash | Restore tests cover stale/corrupt/expired; no commit-boundary fault injection |
-| Peer scoring/bans are address-keyed; no per-IP inbound cap; rate limit per message; sticky bans; unbounded score table | Port/IP rotation evades bans; one host can fill inbound slots; byte-heavy flood cost | Scoring/rate tests pass in code; DoS resistance is incomplete |
-| Partition deeper than 12 blocks halts; no automatic healing test | Liveness requires operator; possible chain-split confusion | v0.6 tests an 18-vs-2 fork only |
-| SPV lacks CLSAG/UTXO checks, multi-peer selection, fork following; pipelining edge cases untested | Malicious miner/peer can feed invalid spends or withhold; privacy/availability limited | Documented; range-proof/commitment validation and batch test present |
-| Schema v3→v4 has no commit-boundary fault-injection test; v2 archive ends at v4 but requires resync | Migration failure behavior argued, not fault-tested; v2 coins not preserved | v3→v4 preservation/refusal tests present |
-| Unencrypted chain, mempool, peer-score data and WAL/SHM; wallet secrets in memory; no secure element | Datadir/host compromise exposes data; no zeroization | Documented; outside v0.6 cryptographic claims |
-| Cover traffic default 1 KST (configurable atomic amount)/tier 0/interval; burn above floor; observable stats | Not indistinguishability from arbitrary payments; can cost funds; non-default amounts may change shape and are untested statistically | Tested for shape + default-amount ring-age KS; residual in THREAT_MODEL §4.5 |
-| Tor is external SOCKS5 only; no global passive-observer protection | Network metadata remains; local proxy trusted | Optional, documented |
-| No hardware-wallet implementation; no mobile; v0.5 frontends/devnet not re-audited here | End-user security depends on separate frontend review | Plan/interface-level only for hardware; separate UX review required |
-| Stale inline documentation | Older wording may remain in less-travelled comments/tests despite the v0.6 audit pass | The v0.6 pass corrected the default-ring, `wallet_set_ring_size`, wallet builder/decoy, schema/RPC and `--migrate-storage` help examples. Auditors should grep for `8..=16`, `schema v3`, `RPC API v3` and `gamma(k=19.28` and treat v0.6 code plus tests as authoritative |
-| CI coverage/mutation/fuzz results not attached for v0.6 | Release gate evidence incomplete | Gates defined; pending CI |
-| No checkpoints, signed finality, production fee market, authenticated peer identity, SPV fork following or UTXO pruning | Production security/liveness assumptions remain | Out of scope for v0.6 |
-
-Residual-risk detail and mitigations are in
-[THREAT_MODEL.md](THREAT_MODEL.md); invariant-level evidence is in
-[INVARIANTS.md](INVARIANTS.md) and [TRACEABILITY.md](TRACEABILITY.md). Do not
-treat this package as a certification.
+* [AUDIT_REPORT.md](AUDIT_REPORT.md),
+  [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md)
+* [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md),
+  [SPEC.md](SPEC.md), [INVARIANTS.md](INVARIANTS.md),
+  [TRACEABILITY.md](TRACEABILITY.md), [TEST_PLAN.md](TEST_PLAN.md)
+* [TESTNET.md](TESTNET.md), [BUG_BOUNTY.md](BUG_BOUNTY.md),
+  [HARDWARE_WALLET.md](HARDWARE_WALLET.md),
+  [HARDWARE_WALLET.md](HARDWARE_WALLET.md)
+* [BENCHMARKS.md](BENCHMARKS.md), [PRIVACY_ANALYSIS.md](PRIVACY_ANALYSIS.md),
+  [THREAT_MODEL.md](THREAT_MODEL.md)
+* [../README.md](../README.md), [../SECURITY.md](../SECURITY.md),
+  [../CHANGELOG.md](../CHANGELOG.md), [../BUG_BOUNTY.md](../BUG_BOUNTY.md),
+  [../PROTOCOL_FREEZE.md](../PROTOCOL_FREEZE.md)

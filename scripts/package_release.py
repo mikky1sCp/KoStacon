@@ -9,7 +9,10 @@ The release contains:
   kostacon-wallet-gui / .exe
   kostacon-devnet / .exe               one-command local devnet + faucet
   kostacon-doctor / .exe               diagnostics
-  README.md, QUICKSTART.md, LICENSE
+  kostacon-faucet / .exe               testnet faucet service
+  kostacon-explorer / .exe             testnet read-only explorer
+  kostacon-testnet-health / .exe       testnet seed health probe
+  README.md, QUICKSTART.md, FAQ.md, SECURITY.md, BUG_BOUNTY.md, PROTOCOL_FREEZE.md, LICENSE
   install.sh (Unix) and install.ps1 + install.bat (Windows)
 
 Usage:
@@ -43,8 +46,19 @@ BINS = [
     "kostacon-wallet-gui",
     "kostacon-devnet",
     "kostacon-doctor",
+    "kostacon-faucet",
+    "kostacon-explorer",
+    "kostacon-testnet-health",
 ]
-DOCS = ["README.md", "QUICKSTART.md", "LICENSE"]
+DOCS = [
+    "README.md",
+    "QUICKSTART.md",
+    "FAQ.md",
+    "SECURITY.md",
+    "BUG_BOUNTY.md",
+    "PROTOCOL_FREEZE.md",
+    "LICENSE",
+]
 
 
 def workspace_version() -> str:
@@ -99,6 +113,8 @@ def build_binaries(target: str) -> None:
             "kostacon-wallet-tui",
             "-p",
             "kostacon-wallet-gui",
+            "-p",
+            "kostacon-testnet",
         ],
     ]
     for cmd in commands:

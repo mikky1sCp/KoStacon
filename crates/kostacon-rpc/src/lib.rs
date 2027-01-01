@@ -61,13 +61,27 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum number of JSON-RPC calls accepted in one HTTP batch request.
+pub const MAX_BATCH_ITEMS: usize = 64;
+/// Maximum simultaneous accepted RPC connections (plain HTTP and TLS).
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Absolute deadline for reading one plaintext or TLS HTTP request.
+#[cfg(not(test))]
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+/// Absolute deadline for completing a TLS handshake.
+#[cfg(all(feature = "tls", not(test)))]
+const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
+#[cfg(all(feature = "tls", test))]
+const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
 /// KoStacon JSON-RPC API version implemented by this crate (v0.6.0: 4).
 pub const RPC_API_VERSION: u32 = 4;
 /// API versions accepted by the v0.6.0 server: current v4 plus v3 for
@@ -80,10 +94,10 @@ fn api_version_supported(v: u32) -> bool {
 pub const API_VERSION_HEADER: &str = "x-kostacon-api-version";
 pub const AUTH_HEADER: &str = "authorization";
 
-/// Methods that touch wallet secrets or irreversibly change node state. They
-/// always require the bearer token (when configured) and additionally require
-/// a verified mTLS client certificate when
-/// [`RpcConfig::require_mtls_for_admin`] is true.
+/// Methods that expose wallet-confidential state, touch wallet secrets, or
+/// irreversibly change node state. They always require the bearer token (when
+/// configured) and additionally require a verified mTLS client certificate
+/// when [`RpcConfig::require_mtls_for_admin`] is true.
 pub const ADMIN_METHODS: &[&str] = &[
     "exportwallet",
     "importwallet",
@@ -97,6 +111,16 @@ pub const ADMIN_METHODS: &[&str] = &[
     "setringsize",
     "createwatchwallet",
     "banpeer",
+    "getinfo",
+    "getblockchaininfo",
+    "getbalance",
+    "getwalletinfo",
+    "getwalletoutputs",
+    "gethistory",
+    "getsubaddresses",
+    "getaddresses",
+    "watchonlybalance",
+    "watchonlyoutputs",
 ];
 
 /// Per-IP token-bucket rate limit for JSON-RPC and metrics requests.
@@ -232,11 +256,19 @@ impl RateLimiter {
 
     /// Returns `Ok(())` when the request is allowed, or `Err(retry_after_secs)`.
     fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        self.check_n(ip, 1)
+    }
+
+    /// Consume `count` tokens atomically. Used so a JSON-RPC batch is charged
+    /// once per batch item rather than once per HTTP request. Returns
+    /// `Err(retry_after_secs)` without consuming when the bucket is too small.
+    fn check_n(&self, ip: IpAddr, count: usize) -> Result<(), u64> {
         let rate = self.config.max_requests_per_second as f64;
         if rate <= 0.0 {
             return Ok(());
         }
-        let capacity = (self.config.burst.max(1)) as f64;
+        let capacity = self.config.burst.max(1) as f64;
+        let cost = count.max(1) as f64;
         let now = Instant::now();
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if buckets.len() > 4096 {
@@ -250,11 +282,11 @@ impl RateLimiter {
         let elapsed = now.duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * rate).min(capacity);
         bucket.last = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+        if bucket.tokens >= cost {
+            bucket.tokens -= cost;
             Ok(())
         } else {
-            let wait = (1.0 - bucket.tokens) / rate;
+            let wait = (cost - bucket.tokens) / rate;
             Err((wait.ceil() as u64).max(1))
         }
     }
@@ -331,6 +363,18 @@ pub struct RpcServer {
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     tls_enabled: bool,
+    active_connections: Arc<AtomicUsize>,
+}
+
+/// Decrements the active-connection count when a handler thread exits.
+struct ActiveConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl RpcServer {
@@ -387,12 +431,25 @@ impl RpcServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = shutdown.clone();
         let limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let active_accept = active_connections.clone();
         let join = thread::spawn(move || loop {
             if shutdown_thread.load(Ordering::SeqCst) {
                 break;
             }
             match listener.accept() {
                 Ok((stream, peer)) => {
+                    // Bound admitted connections before any request work. The
+                    // accept loop is the only incrementer, so the load/add pair
+                    // cannot race with another accept.
+                    if active_accept.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+                        drop(stream);
+                        continue;
+                    }
+                    active_accept.fetch_add(1, Ordering::SeqCst);
+                    let connection_guard = ActiveConnectionGuard {
+                        active: active_accept.clone(),
+                    };
                     // On Windows accepted sockets inherit the listener's
                     // non-blocking mode; every connection handler (plain HTTP
                     // and the multi-round-trip TLS handshake) expects blocking
@@ -403,27 +460,34 @@ impl RpcServer {
                     let limiter = limiter.clone();
                     #[cfg(feature = "tls")]
                     let tls_runtime = tls_runtime.clone();
-                    thread::spawn(move || {
-                        let _ = stream.set_nodelay(true);
-                        #[cfg(feature = "tls")]
-                        if let Some(tls_config) = tls_runtime {
-                            let _ = serve_tls_connection(
-                                stream, tls_config, backend, config, limiter, peer,
+                    // If spawning fails, the closure (and its guard) is dropped
+                    // by `Builder::spawn`, releasing the slot again.
+                    let _ = thread::Builder::new()
+                        .name("kostacon-rpc-conn".into())
+                        .spawn(move || {
+                            let _connection_guard = connection_guard;
+                            let _ = stream.set_nodelay(true);
+                            #[cfg(feature = "tls")]
+                            if let Some(tls_config) = tls_runtime {
+                                let _ = serve_tls_connection(
+                                    stream, tls_config, backend, config, limiter, peer,
+                                );
+                                return;
+                            }
+                            #[cfg(not(feature = "tls"))]
+                            let _ = &tls_runtime;
+                            let mut stream = stream;
+                            let _ = stream.set_read_timeout(Some(REQUEST_DEADLINE));
+                            let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
+                            let _ = handle_connection(
+                                &mut stream,
+                                &*backend,
+                                &config,
+                                &limiter,
+                                peer.ip(),
+                                false,
                             );
-                            return;
-                        }
-                        #[cfg(not(feature = "tls"))]
-                        let _ = &tls_runtime;
-                        let mut stream = stream;
-                        let _ = handle_connection(
-                            &mut stream,
-                            &*backend,
-                            &config,
-                            &limiter,
-                            peer.ip(),
-                            false,
-                        );
-                    });
+                        });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -436,6 +500,7 @@ impl RpcServer {
             shutdown,
             join: Some(join),
             tls_enabled,
+            active_connections,
         })
     }
 
@@ -454,6 +519,11 @@ impl RpcServer {
     pub fn tls_enabled(&self) -> bool {
         self.tls_enabled
     }
+
+    /// Number of connection handlers currently active (diagnostics/tests).
+    pub fn active_connection_count(&self) -> usize {
+        self.active_connections.load(Ordering::SeqCst)
+    }
 }
 
 /// Accept one TLS connection: complete the handshake, record whether the
@@ -467,21 +537,24 @@ fn serve_tls_connection(
     limiter: Arc<RateLimiter>,
     peer: SocketAddr,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let conn = rustls::ServerConnection::new(tls_config)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
     // Drive the handshake explicitly so we can inspect the client certificate
     // before dispatching any request.
-    let handshake_deadline = Instant::now() + Duration::from_secs(15);
+    let handshake_deadline = Instant::now() + TLS_HANDSHAKE_DEADLINE;
     while tls.conn.is_handshaking() {
+        // Re-arm the socket timeouts with the remaining handshake budget so a
+        // slow or silent client cannot hold a connection slot indefinitely.
+        let remaining = handshake_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        tls.sock.set_read_timeout(Some(remaining))?;
+        tls.sock.set_write_timeout(Some(remaining))?;
         match tls.conn.complete_io(&mut tls.sock) {
             Ok(_) => {}
             Err(_) => return Ok(()),
-        }
-        if Instant::now() >= handshake_deadline {
-            return Ok(());
         }
     }
     let mtls_peer = tls.conn.peer_certificates().is_some_and(|c| !c.is_empty());
@@ -489,6 +562,8 @@ fn serve_tls_connection(
     // Send a TLS close_notify so clients see a clean end-of-stream instead of
     // an unexpected TCP close (important on Windows, where an unclosed socket
     // can surface as WSAECONNABORTED / os error 10053).
+    let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(5)));
     tls.conn.send_close_notify();
     let _ = tls.conn.complete_io(&mut tls.sock);
     let _ = tls.sock.shutdown(std::net::Shutdown::Write);
@@ -550,6 +625,7 @@ fn handle_connection(
 ) -> std::io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let header_end;
     loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
@@ -558,6 +634,9 @@ fn handle_connection(
         }
         if buf.len() > MAX_HEADER_BYTES {
             return write_http(stream, 431, "text/plain", b"request headers too large", &[]);
+        }
+        if Instant::now() >= deadline {
+            return write_http(stream, 408, "text/plain", b"request timeout", &[]);
         }
         let n = stream.read(&mut tmp)?;
         if n == 0 {
@@ -677,6 +756,9 @@ fn handle_connection(
 
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
+        if Instant::now() >= deadline {
+            return write_http(stream, 408, "text/plain", b"request timeout", &[]);
+        }
         let need = (content_length - body.len()).min(tmp.len());
         let n = stream.read(&mut tmp[..need])?;
         if n == 0 {
@@ -685,13 +767,43 @@ fn handle_connection(
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
+    if Instant::now() >= deadline {
+        return write_http(stream, 408, "text/plain", b"request timeout", &[]);
+    }
 
     let ctx = CallCtx {
         require_mtls: config.require_mtls_for_admin,
         mtls_peer,
     };
     let response = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) => process_json(backend, value, ctx),
+        Ok(value) => {
+            // A batch is charged per item: the HTTP level already consumed one
+            // token, so consume the remaining items atomically before running
+            // any of them. A batch with more than MAX_BATCH_ITEMS is rejected
+            // before dispatch.
+            if let Some(items) = value.as_array() {
+                if items.len() > MAX_BATCH_ITEMS {
+                    json!({
+                        "jsonrpc": "2.0", "id": null,
+                        "error": {
+                            "code": -32600,
+                            "message": format!("batch too large: maximum {MAX_BATCH_ITEMS} items")
+                        }
+                    })
+                } else {
+                    let extra = items.len().saturating_sub(1);
+                    if extra > 0 {
+                        if let Err(retry_after) = limiter.check_n(peer_ip, extra) {
+                            write_rate_limited(stream, retry_after)?;
+                            return Ok(());
+                        }
+                    }
+                    process_json(backend, value, ctx)
+                }
+            } else {
+                process_json(backend, value, ctx)
+            }
+        }
         Err(e) => json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -1000,6 +1112,15 @@ fn process_json(backend: &dyn RpcBackend, value: Value, ctx: CallCtx) -> Value {
                     "error": {"code": -32600, "message": "invalid request: empty batch"}
                 });
             }
+            if items.len() > MAX_BATCH_ITEMS {
+                return json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("batch too large: maximum {MAX_BATCH_ITEMS} items")
+                    }
+                });
+            }
             let responses: Vec<Value> = items
                 .into_iter()
                 .map(|item| process_single(backend, item, ctx))
@@ -1083,6 +1204,7 @@ fn write_http(
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -1227,6 +1349,59 @@ mod tests {
                 .unwrap()
                 .contains(&format!("unsupported API version {old}")));
         }
+    }
+
+    #[test]
+    fn batch_items_are_capped_and_charged_against_the_rate_limit() {
+        let server = RpcServer::start_with_config(
+            "127.0.0.1:0",
+            Arc::new(Echo),
+            RpcConfig {
+                auth_token: None,
+                tls: None,
+                rate_limit: RateLimitConfig {
+                    max_requests_per_second: 1,
+                    burst: 4,
+                },
+                require_mtls_for_admin: false,
+            },
+        )
+        .unwrap();
+        let url = server.url();
+        let batch = |n: usize| {
+            let items: Vec<String> = (0..n)
+                .map(|i| {
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{i},"method":"echo","params":[{{"i":{i}}}]}}"#
+                    )
+                })
+                .collect();
+            format!("[{}]", items.join(","))
+        };
+        // A 4-item batch consumes the whole burst in one HTTP request.
+        let v = http_call(&url, &batch(4));
+        assert_eq!(v.as_array().unwrap().len(), 4, "{v}");
+        assert_eq!(v[3]["result"][0]["i"], 3);
+
+        // The bucket is empty immediately afterwards: a batch is not free.
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let body = batch(1);
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, v) = http_request(&url, &req);
+        assert!(status.contains(" 429 "), "{status}: {v}");
+        assert_eq!(v["error"]["code"], -32029);
+
+        // Oversized batches are rejected without executing any item.
+        let large = RpcServer::start("127.0.0.1:0", Arc::new(Echo)).unwrap();
+        let v = http_call(&large.url(), &batch(MAX_BATCH_ITEMS + 1));
+        assert_eq!(v["error"]["code"], -32600, "{v}");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("batch too large"));
     }
 
     #[test]

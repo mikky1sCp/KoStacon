@@ -277,7 +277,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     assert_eq!(health["status"], "ok");
     assert_eq!(health["healthy"], true);
     assert_eq!(health["api_version"], 4);
-    assert_eq!(health["protocol_version"], "0.6.0");
+    assert_eq!(health["protocol_version"], "0.7.0");
     assert_eq!(health["engine"], "sha256-pow-v3-lwma");
     assert!(health.get("wallet_encrypted").is_some(), "{health}");
     assert!(health["finality_halt"].is_null());
@@ -301,7 +301,7 @@ fn rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size() {
     // --- Authenticated JSON-RPC v2 methods ---
     let info = node.rpc("getinfo", json!([]));
     assert_eq!(info["api_version"], 4);
-    assert_eq!(info["version"], "0.6.0");
+    assert_eq!(info["version"], "0.7.0");
     assert_eq!(info["p2p_protocol_version"], 3);
     assert_eq!(info["privacy"]["ring_size"], 16);
     assert_eq!(info["privacy"]["min_ring_size"], 8);

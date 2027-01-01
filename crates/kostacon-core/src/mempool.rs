@@ -16,6 +16,8 @@
 //!   evicts the worst (lowest tier, oldest) entry when the pool is full;
 //! * entries expire after `ttl_secs` (default one hour) and are pruned lazily
 //!   on insert and explicitly via [`Mempool::prune_expired`].
+//! * RBF replacement history (`old txid -> replacement txid`) is bounded to
+//!   [`MAX_RBF_HISTORY`] entries; pruning is deterministic by old-txid order.
 
 use crate::error::CoreError;
 use crate::params::MAX_FEE_TIER;
@@ -31,6 +33,28 @@ pub const DEFAULT_MEMPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MEMPOOL_TTL_SECS: u64 = 3600;
 /// Version tag of the persisted mempool snapshot format (v0.6.0).
 pub const MEMPOOL_SNAPSHOT_VERSION: u32 = 1;
+/// Upper bound on retained Replace-By-Fee history (`old txid -> new txid`).
+///
+/// The snapshot format stores `replaced_by` as an unordered map, so pruning is
+/// deterministic by key: whenever the map would exceed this bound, the entries
+/// with the lexicographically smallest old txids are dropped. The bound is
+/// enforced on insertion and on every snapshot load/restore path.
+pub const MAX_RBF_HISTORY: usize = 1024;
+
+/// Trim a `replaced_by` map to [`MAX_RBF_HISTORY`], keeping the
+/// lexicographically largest old txids so snapshot round-trips prune the same
+/// entries.
+pub fn trim_replaced_by_history(map: &mut HashMap<Hash32, Hash32>) {
+    if map.len() <= MAX_RBF_HISTORY {
+        return;
+    }
+    let mut keys: Vec<Hash32> = map.keys().copied().collect();
+    keys.sort_unstable();
+    let excess = map.len() - MAX_RBF_HISTORY;
+    for key in keys.into_iter().take(excess) {
+        map.remove(&key);
+    }
+}
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -99,9 +123,47 @@ pub struct MempoolSnapshot {
     pub expired_total: u64,
     #[serde(default)]
     pub rbf_replacements: u64,
-    #[serde(default)]
+    #[serde(default, with = "replaced_by_hex")]
     pub replaced_by: HashMap<Hash32, Hash32>,
     pub entries: Vec<MempoolSnapshotEntry>,
+}
+
+/// JSON-safe encoding for the RBF history map. `serde_json` requires map keys
+/// to be strings, while the in-memory map is keyed by 32-byte txids. Storing
+/// both keys and values as lowercase hex keeps the snapshot portable and
+/// avoids the v0.6/v0.7 pre-release bug where a non-empty `replaced_by` map
+/// could not be serialized (empty maps serialized as `{}` and hid the issue).
+pub mod replaced_by_hex {
+    use super::Hash32;
+    use kostacon_crypto::hash::{hex_decode_32, hex_encode};
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::HashMap;
+
+    pub fn serialize<S>(map: &HashMap<Hash32, Hash32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_map(Some(map.len()))?;
+        for (old, new) in map {
+            state.serialize_entry(&hex_encode(old), &hex_encode(new))?;
+        }
+        state.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<Hash32, Hash32>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = HashMap::<String, String>::deserialize(deserializer)?;
+        let mut map = HashMap::with_capacity(raw.len());
+        for (old, new) in raw {
+            let old = hex_decode_32(&old).map_err(serde::de::Error::custom)?;
+            let new = hex_decode_32(&new).map_err(serde::de::Error::custom)?;
+            map.insert(old, new);
+        }
+        Ok(map)
+    }
 }
 
 impl Default for MempoolSnapshot {
@@ -202,13 +264,15 @@ impl Mempool {
             })
             .collect();
         entries.sort_by_key(|e| e.seq);
+        let mut replaced_by = self.replaced_by.clone();
+        trim_replaced_by_history(&mut replaced_by);
         MempoolSnapshot {
             version: MEMPOOL_SNAPSHOT_VERSION,
             next_seq: self.next_seq,
             evicted_total: self.evicted_total,
             expired_total: self.expired_total,
             rbf_replacements: self.rbf_replacements,
-            replaced_by: self.replaced_by.clone(),
+            replaced_by,
             entries,
         }
     }
@@ -217,12 +281,18 @@ impl Mempool {
     /// the first step of [`Mempool::restore_snapshot_at`]). Derived indexes
     /// (`txids`, `spent_key_images`, `total_bytes`) are recomputed.
     pub fn from_snapshot(config: MempoolConfig, snapshot: &MempoolSnapshot) -> Self {
+        if snapshot.version != MEMPOOL_SNAPSHOT_VERSION {
+            // Reject an unsupported snapshot by returning an empty pool.
+            return Mempool::with_config(config);
+        }
+        let mut replaced_by = snapshot.replaced_by.clone();
+        trim_replaced_by_history(&mut replaced_by);
         let mut pool = Mempool {
             config,
             evicted_total: snapshot.evicted_total,
             expired_total: snapshot.expired_total,
             rbf_replacements: snapshot.rbf_replacements,
-            replaced_by: snapshot.replaced_by.clone(),
+            replaced_by,
             next_seq: snapshot.next_seq,
             ..Self::default()
         };
@@ -265,13 +335,19 @@ impl Mempool {
         next_height: u64,
         now: u64,
     ) -> usize {
+        if snapshot.version != MEMPOOL_SNAPSHOT_VERSION {
+            // Reject an unsupported snapshot without touching the live pool.
+            return 0;
+        }
         let config = self.config.clone();
+        let mut replaced_by = snapshot.replaced_by.clone();
+        trim_replaced_by_history(&mut replaced_by);
         let mut restored = Mempool {
             config,
             evicted_total: snapshot.evicted_total,
             expired_total: snapshot.expired_total,
             rbf_replacements: snapshot.rbf_replacements,
-            replaced_by: snapshot.replaced_by.clone(),
+            replaced_by,
             ..Self::default()
         };
         let mut entries: Vec<MempoolSnapshotEntry> = snapshot.entries.clone();
@@ -344,7 +420,7 @@ impl Mempool {
         }
         let data = std::fs::read(path)
             .map_err(|e| CoreError::Storage(format!("read mempool snapshot: {e}")))?;
-        let snapshot: MempoolSnapshot = serde_json::from_slice(&data)
+        let mut snapshot: MempoolSnapshot = serde_json::from_slice(&data)
             .map_err(|e| CoreError::Storage(format!("parse mempool snapshot: {e}")))?;
         if snapshot.version != MEMPOOL_SNAPSHOT_VERSION {
             return Err(CoreError::Storage(format!(
@@ -352,6 +428,7 @@ impl Mempool {
                 snapshot.version
             )));
         }
+        trim_replaced_by_history(&mut snapshot.replaced_by);
         Ok(Some(snapshot))
     }
 
@@ -452,16 +529,63 @@ impl Mempool {
         Some(entry)
     }
 
-    /// Index of the worst-priority entry (lowest fee tier, then oldest).
-    fn worst_txid(&self) -> Option<Hash32> {
-        self.txs
-            .iter()
-            .max_by_key(|(_, e)| {
-                // Reverse of priority: lowest fee tier, then latest arrival,
-                // then largest sequence number.
-                (std::cmp::Reverse(e.fee_tier), e.received_at, e.seq)
-            })
-            .map(|(id, _)| *id)
+    /// Plan the capacity evictions required to admit an entry of
+    /// `incoming_bytes` / `incoming_fee_tier`, optionally treating `replaced`
+    /// as already removed for RBF. The pool is not mutated, so an error leaves
+    /// every entry, mapping and counter untouched.
+    fn plan_capacity_evictions(
+        &self,
+        replaced: Option<Hash32>,
+        incoming_bytes: usize,
+        incoming_fee_tier: u8,
+    ) -> Result<Vec<Hash32>, CoreError> {
+        let mut remaining_len = self
+            .txs
+            .len()
+            .saturating_sub(usize::from(replaced.is_some()));
+        let mut remaining_bytes = self.total_bytes;
+        let mut excluded: HashSet<Hash32> = HashSet::new();
+        if let Some(replaced_id) = replaced {
+            excluded.insert(replaced_id);
+            if let Some(entry) = self.txs.get(&replaced_id) {
+                remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
+            }
+        }
+        let mut plan = Vec::new();
+        while remaining_len >= self.config.max_txs
+            || remaining_bytes.saturating_add(incoming_bytes) > self.config.max_bytes
+        {
+            let worst = self
+                .txs
+                .iter()
+                .filter(|(id, _)| !excluded.contains(*id))
+                .max_by_key(|(_, e)| (std::cmp::Reverse(e.fee_tier), e.received_at, e.seq));
+            let Some((worst_id, worst_entry)) = worst else {
+                break;
+            };
+            if incoming_fee_tier > worst_entry.fee_tier {
+                excluded.insert(*worst_id);
+                plan.push(*worst_id);
+                remaining_len = remaining_len.saturating_sub(1);
+                remaining_bytes = remaining_bytes.saturating_sub(worst_entry.bytes);
+            } else {
+                return Err(CoreError::InvalidTransaction(format!(
+                    "mempool full (max_txs={}, max_bytes={}); fee tier {} cannot evict tier {}",
+                    self.config.max_txs,
+                    self.config.max_bytes,
+                    incoming_fee_tier,
+                    worst_entry.fee_tier
+                )));
+            }
+        }
+        if remaining_len >= self.config.max_txs
+            || remaining_bytes.saturating_add(incoming_bytes) > self.config.max_bytes
+        {
+            return Err(CoreError::InvalidTransaction(
+                "mempool full and transaction exceeds remaining capacity".into(),
+            ));
+        }
+        Ok(plan)
     }
 
     /// Validate against the active chain plus every other mempool transaction
@@ -560,40 +684,28 @@ impl Mempool {
                 self.config.max_bytes
             )));
         }
-        // The replaced transaction is removed only after validation succeeded.
+        // Plan all capacity evictions before mutating anything. RBF removes
+        // the old entry first, so planning must use the same post-removal
+        // view: if eviction cannot succeed, the original transaction, its
+        // replaced_by mapping and the counters all remain intact.
+        let evictions = self.plan_capacity_evictions(replace_id, bytes, tx.fee_tier)?;
+
+        // The replaced transaction is removed only after validation and the
+        // capacity plan both succeeded.
         if let Some(old_id) = replace_id {
             self.remove_entry(&old_id);
             self.replaced_by.insert(old_id, txid);
+            trim_replaced_by_history(&mut self.replaced_by);
             self.rbf_replacements = self.rbf_replacements.saturating_add(1);
         }
 
-        // Evict lower-priority entries while over limits. A new entry is
-        // accepted only if it has a strictly higher fee tier than the worst
-        // retained entry; equal-tier transactions do not displace each other.
-        while self.txs.len() >= self.config.max_txs
-            || self.total_bytes.saturating_add(bytes) > self.config.max_bytes
-        {
-            let Some(worst_id) = self.worst_txid() else {
-                break;
-            };
-            let worst_tier = self.txs.get(&worst_id).map(|e| e.fee_tier).unwrap_or(0);
-            if tx.fee_tier > worst_tier {
-                if self.remove_entry(&worst_id).is_some() {
-                    self.evicted_total = self.evicted_total.saturating_add(1);
-                }
-            } else {
-                return Err(CoreError::InvalidTransaction(format!(
-                    "mempool full (max_txs={}, max_bytes={}); fee tier {} cannot evict tier {}",
-                    self.config.max_txs, self.config.max_bytes, tx.fee_tier, worst_tier
-                )));
+        // Evict lower-priority entries planned above. A new entry is accepted
+        // only if it has a strictly higher fee tier than each evicted entry;
+        // equal-tier transactions do not displace each other.
+        for evicted_id in &evictions {
+            if self.remove_entry(evicted_id).is_some() {
+                self.evicted_total = self.evicted_total.saturating_add(1);
             }
-        }
-        if self.txs.len() >= self.config.max_txs
-            || self.total_bytes.saturating_add(bytes) > self.config.max_bytes
-        {
-            return Err(CoreError::InvalidTransaction(
-                "mempool full and transaction exceeds remaining capacity".into(),
-            ));
         }
 
         for input in &tx.inputs {
@@ -743,7 +855,7 @@ mod tests {
         let t2 = insert_raw(&mut pool, mk(3, 1), 1002);
         assert_eq!(pool.ordered_txids(), vec![t1, t2, t0]);
         // Worst entry is the tier-0 oldest one.
-        assert_eq!(pool.worst_txid(), Some(t0));
+        assert_eq!(pool.ordered_txids().last().copied(), Some(t0));
         // Expiry: TTL 100, at t=1200 all entries older than 100s are gone.
         assert_eq!(pool.prune_expired(1200), 3);
         assert!(pool.is_empty());
@@ -751,6 +863,6 @@ mod tests {
         // Fresh entry has priority over old; direct eviction check.
         let old = insert_raw(&mut pool, mk(4, 0), 2000);
         let _new = insert_raw(&mut pool, mk(5, 1), 2001);
-        assert_eq!(pool.worst_txid(), Some(old));
+        assert_eq!(pool.ordered_txids().last().copied(), Some(old));
     }
 }

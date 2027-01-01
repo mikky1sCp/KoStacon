@@ -1,6 +1,6 @@
-# Hardware wallet interface (planned, not shipped in v0.6.0)
+# Hardware wallet interface (planned, not shipped in v0.7.0)
 
-Status: **design only**. v0.6.0 does not implement a Ledger/Trezor
+Status: **design only**. v0.7.0 does not implement a Ledger/Trezor
 transport or a signing app. No hardware-wallet claim is made by the testnet
 release. This document fixes the interface and the threat boundary so a
 later release can implement a device backend without changing the wallet
@@ -17,7 +17,7 @@ file format or transaction format.
   sign a value transfer it did not display (the device must parse and show
   amount, fee and recipient).
 * That requires a device-side transaction parser, address book/display and
-  audited firmware. None of these are part of the v0.6.0 testnet scope.
+  audited firmware. None of these are part of the v0.7.0 testnet scope.
 
 ## Interface (proposed)
 
@@ -104,5 +104,5 @@ wallet-file version bump is needed.
 * No secret leakage: host traces, crash dumps and RPC logs contain no seed,
   view/spend secret, one-time key or delta.
 
-Tracking: v0.6.0 ships the interface/plan only; no hardware device is
-required for any v0.6.0 acceptance test.
+Tracking: v0.7.0 ships the interface/plan only; no hardware device is
+required for any v0.7.0 acceptance test.

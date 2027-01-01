@@ -23,7 +23,7 @@ def count_lines(path: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("output_dir", type=Path)
-    parser.add_argument("threshold", type=float, nargs="?", default=80.0)
+    parser.add_argument("threshold", type=float, nargs="?", default=85.0)
     args = parser.parse_args()
 
     caught = count_lines(args.output_dir / "caught.txt")

@@ -1,35 +1,44 @@
-# KoStacon v0.6.0 — Threat Model
+# KoStacon v0.7.0 — Threat Model
 
-> **v0.6.0 scope.** KoStacon 0.6.0 is the **Protocol Depth & Hardening
-> Release**: testnet-only, no external audit, and no new assets, contracts or
-> VM. It keeps the v0.3.0 transaction/block format and the P2P wire version,
-> and adds wallet-driven calibrated decoys with a temporal window, variable
-> rings 8..=32 (default 16), one-time subaddresses with independent per-index
-> view/spend keys, an in-memory watch-only wallet, a persistent mempool with
-> RBF, peer scoring/rate limiting/bans, partition-healing coverage, SPV
-> range-proof batch verification with pipelined header sync, and storage
-> schema v4. v0.4.0 supplied test/fuzz/CI hardening; v0.5.0 and v0.5.1 supplied
-> wallet frontends, devnet and packaging without protocol changes. No
-> Kani/Prusti/Creusot proof was run (Kani was unavailable); the
-> formal-verification content is manual proof sketches plus property,
-> differential and statistical tests. Section 9 lists tests; their names were
-> checked against the checked-in files, but this document is not a test report.
+> **v0.7.0 scope.** KoStacon 0.7.0 is the **Audit & Stabilization Release**:
+> testnet-only, **no external audit commissioned or completed**, and no new
+> assets, contracts or VM. It fixes eight internal-review findings
+> (AUD-001..AUD-008) in mempool/RBF, RPC, P2P framing/gossip and SPV,
+> freezes the v0.7.x protocol surface, adds the audit/formal-verification
+> register and testnet operator software (`--network testnet`,
+> `kostacon-faucet`, `kostacon-explorer`, `kostacon-testnet-health`, Docker
+> rehearsal), and adds regression/property tests and CI/docs gates. The
+> v0.6.0 features are carried forward unchanged: wallet-driven calibrated
+> decoys with a temporal window, variable rings 8..=32 (default 16), one-time
+> subaddresses with independent per-index view/spend keys, an in-memory
+> watch-only wallet, a persistent mempool with RBF, peer
+> scoring/rate limiting/bans, partition-healing coverage, SPV range-proof
+> batch verification with pipelined header sync, and storage schema v4.
+> Transaction/block/P2P wire formats are unchanged. No Kani/Prusti/Creusot
+> proof was executed (Kani was unavailable); all four Kani obligations are
+> `NotRun` and `proven_count() == 0`. The formal-verification content is
+> manual proof sketches plus property, differential and statistical tests.
+> Section 9 lists tests; their names were checked against the checked-in
+> files, but this document is not a test report.
 
 ## 0. Status and scope
 
-This threat model covers KoStacon v0.6.0, an audit-ready release **for a test
-network only**. The cryptography, consensus, wallet, P2P, storage, RPC, PoUW
-and SPV implementations have not been independently audited; do not use this
-release with real value. “Audit-ready” means the specifications, invariant
-register, tests and this model are assembled for review, not that a review has
-occurred. No machine-checked proof is claimed.
+This threat model covers KoStacon v0.7.0, an **unaudited testnet** release
+prepared for review but not audited. The cryptography, consensus, wallet, P2P,
+storage, RPC, PoUW, SPV and testnet-service implementations have not been
+independently audited; do not use this release with real value. The audit
+package, specifications, invariant register, tests and this model are assembled
+for review; **no external review has been commissioned or occurred**
+(`AuditStatus::NotCommissioned`). No machine-checked proof is claimed (0
+proven; four Kani harnesses `NotRun`). See [AUDIT_REPORT.md](AUDIT_REPORT.md)
+and [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md).
 
 Release identity:
 
-| Item | v0.6.0 value |
+| Item | v0.7.0 value |
 |---|---|
-| Software version | `0.6.0` |
-| Protocol version string | `PROTOCOL_VERSION = "0.6.0"` |
+| Software version | `0.7.0` |
+| Protocol version string | `PROTOCOL_VERSION = "0.7.0"` |
 | Transaction / block format | 3 |
 | P2P protocol | 3 (`P2P_PROTOCOL_VERSION = 3`) |
 | RPC API | 4; request API versions 3 and 4 are accepted |
@@ -38,12 +47,19 @@ Release identity:
 | Ring policy | consensus 8..=32; wallet default 16; offered 8/16/32 |
 | Decoy policy | wallet-driven; static Gamma(19.28, 1.0) until calibration, then method-of-moments gamma; default temporal window |
 
-v0.6.0 is the release that turns several v0.4.0 “future work” items into
+v0.6.0 was the release that turned several v0.4.0 “future work” items into
 tested mechanisms (persistent mempool, RBF, peer reputation, watch-only,
-variable rings, decoy calibration) while explicitly leaving others open
-(authenticated P2P identities, SPV multi-peer selection, external audit,
-machine-checked proofs). It does **not** add a new proof system, a new
-signature scheme, aggregated proofs, a hardware wallet, or a mainnet launch.
+variable rings, decoy calibration); v0.7.0 keeps those mechanisms, fixes the
+internal-review findings listed in [AUDIT_REPORT.md](AUDIT_REPORT.md), freezes
+the protocol surface, and ships testnet operator software. It explicitly
+leaves open authenticated P2P identities, SPV multi-peer selection, an external
+audit and machine-checked proofs. It does **not** add a new proof system, a new
+signature scheme, aggregated proofs, a hardware wallet, a guaranteed hosted
+public testnet, or a mainnet launch. The compiled-in testnet seed/faucet/
+explorer hostnames are reserved defaults, not verified live services; the
+faucet/explorer/health binaries are off-chain operator tools with their own
+trust boundaries (a faucet with access to a node wallet can be drained by
+anyone who can reach that node's RPC).
 
 The model covers a full node and its embedded wallet, the watch-only wallet,
 optional Tor SOCKS5 transport, optional TLS RPC, optional cover traffic, the
@@ -58,7 +74,7 @@ Release lineage relevant to this document:
 |---|---|
 | v0.4.0 | Tests, deterministic fuzzing, property/differential suites, coverage/mutation gates; protocol unchanged |
 | v0.5.0 / v0.5.1 | Wallet-core/CLI/TUI/GUI, devnet, installers and packaging; no protocol, transaction/block, P2P-wire or storage-schema change |
-| v0.6.0 | The policy, storage, networking and verification changes modelled here; RPC API 4 and schema v4 |
+| v0.7.0 | The policy, storage, networking and verification changes modelled here; RPC API 4 and schema v4 |
 
 ## 1. Assets
 
@@ -1196,7 +1212,7 @@ exploit different interpretations of `/v2` crypto domains.
   v3→v4 migration; wallet v1 rejected, v2 envelopes decrypted and upgraded.
   Header `pouw_root` and engine-specific predicates prevent PoW/PoUW mixing.
 * v0.6 keeps transaction/block format 3 and P2P wire version 3. The
-  human-readable protocol version is 0.6.0. RPC API 4 adds watch-only and peer
+  human-readable protocol version is 0.7.0. RPC API 4 adds watch-only and peer
   management methods; clients that send API 3 remain accepted. Storage schema
   4 is not readable by v0.5 binaries; a backup must be kept before migration.
 * The different domain versions are documented (§3) so reviewers do not
@@ -1314,16 +1330,32 @@ per-method authorization and secret isolation for RPC; secure key storage;
 memory-hard KDF benchmarking; coverage-guided fuzzing in CI; multi-host
 load/soak testing; well-defined hardware-signer and watch-only interfaces;
 and a complete external audit of the audit package and implementation. None
-of these is claimed complete in v0.6.0.
+of these is claimed complete in v0.7.0.
 
-## 9. v0.6 mitigation-to-test map
+## 9. v0.7 mitigation-to-test map
 
 Test names are Rust function names (`cargo test -- --list`); feature-gated
 tests require the named feature. This table records intended evidence from
 the checked-in tests, not a claim that every suite was executed for this
-documentation update.
+documentation update. The v0.7.0 internal findings and regressions are in
+§9.1; the v0.6.0 measures carried forward are in §9.2; retained v0.4–v0.5
+evidence is in §9.3.
 
-### 9.1 v0.6 measures
+### 9.1 v0.7 measures (audit/stabilization and testnet services)
+
+| Threat area | Measure | Positive test(s) | Negative / abuse test(s) |
+|---|---|---|---|
+| §4.15/§4.13 AUD-001 RBF atomicity | Plan capacity evictions before mutation; commit replacement atomically; keep original and mapping on failure | `rbf_byte_capacity_eviction_failure_keeps_original_and_mapping`; `rbf_replaces_identical_inputs_only_with_strictly_higher_fee_tier` | Capacity-failure, equal/lower-tier and conflicting-input assertions in those tests |
+| §4.15/§4.13 AUD-002 bounded RBF history | `MAX_RBF_HISTORY = 1024` deterministic lexicographic pruning on insertion/snapshot/restore/SQLite/file load | `rbf_history_is_bounded_on_snapshot_restore_and_load`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` | Over-cap history is trimmed to 1024 on every path; snapshot/load tests assert exact bound |
+| §4.15/§4.13 AUD-003 snapshot version | Unknown snapshot versions rejected without mutating live state; explicit loader errors | `snapshot_version_is_enforced_on_load_restore_and_from_snapshot`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` | Wrong/unknown version in-memory, file and SQLite paths; live state unchanged |
+| §4.15/§4.13 AUD-004 JSON RBF map | Hex-string serde adapter for `replaced_by` keys/values on JSON snapshot/SQLite meta paths; in-memory type and schema v4 unchanged | `rbf_history_is_bounded_on_snapshot_restore_and_load`; `snapshot_version_is_enforced_on_load_restore_and_from_snapshot`; `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history` | Non-empty replacement maps round-trip; corrupt/truncated JSON rejected without panic |
+| §4.10 AUD-005 RPC bounds/admin gating | `MAX_BATCH_ITEMS = 64` with per-item rate-limit charging; `MAX_CONCURRENT_CONNECTIONS = 64`; absolute request/TLS deadlines (HTTP 408); wallet-read/chain-info methods in `ADMIN_METHODS` | `batch_items_are_capped_and_charged_against_the_rate_limit`; `mtls_is_required_for_admin_methods_only`; `jsonrpc_single_batch_and_errors`; `rate_limit_returns_429_with_retry_after_and_health_bypasses_it` | 65-item batch rejected; batch over-limit charged per item; 65th concurrent connection refused; stalled request/TLS handshake timed out; admin method without mTLS refused |
+| §4.14/§4.12 AUD-006/AUD-007 P2P framing/gossip | Reserve only received bytes; release large buffers on decode; `listen_addr` ≤128 bytes with syntax-only validation; gossip accepts only IP literals and valid v3 `.onion` addresses (no DNS resolution) | `frame_reader_never_preallocates_from_an_untrusted_length`; `frame_reader_releases_a_large_buffer_after_decoding`; `version_listen_addr_length_and_format_are_enforced`; `host_port_and_onion_validation`; `prop_valid_listen_addr_version_roundtrips`; `prop_gossip_accepts_ipv4_literals`; `prop_gossip_accepts_ipv6_literals`; `prop_gossip_onion_requires_allow_flag` | `prop_version_listen_addr_over_limit_is_rejected`; `prop_gossip_rejects_hostnames_without_resolution`; `prop_gossip_rejects_malformed_onion_even_when_allowed`; `prop_frame_reader_rejects_invalid_length_prefixes_without_growing_buffer`; `worst_case_block_fits_in_frame_limit` |
+| §4.12 AUD-008 SPV cache/validation | Cache consulted only after txid binding, header lookup and full Merkle verification; future timestamp bound; duplicate ring member rejection | `spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`; `spv_header_rejects_timestamp_beyond_future_drift_bound`; `spv_validation_rejects_duplicate_ring_outpoints_without_a_utxo_set` | Tampered txid/root/branch/index/count, future timestamp, duplicate ring members and foreign-wallet assertions in those tests; SPV still does not verify CLSAG/rings/forks |
+| §4.17 Testnet operator services | Faucet validates address, persists per-address cooldown + hourly cap, reserves before send with rollback, fails closed on corrupt state, holds no keys, private node RPC; explorer is read-only with public RPC allowlist and no wallet/balance RPCs; health checks `/health`, height, peers, protocol and halt | `kostacon-testnet` suite: `kostacon_testnet::config::tests`, `faucet::tests`, `explorer::tests`, `health::tests`; Docker rehearsal in [TESTNET.md](TESTNET.md) | Invalid address, rate-limit/cooldown, corrupt state fail-closed, send-failure rollback, explorer selector/txid validation and forbidden wallet RPC assertions; compiled-in public hostnames are reserved and not verified live |
+| Audit/freeze honesty gate | `AuditStatus::NotCommissioned`, posture `UnauditedTestnet`, 0 proven, 4 Kani `NotRun`; frozen protocol/schema/RPC versions pinned | `kostacon-audit` tests (`audit_report_*`, `formal_harness_*`, `scope_*`); `kostacon-node` version/preset tests | Audited claim fails closed; open/deferred serious finding or missing regression test blocks; `PROTOCOL_FREEZE.md` change process |
+
+### 9.2 v0.6 measures (carried forward unchanged)
 
 | Threat area | Measure | Positive test(s) | Negative / abuse test(s) |
 |---|---|---|---|
@@ -1341,7 +1373,7 @@ documentation update.
 | §4.13 Schema v4 migration | Additive in-place v3→v4, preserve chain/halt/meta, refuse direct open and rerun | `schema_v3_to_v4_migration_is_in_place_and_preserves_chain_data` | Direct-open refusal, second-migration refusal and v1 rejection in that test and `schema_v1_database_is_rejected_with_explicit_migration_error`; v2 archive path in `schema_v2_database_requires_explicit_migration_which_archives_and_resets_chain` |
 | §4.11 PoUW kernel | Optimized matmul bit-identical to schoolbook; range checks | `matmul_optimized_matches_schoolbook_for_small_and_edge_sizes`; `matmul_optimized_handles_boundary_and_extreme_field_values`; `matmul_consensus_dimension_is_bit_identical_and_in_range` | `matmul_rejects_wrong_dimensions`; retained `pouw_verify_detects_tampering_of_every_bound_field` |
 
-### 9.2 Retained v0.4–v0.5 evidence (selected)
+### 9.3 Retained v0.4–v0.5 evidence (selected)
 
 | Threat area | Positive test(s) | Negative / abuse test(s) |
 |---|---|---|
@@ -1358,7 +1390,10 @@ documentation update.
 | §4.16 Versions | `embedded_genesis_is_valid_and_stable` | `handshake_rejects_wrong_chain_id_and_protocol_version`; `reject_old_tx_version`; `reject_old_block_version`; `rpc_v2_auth_versioning_diagnostics_metrics_and_ring_size` |
 
 The full invariant-level matrix, including the v0.6 IDs INV-17 through
-INV-28, is in `docs/TRACEABILITY.md`. The v0.4 coverage/mutation/fuzz gates
-and their “pending CI evidence” status remain as described in
-`docs/TEST_PLAN.md` and `docs/AUDIT_PACKAGE.md`; this document does not
-fabricate results for those jobs.
+INV-28 and the v0.7 IDs INV-29 through INV-36, is in `docs/TRACEABILITY.md`.
+The coverage/mutation/fuzz gates and the v0.7 thresholds (line 92%, branch 88%,
+function 96%, crypto line 96%/branch 92%, mutation 85%, four-hour fuzz with
+≥1,000 inputs) remain CI-defined as described in `docs/TEST_PLAN.md` and
+`docs/AUDIT_PACKAGE.md`; this document does not fabricate results for those
+jobs.
+

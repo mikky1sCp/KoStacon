@@ -1,23 +1,28 @@
-# KoStacon v0.6.0 - Frequently Asked Questions
+# KoStacon v0.7.0 - Frequently Asked Questions
 
-KoStacon is **testnet only**. There is no public testnet in v0.6.0, no tokens
-or token sale, no VM or smart contracts, no NFTs, no governance, no telemetry
-and no auto-update. Coins have no real value. See [SECURITY.md](SECURITY.md)
-before doing anything beyond local testing.
+KoStacon is **testnet only and unaudited**. v0.7.0 ships software for a public
+testnet preset plus a local Docker rehearsal, but the compiled-in public
+hostnames are reserved defaults and are not verified live services. There are
+no tokens or token sale, no VM or smart contracts, no NFTs, no governance, no
+telemetry and no auto-update. Coins have no real value. See
+[SECURITY.md](SECURITY.md) and [docs/TESTNET.md](docs/TESTNET.md) before doing
+anything beyond local testing.
 
-## What changed in v0.6.0
+## What changed in v0.7.0
 
-v0.6.0 is the **Protocol Depth & Hardening Release**, still testnet-only and
-without an external audit. It raises the RPC API to v4 (v3 requests are still
-accepted) and the storage schema to v4 with an explicit in-place v3 -> v4
-migration, allows ring sizes 8..=32 with a default of 16, uses wallet-driven
-calibrated gamma decoy selection, adds watch-only wallets (which cannot spend),
-makes RBF a fee-tier replacement policy, and verifies proofs with parallel
-batch verification. See [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md)
-for the release summary, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark
-results and [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md) for the
-privacy analysis. For the storage upgrade, follow
-[docs/MIGRATION.md](docs/MIGRATION.md).
+v0.7.0 is the **Audit & Stabilization Release**, still testnet-only and
+without an external audit. It fixes internal-review findings AUD-001..AUD-008
+in mempool/RBF, RPC, P2P and SPV code with regression tests; adds the
+`kostacon-audit` honesty gate and [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md),
+[docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) (0 proven, 4 Kani
+harnesses not run) and [docs/PROTOCOL_FREEZE.md](docs/PROTOCOL_FREEZE.md);
+and ships `--network testnet`, `kostacon-faucet`, `kostacon-explorer`,
+`kostacon-testnet-health` and a Docker rehearsal. It adds no new chain
+features and keeps RPC API v4 (v3 accepted), storage schema v4, wire formats
+v3 and wallet file v3. The v0.6.0 features (rings 8..=32, calibrated decoys,
+watch-only, RBF, batch verification) are carried forward. See
+[README.md](README.md) and [CHANGELOG.md](CHANGELOG.md); v0.6.x datadirs need
+no migration (v0.5.x schema v3 -> v4 follows [docs/MIGRATION.md](docs/MIGRATION.md)).
 
 ## Getting started
 
@@ -32,7 +37,8 @@ yourself or contribute.
 Linux x86_64 (glibc and musl), macOS Intel (`x86_64-apple-darwin`), macOS
 Apple Silicon (`aarch64-apple-darwin`) and Windows x86_64. Each archive contains
 `kostacond`, `kostacon-node`, `kostacon-wallet-cli`, `kostacon-wallet-tui`,
-`kostacon-wallet-gui`, `kostacon-devnet` and `kostacon-doctor`.
+`kostacon-wallet-gui`, `kostacon-devnet`, `kostacon-doctor`,
+`kostacon-faucet`, `kostacon-explorer` and `kostacon-testnet-health`.
 
 ### How do I verify a download?
 
@@ -46,7 +52,7 @@ sha256sum -c SHA256SUMS --ignore-missing --strict
 # Windows PowerShell: (Get-FileHash -Algorithm SHA256 archive.zip).Hash
 ```
 
-Release signing is optional and not enabled by default in v0.6.0; if no
+Release signing is optional and not enabled by default in v0.7.0; if no
 detached signature is published, HTTPS and the checksum are the available
 integrity check.
 
@@ -71,10 +77,16 @@ and `kostacon-devnet down`. See [QUICKSTART.md](QUICKSTART.md).
 
 ### Can I connect to a public testnet or another node?
 
-There is no public testnet in v0.6.0. You can connect to a node you run
-yourself or trust by setting its URL in **Settings** / `--node <URL>`. If that
-node sets `KOSTACOND_RPC_TOKEN`, provide the same token through
-`KOSTACON_RPC_TOKEN` or `--rpc-token`.
+v0.7.0 has a `--network testnet` preset with compiled-in seed defaults
+(`seed1/2/3.testnet.kostacon.org:18080`, DNS seed
+`seed.testnet.kostacon.org:18080`; override with `KOSTACON_TESTNET_SEEDS`).
+**Those hostnames are reserved defaults, not verified live services**; the
+supported reference testnet is the local three-seed Docker rehearsal in
+[docs/TESTNET.md](docs/TESTNET.md). You can also connect to any node you run
+or trust by setting its URL in **Settings** / `--node <URL>` and
+`--network local` or the default local mode. If that node sets
+`KOSTACOND_RPC_TOKEN`, provide the same token through `KOSTACON_RPC_TOKEN` or
+`--rpc-token`. `--network mainnet` is rejected: v0.7.0 is testnet-only.
 
 ## Errors and troubleshooting
 
@@ -205,32 +217,45 @@ docker compose exec faucet kostacon-devnet --dir /devnet/devnet faucet <kst1-add
 docker compose down -v
 ```
 
-The compose file builds `kostacon/kostacon-node:0.6.0` and
-`kostacon/kostacon-wallet:0.6.0` from `docker/Dockerfile.node` and
+The local compose file builds `kostacon/kostacon-node:0.7.0` and
+`kostacon/kostacon-wallet:0.7.0` from `docker/Dockerfile.node` and
 `docker/Dockerfile.wallet`. Node ports are published on `127.0.0.1` only. The
 wallet container includes the CLI, TUI, GUI, devnet and doctor binaries; run
-them with `docker compose exec wallet ...`.
+them with `docker compose exec wallet ...`. For the v0.7.0 three-seed testnet
+rehearsal (nodes + faucet + explorer), use
+`docker compose -f docker-compose.testnet.yml up -d --build`; see
+[docs/TESTNET.md](docs/TESTNET.md).
 
 ### Why doesn't the installer support ARM Linux or 32-bit systems?
 
-v0.6.0 publishes prebuilt binaries for the platforms listed above. On other
+v0.7.0 publishes prebuilt binaries for the platforms listed above. On other
 platforms build from source with a stable Rust toolchain.
 
-### Did the protocol or wallet format change in v0.6.0?
+### Did the protocol or wallet format change in v0.7.0?
 
-Yes, in protocol-depth and storage terms. `PROTOCOL_VERSION` is now `0.6.0`;
-transactions/blocks remain v3 and wallet files remain v3 (existing v0.5.x
-wallets open unchanged). The storage schema is `"4"` and is upgraded with the
-explicit in-place v3 -> v4 migration (`kostacond --migrate-storage`); back up
-the datadir first, because there is no down migration. RPC API version is 4
-and v3 requests are still accepted. Ring sizes are 8..=32 (default 16), decoys
-are selected by the wallet with a calibrated gamma policy, watch-only wallets
-can scan but cannot spend, RBF is a fee-tier replacement policy, and batch
-verification is parallel fan-out of the existing per-proof checks (not
-algebraic batching or proof aggregation). See
-[docs/MIGRATION.md](docs/MIGRATION.md) and [docs/SPEC.md](docs/SPEC.md).
+No wire, RPC API or schema format changed in v0.7.0. `PROTOCOL_VERSION` is
+`0.7.0` (human-readable identity only); transactions/blocks remain v3, P2P
+wire remains 3, RPC API remains v4 (v3 requests accepted), storage schema
+remains `"4"` and wallet files remain v3, so v0.6.x datadirs and wallets open
+unchanged. The v0.7.0 changes are security/stability fixes (mempool/RBF,
+RPC/P2P/SPV), audit/freeze process, testnet services and gates; see
+[docs/PROTOCOL_FREEZE.md](docs/PROTOCOL_FREEZE.md). If upgrading from v0.5.x
+(schema v3 -> v4), back up the datadir first and run
+`kostacond --migrate-storage`; there is no down migration. Ring sizes
+(8..=32), calibrated decoys, watch-only, RBF and batch verification are
+unchanged from v0.6.0. See [docs/MIGRATION.md](docs/MIGRATION.md) and
+[docs/SPEC.md](docs/SPEC.md).
 
 ### Does KoStacon auto-update or collect telemetry?
 
 No. There is no update service, analytics or telemetry. Check the releases
 page manually if you want a newer version.
+
+### What is a faucet/explorer in v0.7.0?
+
+Separate operator binaries, not part of the wallet: `kostacon-faucet` must
+talk to a privately reachable node RPC and never holds keys; `kostacon-explorer`
+is read-only and only calls chain-public RPCs (no wallet/balance RPCs); both
+are exercised in `docker-compose.testnet.yml`. They are testnet services with
+no real value and no hosted public guarantee. See
+[docs/TESTNET.md](docs/TESTNET.md) and [docs/BUG_BOUNTY.md](docs/BUG_BOUNTY.md).

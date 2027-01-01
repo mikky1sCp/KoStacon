@@ -1,27 +1,27 @@
-# KoStacon Wallet — User Guide (v0.6.0)
+# KoStacon Wallet — User Guide (v0.7.0)
 
 This guide walks through real wallet workflows in the CLI, TUI and GUI. All
 three use the same `kostacon-wallet-core` engine, so balances, addresses,
 history, contacts and backups are interchangeable between them.
 
-> **Testnet only.** Do not use v0.6.0 for real funds. The release has no external
+> **Testnet only.** Do not use v0.7.0 for real funds. The release has no external
 > audit. The UI stack is documented in [README.md](README.md): the TUI is a
 > console/ANSI application and the GUI is a local-only web app served on
 > loopback. See [SECURITY.md](SECURITY.md) before creating a wallet you care
 > about (even on testnet).
 
-## What changed in v0.6.0
+## What changed in v0.7.0
 
-v0.6.0 is the **Protocol Depth & Hardening Release** (testnet only, no external
-audit). Protocol-relevant changes include RPC API v4 (v3 requests still
-accepted), storage schema v4 with an explicit in-place v3 -> v4 migration,
-ring sizes 8..=32 with a default of 16, wallet-driven calibrated gamma decoy
-selection, watch-only wallets (which cannot spend), RBF as a fee-tier
-replacement policy, and parallel batch verification. See [README.md](README.md)
-and [CHANGELOG.md](CHANGELOG.md) for the release summary,
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark results and
-[docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md) for the privacy analysis.
-Upgrading an existing datadir? Follow [docs/MIGRATION.md](docs/MIGRATION.md).
+v0.7.0 is the **Audit & Stabilization Release** (testnet only, no external
+audit). Wallet and chain formats do not change: wallet file v3, transaction
+v3 and storage schema v4 open unchanged from v0.6.0. v0.7.0 fixes internal
+mempool/RPC/P2P/SPV findings, freezes the protocol for v0.7.x, adds the
+audit/report/freeze/bug-bounty documents and ships the public-testnet software
+(`--network testnet`, faucet, explorer, health probe, Docker rehearsal). See
+[README.md](README.md), [CHANGELOG.md](CHANGELOG.md),
+[docs/TESTNET.md](docs/TESTNET.md) and [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md).
+Upgrading from v0.5.x (schema v3 -> v4)? Follow
+[docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## 1. Before you start
 
@@ -146,7 +146,7 @@ wallet --home $home balance --node http://127.0.0.1:18081
 
 The wallet fetches blocks, scans them with your keys locally and reports four
 buckets: **total** (unspent), **available** (spendable at the next height),
-**immature** (still locked) and **spent**. In v0.6.0 every output, coinbase or
+**immature** (still locked) and **spent**. In v0.7.0 every output, coinbase or
 regular, is locked for `COINBASE_MATURITY = 10` blocks, matching consensus. If
 you mine 20 blocks in the single call above, some early coinbases are already
 mature at the next height; `available` may be non-zero immediately. If you mine
@@ -178,7 +178,7 @@ Open **Receive** in the sidebar. It shows:
 
 Copy/paste the address or show the QR to the payer. The QR is generated locally
 by the Rust server; no external QR service is contacted. Scanning the QR with
-your phone is only a convenience for reading the text — KoStacon v0.6.0 has no
+your phone is only a convenience for reading the text — KoStacon v0.7.0 has no
 mobile wallet.
 
 ### Payment URI format
@@ -189,7 +189,7 @@ kostacon:<address>?amount=<KST>&token=kst&label=<name>&message=<text>
 
 * `address`: checksum-valid `kst1...` or `ksub1...`.
 * `amount`: KST decimal, up to 8 places, greater than zero, e.g. `1.25`.
-* `token`: only native `kst` in v0.6.0. Tokens are not implemented; any other
+* `token`: only native `kst` in v0.7.0. Tokens are not implemented; any other
   asset is rejected.
 * `label`/`message`: optional UTF-8 text, percent-encoded, limits 100/500
   characters. Control characters, unknown parameters and duplicate keys are
@@ -338,7 +338,7 @@ wallet password. Wrong password, checksum mismatch, unsupported version/format,
 or a legacy bare `exportwallet` envelope are rejected **before** an existing
 wallet is replaced.
 
-TUI Settings has no separate backup screen in v0.6.0; create `.kbackup` with the
+TUI Settings has no separate backup screen in v0.7.0; create `.kbackup` with the
 CLI or GUI. GUI Settings → **Backup**: enter a backup passphrase twice, export
 the encrypted backup as a download. GUI Settings → **Export seed phrase**
 requires your password and `SHOW SEED`; it is for paper backup/migration only.
@@ -497,7 +497,7 @@ titles, labels, buttons and toasts use the FTL catalogs.
 
 | Symptom | Likely cause / action |
 |---------|-----------------------|
-| `The KoStacon node is not running or cannot be reached.` (was `node/chain error: connect RPC ...`) | Node not running, wrong `--node`/settings URL, or HTTP/HTTPS mismatch. Run `kostacon-doctor`, start a local devnet with `kostacon-devnet up`, or fix the node URL in Settings. In v0.6.0 HTTPS with a custom CA is wired for the **CLI** (`--rpc-ca`/`KOSTACON_RPC_CA`); the TUI and GUI currently expect an `http://` node URL (use a local node or a loopback TLS terminator). |
+| `The KoStacon node is not running or cannot be reached.` (was `node/chain error: connect RPC ...`) | Node not running, wrong `--node`/settings URL, or HTTP/HTTPS mismatch. Run `kostacon-doctor`, start a local devnet with `kostacon-devnet up`, or fix the node URL in Settings. In v0.7.0 HTTPS with a custom CA is wired for the **CLI** (`--rpc-ca`/`KOSTACON_RPC_CA`); the TUI and GUI currently expect an `http://` node URL (use a local node or a loopback TLS terminator). |
 | HTTP 401 from node / `The node rejected the RPC token.` | Set `KOSTACON_RPC_TOKEN` in the wallet process to the node's `KOSTACOND_RPC_TOKEN`. A devnet node started by `kostacon-devnet up` needs no token. |
 | `invalid wallet password` | Wrong password. Caps Lock/locale? Restore from seed/backup if forgotten; no reset exists. |
 | `insufficient spendable balance` | `available` excludes immature outputs and already-spent outputs; wait/mine more blocks or check history. Total can be larger than available. |
@@ -507,11 +507,11 @@ titles, labels, buttons and toasts use the FTL catalogs.
 | GUI page cannot reach API / 401 | The server was restarted (new token) or page cached from another origin. Reopen the printed URL. Do not use a different hostname than 127.0.0.1/localhost. |
 | Browser did not open | Use `--no-open`, then open the printed loopback URL manually. A desktop session/browser may be unavailable on headless servers. |
 | `backup` fails "refusing to overwrite" | Choose another `--out`; existing backup files are never overwritten. |
-| Restore backup says unsupported format/version/checksum | File is corrupted, tampered, or not a v0.6.0 `.kbackup`. Use the legacy `importwallet` (node RPC) only for the old bare encrypted-wallet export. |
+| Restore backup says unsupported format/version/checksum | File is corrupted, tampered, or not a v0.7.0 `.kbackup`. Use the legacy `importwallet` (node RPC) only for the old bare encrypted-wallet export. |
 | Weak password rejected | Use at least 8 characters with a mix, or a longer passphrase. `change-password`/import also enforce this for the new encryption. |
-| Testnet coins have no value / faucet? | v0.6.0 is testnet-only. Use `kostacon-devnet faucet <address>` against a local devnet, or mine locally with the node's `generateblocks` helper (to your address). There is no public testnet or exchange integration. |
+| Testnet coins have no value / faucet? | v0.7.0 is unaudited testnet-only software; coins have no value and there is no exchange integration. Use `kostacon-devnet faucet <address>` for a local devnet, or the testnet operator stack `kostacon-faucet` / `kostacon-explorer` in [docs/TESTNET.md](docs/TESTNET.md) (the compiled-in public hostnames are reserved defaults, not verified live). You can also mine locally with `generateblocks` to your address. |
 
-## 12. Local devnet, diagnostics and onboarding (v0.6.0)
+## 12. Local devnet, diagnostics and onboarding (v0.7.0)
 
 ### Local devnet (`kostacon-devnet`)
 
@@ -553,14 +553,20 @@ restore if forgotten), invalid address (check `kst1`/`ksub1` checksum), and
 insufficient funds (10-block unlock). The GUI API also returns the hint in the
 `error.hint` field.
 
-## 13. What v0.6.0 does not do
+## 13. What v0.7.0 does not do
 
 Tokens, smart contracts, NFTs, governance, mobile wallets, hardware wallets,
-cloud sync, telemetry, exchange rates, price charts, public testnet, automatic
-updates and release auto-updaters are intentionally out of scope. Protocol
-version 0.6.0, transaction/block format v3, wallet file v3 and the cryptography
-are carried forward; storage schema is v4 (in-place v3 -> v4 migration) and RPC
-API is v4 (v3 requests still accepted). RBF is a fee-tier replacement policy,
-watch-only wallets cannot spend, and batch verification is parallel fan-out
-with per-proof semantics, not algebraic batching or proof aggregation. The
-release has no external audit. Do not use it with real funds.
+cloud sync, telemetry, exchange rates, price charts, mainnet, automatic
+updates and release auto-updaters are intentionally out of scope. v0.7.0 ships
+testnet operator software (`kostacon-faucet`, `kostacon-explorer`,
+`kostacon-testnet-health`, `--network testnet`), not a guaranteed hosted public
+testnet: compiled-in hostnames are reserved defaults and public DNS/hosting/TLS
+is an operator responsibility. There is also no exchange integration. Protocol
+version 0.7.0, transaction/block format v3, wallet file v3 and the cryptography
+are carried forward; storage schema is v4 and RPC API is v4 (v3 requests still
+accepted). RBF is a fee-tier replacement policy, watch-only wallets cannot
+spend, and batch verification is parallel fan-out with per-proof semantics,
+not algebraic batching or proof aggregation. The release has **no external
+audit** and no machine-checked proof; do not use it with real funds. See
+[docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) and
+[docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md).

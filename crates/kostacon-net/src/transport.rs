@@ -28,7 +28,7 @@
 //! seed operators.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// A bidirectional byte stream to a peer (blocking or non-blocking).
@@ -151,9 +151,16 @@ pub fn is_onion_addr(addr: &str) -> bool {
     split_host_port(addr).is_some_and(|(host, _)| is_onion_host(&host))
 }
 
-/// Validate a peer address for gossip/discovery. `.onion:port` is accepted
-/// only when `allow_onion` is true; otherwise the host must resolve (IP
-/// literal or DNS name, matching v0.2.0 behaviour).
+/// Validate a peer address for gossip/discovery.
+///
+/// Only IP literals (`ip:port`, `[v6]:port`) and syntactically valid v3
+/// `.onion:port` addresses (when `allow_onion` is true) are accepted. Hostnames
+/// are rejected *without resolution*: resolving attacker-supplied names would
+/// let a gossiping peer bypass the per-IP outbound cap by handing out many
+/// aliases for one host, and would make this node issue DNS lookups chosen by
+/// the attacker. Operator-configured `seed_peers` are trusted and are dialled
+/// through the transport (which may resolve their hostnames) without passing
+/// through this gossip filter.
 pub fn is_valid_peer_addr(addr: &str, allow_onion: bool) -> bool {
     let Some((host, _port)) = split_host_port(addr) else {
         return false;
@@ -167,8 +174,34 @@ pub fn is_valid_peer_addr(addr: &str, allow_onion: bool) -> bool {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
-    // DNS names: keep the v0.2.0 resolution-based filter.
-    addr.to_socket_addrs().is_ok()
+    // Any other host (including DNS names) is not a gossipable identity.
+    false
+}
+
+/// True for a syntactically valid, bounded `host:port` announcement such as
+/// `VersionMessage::listen_addr`: an IP literal, a v3 onion address, or a DNS
+/// hostname made of ASCII labels. This never resolves the host. The wire-level
+/// length bound (`MAX_LISTEN_ADDR_BYTES`) is enforced by the protocol parser.
+pub fn is_valid_listen_addr(addr: &str) -> bool {
+    let Some((host, _port)) = split_host_port(addr) else {
+        return false;
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
 }
 
 /// Plain TCP transport (default). `.onion` destinations are refused.
@@ -586,6 +619,19 @@ mod tests {
         assert!(!is_valid_peer_addr(&onion, false));
         assert!(is_valid_peer_addr(&onion, true));
         assert!(is_valid_peer_addr("127.0.0.1:18080", false));
+        // Gossip never accepts hostnames, even ones that would resolve locally.
+        assert!(!is_valid_peer_addr("localhost:18080", false));
+        assert!(!is_valid_peer_addr("node.example.com:8333", true));
+        assert!(is_valid_peer_addr("[::1]:18080", false));
+        // Listen-address announcements are syntax-checked without resolution.
+        assert!(is_valid_listen_addr("127.0.0.1:18080"));
+        assert!(is_valid_listen_addr("[::1]:18080"));
+        assert!(is_valid_listen_addr("node.example.com:8333"));
+        assert!(is_valid_listen_addr(&onion));
+        assert!(!is_valid_listen_addr("127.0.0.1"));
+        assert!(!is_valid_listen_addr("127.0.0.1:0"));
+        assert!(!is_valid_listen_addr("bad host:8333"));
+        assert!(!is_valid_listen_addr("-bad.example:8333"));
     }
 
     #[test]

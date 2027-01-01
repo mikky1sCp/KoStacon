@@ -2,14 +2,14 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File install.ps1
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.6.0 -BinDir "$env:LOCALAPPDATA\KoStacon\bin"
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.7.0 -BinDir "$env:LOCALAPPDATA\KoStacon\bin"
 #
 # Downloads the Windows x86_64 release zip, verifies SHA-256 against the
 # published SHA256SUMS, extracts the binaries, adds the directory to the user
 # PATH and prints the next command. No admin rights are required.
 # KoStacon is TESTNET ONLY. No telemetry, no auto-update.
 param(
-    [string]$Version = $(if ($env:KOSTACON_VERSION) { $env:KOSTACON_VERSION } else { "0.6.0" }),
+    [string]$Version = $(if ($env:KOSTACON_VERSION) { $env:KOSTACON_VERSION } else { "0.7.0" }),
     [string]$BinDir = $(if ($env:KOSTACON_INSTALL_DIR) { $env:KOSTACON_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "KoStacon\bin" }),
     [string]$BaseUrl = $(if ($env:KOSTACON_BASE_URL) { $env:KOSTACON_BASE_URL } else { "https://github.com/mikky1sCp/KoStacon/releases/download" }),
     [switch]$NoModifyPath,
@@ -73,7 +73,7 @@ try {
         if ($sub) { $srcDir = $sub.FullName }
     }
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    $names = @("kostacond.exe", "kostacon-node.exe", "kostacon-wallet-cli.exe", "kostacon-wallet-tui.exe", "kostacon-wallet-gui.exe", "kostacon-devnet.exe", "kostacon-doctor.exe")
+    $names = @("kostacond.exe", "kostacon-node.exe", "kostacon-wallet-cli.exe", "kostacon-wallet-tui.exe", "kostacon-wallet-gui.exe", "kostacon-devnet.exe", "kostacon-doctor.exe", "kostacon-faucet.exe", "kostacon-explorer.exe", "kostacon-testnet-health.exe")
     $installed = @()
     foreach ($name in $names) {
         $src = Join-Path $srcDir $name

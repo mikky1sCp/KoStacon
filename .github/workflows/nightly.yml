@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   fuzz:
-    name: cargo-fuzz ${{ matrix.target }} (1 hour)
+    name: cargo-fuzz ${{ matrix.target }} (4 hours)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -27,11 +27,11 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Generate at least 1000 deterministic corpus inputs
         run: python3 scripts/generate_fuzz_corpus.py --count 1000 --targets ${{ matrix.target }}
-      - name: Fuzz for one hour
+      - name: Fuzz for four hours
         working-directory: fuzz
         run: |
           cargo fuzz run ${{ matrix.target }} generated_corpus/${{ matrix.target }} -- \
-            -max_total_time=3600 -rss_limit_mb=4096 -timeout=30
+            -max_total_time=14400 -rss_limit_mb=4096 -timeout=30
       - name: Upload fuzz artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -43,7 +43,7 @@ jobs:
           if-no-files-found: ignore
 
   mutation:
-    name: mutation score ${{ matrix.package }} (>= 80%)
+    name: mutation score ${{ matrix.package }} (>= 85%)
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -66,7 +66,7 @@ jobs:
             --timeout 180 --output target/mutants-${{ matrix.label }}
       - name: Enforce mutation score
         run: |
-          python3 scripts/check_mutants.py target/mutants-${{ matrix.label }} 80
+          python3 scripts/check_mutants.py target/mutants-${{ matrix.label }} 85
       - name: Upload mutation report
         if: always()
         uses: actions/upload-artifact@v4
@@ -74,3 +74,21 @@ jobs:
           name: mutants-${{ matrix.label }}
           path: target/mutants-${{ matrix.label }}
           if-no-files-found: ignore
+
+  formal:
+    name: Kani bounded formal verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Kani
+        uses: model-checking/kani-github-action@v1
+      - name: Verify crypto bounded helpers
+        run: cargo kani -p kostacon-crypto
+      - name: Verify consensus arithmetic
+        run: cargo kani -p kostacon-core
+      - name: Record that full curve and stateful invariants remain test-backed
+        run: |
+          echo 'Kani covers only pure bounded helpers; CLSAG/Bulletproof curve equations and stateful key-image uniqueness are covered by property/differential/state-transition tests.'
+          echo 'See docs/FORMAL_VERIFICATION.md for the obligation register.'
+

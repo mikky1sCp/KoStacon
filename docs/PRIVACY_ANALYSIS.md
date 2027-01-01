@@ -3,8 +3,9 @@
 | Field | Value |
 |---|---|
 | Document date | 2026-12-31 |
-| Scope | KoStacon v0.6.0 ("Protocol Depth & Hardening"), testnet only |
-| Audit status | **No external audit has been performed.** This is an engineering analysis, not an assurance report |
+| Scope | KoStacon v0.6.0 ("Protocol Depth & Hardening") measurements carried forward unchanged for v0.7.0 ("Audit & Stabilization"), testnet only |
+| Audit status | **No external audit has been commissioned or performed.** This is an engineering analysis, not an assurance report |
+| v0.7.0 note | No wallet, decoy, subaddress, cover-traffic or proof algorithm changed in v0.7.0; no new privacy campaign was run. The v0.6.0 quantitative results below remain the current evidence, and the v0.7.0 protocol surface is frozen ([PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md)) |
 | Evidence | Inspected working tree of 2026-12-31 (HEAD `552fbaa` plus v0.6.0 working-tree changes); deterministic tests run on 2026-12-31 |
 | Mainnet | **Not ready.** A separate independent audit is required before any mainnet consideration |
 

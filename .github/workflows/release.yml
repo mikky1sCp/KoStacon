@@ -44,7 +44,7 @@ jobs:
       - name: Build release binaries
         run: >-
           cargo build --locked --release --target ${{ matrix.target }}
-          -p kostacon-node -p kostacon-devnet
+          -p kostacon-node -p kostacon-devnet -p kostacon-testnet
           -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui
       - name: Package archive and SHA256SUMS
         run: >-
@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release"
-          for name in kostacond kostacon-wallet-cli kostacon-wallet-tui kostacon-wallet-gui kostacon-devnet kostacon-doctor; do
+          for name in kostacond kostacon-wallet-cli kostacon-wallet-tui kostacon-wallet-gui kostacon-devnet kostacon-doctor kostacon-faucet kostacon-explorer kostacon-testnet-health; do
             "$BIN/$name" --version
             "$BIN/$name" --help > /dev/null
           done
@@ -67,7 +67,7 @@ jobs:
         shell: pwsh
         run: |
           $bin = "target/${{ matrix.target }}/release"
-          foreach ($name in @("kostacond", "kostacon-wallet-cli", "kostacon-wallet-tui", "kostacon-wallet-gui", "kostacon-devnet", "kostacon-doctor")) {
+          foreach ($name in @("kostacond", "kostacon-wallet-cli", "kostacon-wallet-tui", "kostacon-wallet-gui", "kostacon-devnet", "kostacon-doctor", "kostacon-faucet", "kostacon-explorer", "kostacon-testnet-health")) {
             & "$bin/$name.exe" --version
             if ($LASTEXITCODE -ne 0) { throw "$name --version failed" }
             & "$bin/$name.exe" --help | Out-Null
@@ -86,10 +86,14 @@ jobs:
       - name: Build node and wallet images
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.5.1"; fi
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.7.0"; fi
           docker build -f docker/Dockerfile.node -t "kostacon/kostacon-node:${VERSION}" .
           docker build -f docker/Dockerfile.wallet -t "kostacon/kostacon-wallet:${VERSION}" .
+          docker build -f docker/Dockerfile.testnet -t "kostacon/kostacon-testnet:${VERSION}" .
           docker run --rm "kostacon/kostacon-node:${VERSION}" --version
+          docker run --rm --entrypoint kostacon-faucet "kostacon/kostacon-testnet:${VERSION}" --version
+          docker run --rm --entrypoint kostacon-explorer "kostacon/kostacon-testnet:${VERSION}" --version
+          docker run --rm --entrypoint kostacon-testnet-health "kostacon/kostacon-testnet:${VERSION}" --version
           docker run --rm --entrypoint kostacon-wallet-cli "kostacon/kostacon-wallet:${VERSION}" --version
           docker run --rm --entrypoint kostacon-devnet "kostacon/kostacon-wallet:${VERSION}" --version
           docker run --rm --entrypoint kostacon-doctor "kostacon/kostacon-wallet:${VERSION}" --version

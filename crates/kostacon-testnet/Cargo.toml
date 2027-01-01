@@ -1,0 +1,31 @@
+[package]
+name = "kostacon-testnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KoStacon v0.7.0 testnet bootstrap, faucet, explorer and seed health tooling (testnet only)"
+
+[lib]
+name = "kostacon_testnet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kostacon-faucet"
+path = "src/bin/kostacon-faucet.rs"
+
+[[bin]]
+name = "kostacon-explorer"
+path = "src/bin/kostacon-explorer.rs"
+
+[[bin]]
+name = "kostacon-testnet-health"
+path = "src/bin/kostacon-testnet-health.rs"
+
+[dependencies]
+kostacon-rpc = { path = "../kostacon-rpc" }
+clap = { version = "=4.6.10", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"

@@ -4,6 +4,177 @@ All notable changes to KoStacon are recorded here. Severity uses
 Critical / High / Medium / Low. "Test" names are Rust test functions or CI
 checks that fail if the regression returns.
 
+## [0.7.0] - 2027-01-01 - Audit & Stabilization Release
+
+**UNAUDITED TESTNET ONLY; NO EXTERNAL AUDIT.** v0.7.0 is an audit-readiness,
+stabilization and public-testnet-software release. It fixes eight
+internal-review findings (AUD-001..AUD-008), adds the `kostacon-audit` honesty
+gate and formal-verification register, ships the `--network testnet` preset
+with built-in seed/DNS defaults and the `kostacon-faucet`, `kostacon-explorer`
+and `kostacon-testnet-health` binaries plus a Docker rehearsal, freezes the
+protocol surface for v0.7.x, and updates test/CI/docs/packaging gates. It adds
+**no** tokens, smart contracts, VM, NFTs, governance, proof aggregation,
+algebraic batching, GPU acceleration or hardware-wallet implementation.
+
+Release identity: workspace/software version `0.7.0`; `PROTOCOL_VERSION`
+`0.7.0` (human-readable identity only); `TX_VERSION` 3, `BLOCK_VERSION` 3 and
+`P2P_PROTOCOL_VERSION` 3 unchanged; RPC API v4 (`SUPPORTED_API_VERSIONS =
+[4, 3]`); storage schema `"4"`; wallet file v3. **No audit finding required a
+schema or RPC API migration.** v0.6.x datadirs open unchanged. See
+[PROTOCOL_FREEZE.md](docs/PROTOCOL_FREEZE.md) and
+[docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md).
+
+### Added
+
+* **Audit-readiness crate (`kostacon-audit`)** - `AuditScope::v070()` covers
+  cryptography, consensus, P2P, SPV, transaction policy, storage, RPC and the
+  new testnet services. `AuditReport::unaudited_v070()` records
+  `AuditStatus::NotCommissioned`, no auditor/report URL, posture
+  `UnauditedTestnet`, the eight internal findings as `Fixed` with regression
+  test names, and the fail-closed gate. `FormalVerificationHarness::v070()`
+  registers FV-01..FV-08 (4 test-backed `HypothesisPassed`, 4 Kani
+  `NotRun`, `is_fully_machine_checked() == false`). Tests assert the release
+  identity and that an audited claim fails closed.
+* **Audit/verification documents** - [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md)
+  (internal findings and honest external status), 
+  [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) (obligations,
+  inline Kani harnesses, non-applicability of Prusti and fallbacks), 
+  [docs/BUG_BOUNTY.md](docs/BUG_BOUNTY.md) + [BUG_BOUNTY.md](BUG_BOUNTY.md)
+  (scope/process/safe harbor), [docs/PROTOCOL_FREEZE.md](docs/PROTOCOL_FREEZE.md)
+  + [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md), and updated
+  [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) that states no external audit
+  occurred.
+* **Public testnet software (`kostacon-testnet`)** - compiled-in seed/DNS
+  defaults (`seed1/2/3.testnet.kostacon.org:18080`,
+  `seed.testnet.kostacon.org:18080`) with `KOSTACON_TESTNET_SEEDS` override and
+  validation without DNS resolution; `kostacond --network testnet` selects the
+  testnet datadir and built-in seeds (explicit `--seed`/datadir win;
+  `--network mainnet` is rejected as testnet-only). New binaries:
+  `kostacon-faucet` (private node RPC, address validation, per-address
+  cooldown, hourly global cap, reserve-before-send state with rollback on send
+  failure and fail-closed corrupt state), `kostacon-explorer` (read-only chain
+  RPCs, strict selector/txid validation, response allowlist, no wallet/balance
+  RPCs), `kostacon-testnet-health` (HTTP `/health`, height/peer/protocol/halt
+  checks, JSON output, 0/1/2 exits). Hostnames are reserved defaults, **not
+  verified live services**.
+* **Docker testnet rehearsal** - `docker-compose.testnet.yml` and
+  `docker/Dockerfile.testnet`: three loopback-published seed nodes plus faucet
+  and explorer with throwaway local credentials; `--bootstrap-blocks` is
+  documented as startup-only local rehearsal mining.
+* **v0.7 regression suites** - `crates/kostacon-core/tests/v7_mempool_hardening.rs`
+  (AUD-001..AUD-004), `crates/kostacon-net/tests/frame_bound_probe.rs` (frame
+  bounds/preallocation), `kostacon-audit` gate/register tests,
+  `kostacon-testnet` config/faucet/explorer/health/HTTP tests, RPC batch/
+  connector/deadline/admin tests, SPV cache/timestamp/duplicate-ring tests,
+  and node `--network testnet` preset tests.
+* **CI/nightly** - CI `v7_depth` job (v7 mempool/frame/audit/testnet/RPC/SPV
+  regression commands and version pins); nightly `formal` Kani job (defined but
+  not executed in this environment); release packaging includes the three new
+  testnet binaries and new documents.
+* **Testnet operator runbook** - [docs/TESTNET.md](docs/TESTNET.md) covers
+  one-line startup, Docker rehearsal, faucet/explorer/health usage, trust
+  boundaries, public deployment checklist and recovery.
+
+### Fixed (internal review findings; tests are regression evidence)
+
+* **[High, core/mempool] AUD-001** - RBF replacement capacity eviction could
+  leave partial mutations. Capacity evictions are planned before mutation and
+  replacement commits atomically; failure keeps the original and mapping
+  (`rbf_byte_capacity_eviction_failure_keeps_original_and_mapping`).
+* **[Medium, core/mempool] AUD-002** - Persisted RBF replacement history was
+  unbounded. Added `MAX_RBF_HISTORY = 1024` with deterministic lexicographic
+  pruning on insertion, snapshot, restore, SQLite load and file load
+  (`rbf_history_is_bounded_on_snapshot_restore_and_load`,
+  `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history`).
+* **[Medium, core/mempool] AUD-003** - Unknown mempool snapshot versions were
+  accepted on restore/load. `from_snapshot`/`restore_snapshot_at` now reject
+  unknown versions without touching live state and SQLite/file loaders return
+  explicit errors (`snapshot_version_is_enforced_on_load_restore_and_from_snapshot`,
+  `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history`).
+* **[High, core/mempool] AUD-004** - Non-empty `replaced_by` maps failed JSON
+  serialization. Added a hex-string serde adapter for map keys/values on JSON
+  snapshot/storage paths; in-memory types and schema v4 are unchanged
+  (`rbf_history_is_bounded_on_snapshot_restore_and_load`,
+  `snapshot_version_is_enforced_on_load_restore_and_from_snapshot`,
+  `mempool_snapshot_load_rejects_wrong_version_and_bounds_rbf_history`).
+* **[High, rpc] AUD-005** - JSON-RPC batch cost, connection count and read
+  deadlines were not bounded, and wallet-read methods were missing from the
+  admin mTLS list. Added `MAX_BATCH_ITEMS = 64` with per-item rate-limit
+  charging, `MAX_CONCURRENT_CONNECTIONS = 64`, absolute request/TLS deadlines
+  (HTTP 408 on request timeout), and wallet-read methods in `ADMIN_METHODS`
+  (`batch_items_are_capped_and_charged_against_the_rate_limit`,
+  `mtls_is_required_for_admin_methods_only`, `jsonrpc_single_batch_and_errors`).
+* **[Medium, net/protocol] AUD-006** - Untrusted frame lengths could
+  preallocate, large decoded frames pinned capacity, and `Version.listen_addr`
+  was unbounded. Frame readers reserve from received bytes only, release large
+  buffers after decode, and `listen_addr` is bounded to 128 bytes with
+  IP/onion/DNS syntax validation without resolution
+  (`version_listen_addr_length_and_format_are_enforced`,
+  `frame_reader_never_preallocates_from_an_untrusted_length`,
+  `frame_reader_releases_a_large_buffer_after_decoding`,
+  `worst_case_block_fits_in_frame_limit`).
+* **[Medium, net/transport] AUD-007** - Gossip/`ListenAddr` validation resolved
+  attacker-chosen hostnames, enabling DNS lookups and per-IP-limit aliasing.
+  Gossip now accepts only IP literals and valid v3 `.onion` addresses;
+  hostnames remain only for operator seeds and syntactically valid listen
+  announcements (`host_port_and_onion_validation`).
+* **[High, spv] AUD-008** - The verified-proof cache could return success
+  before re-verifying the Merkle branch/index/count. The cache is now consulted
+  only after txid binding, header lookup and full Merkle verification; SPV also
+  rejects future timestamps beyond the drift bound and duplicate ring members
+  (`spv_syncs_headers_fetches_proof_and_recognizes_confidential_output`,
+  `spv_header_rejects_timestamp_beyond_future_drift_bound`,
+  `spv_validation_rejects_duplicate_ring_outpoints_without_a_utxo_set`).
+
+### Changed / gates
+
+* Coverage gate thresholds in `scripts/check_coverage.py` raised to global
+  line/branch/function `92/88/96` and `kostacon-crypto` `96/92`; mutation gate
+  in `scripts/check_mutants.py` default `85`. Scripts and CI define these
+  thresholds; local tool results are not claimed unless actually run (see
+  Security notes).
+* `scripts/check_docs.py` requires the audit/report/bug-bounty/freeze/testnet
+  documents, Docker testnet files and workflows; `scripts/package_release.py`
+  and `install.sh`/`install.ps1` version defaults updated to `0.7.0` and include
+  `kostacon-faucet`, `kostacon-explorer`, `kostacon-testnet-health`.
+* Updated v0.7.0 status/runbooks in [README.md](README.md),
+  [QUICKSTART.md](QUICKSTART.md), [USER_GUIDE.md](USER_GUIDE.md),
+  [FAQ.md](FAQ.md), [SECURITY.md](SECURITY.md), [docs/SPEC.md](docs/SPEC.md),
+  [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md),
+  [docs/INVARIANTS.md](docs/INVARIANTS.md),
+  [docs/TRACEABILITY.md](docs/TRACEABILITY.md),
+  [docs/TEST_PLAN.md](docs/TEST_PLAN.md), [docs/RPC.md](docs/RPC.md),
+  [docs/MIGRATION.md](docs/MIGRATION.md), [docs/TESTNET.md](docs/TESTNET.md),
+  [docs/HARDWARE_WALLET.md](docs/HARDWARE_WALLET.md),
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
+  [docs/PRIVACY_ANALYSIS.md](docs/PRIVACY_ANALYSIS.md) and `fuzz/README.md`.
+* v0.7.0 benchmark and privacy measurements are carried forward from v0.6.0
+  (no cryptographic, decoy or consensus algorithm changed); they remain
+  single-host engineering/statistical evidence, not an audit.
+
+### Security notes and verification status
+
+* **No external audit and no machine-checked proof.** `AuditStatus` is
+  `NotCommissioned`; no auditor or public report exists. Kani/Prusti were not
+  run in the packaging environment; all four Kani obligations remain `NotRun`
+  and `proven_count() == 0`. Property/differential/statistical suites are
+  sampled evidence, not proofs.
+* **No local fuzz/coverage/mutation numeric result is claimed.** The
+  deterministic corpus replay/mutation test runs in the workspace suite, and
+  nightly/CI workflows define fuzzing, coverage (`cargo llvm-cov`),
+  mutation (`cargo mutants`) and Kani jobs; those tools were unavailable
+  offline in packaging.
+* **Verification performed for this tree:** `cargo test --offline --locked
+  --workspace --all-targets` (log noted in release packaging) after the
+  mempool/storage RBF serialization fix; `python scripts/check_docs.py`;
+  `python scripts/check_lockfile.py`. Run `cargo test -p kostacon-audit` and
+  the v0.7 suites listed above for the same checks in CI.
+* **Testnet-only:** public testnet seed/faucet/explorer hostnames are
+  reserved defaults and not verified live; local Docker rehearsal is the
+  reproducible reference. Ether way, coins have no real value.
+* **Protocol freeze:** v0.7.x changes to frozen formats require an explicit
+  hard fork and CHANGELOG entry; see [docs/PROTOCOL_FREEZE.md](docs/PROTOCOL_FREEZE.md).
+
 ## [0.6.0] - 2026-12-31 - Protocol Depth & Hardening Release
 
 **Testnet only; no external audit.** v0.6.0 deepens protocol policy and

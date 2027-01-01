@@ -42,7 +42,9 @@
 
 #![forbid(unsafe_code)]
 
-use kostacon_core::mempool::{MempoolSnapshot, MempoolSnapshotEntry, MEMPOOL_SNAPSHOT_VERSION};
+use kostacon_core::mempool::{
+    trim_replaced_by_history, MempoolSnapshot, MempoolSnapshotEntry, MEMPOOL_SNAPSHOT_VERSION,
+};
 use kostacon_core::params::{COINBASE_MATURITY, DECOY_MIN_AGE_BLOCKS};
 use kostacon_core::storage::{FinalityHaltRecord, PeerScoreRecord, Storage};
 use kostacon_core::types::{Block, Hash32};
@@ -1270,6 +1272,7 @@ impl Storage for SqliteStorage {
             evicted_total: u64,
             expired_total: u64,
             rbf_replacements: u64,
+            #[serde(with = "kostacon_core::mempool::replaced_by_hex")]
             replaced_by: &'a std::collections::HashMap<Hash32, Hash32>,
         }
         let meta = serde_json::to_string(&MempoolMeta {
@@ -1352,11 +1355,17 @@ impl Storage for SqliteStorage {
                 expired_total: u64,
                 #[serde(default)]
                 rbf_replacements: u64,
-                #[serde(default)]
+                #[serde(default, with = "kostacon_core::mempool::replaced_by_hex")]
                 replaced_by: std::collections::HashMap<Hash32, Hash32>,
             }
             let m: MempoolMeta = serde_json::from_str(&json)
                 .map_err(|e| CoreError::Storage(format!("parse mempool meta: {e}")))?;
+            if m.version != MEMPOOL_SNAPSHOT_VERSION {
+                return Err(CoreError::Storage(format!(
+                    "unsupported mempool snapshot version {} (expected {MEMPOOL_SNAPSHOT_VERSION})",
+                    m.version
+                )));
+            }
             snapshot.version = m.version;
             snapshot.next_seq = m.next_seq;
             snapshot.evicted_total = m.evicted_total;
@@ -1364,6 +1373,7 @@ impl Storage for SqliteStorage {
             snapshot.rbf_replacements = m.rbf_replacements;
             snapshot.replaced_by = m.replaced_by;
         }
+        trim_replaced_by_history(&mut snapshot.replaced_by);
         Ok(Some(snapshot))
     }
 

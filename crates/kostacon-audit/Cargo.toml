@@ -1,0 +1,16 @@
+[package]
+name = "kostacon-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KoStacon v0.7.0 audit scope, finding register, release gate and formal-verification metadata"
+
+[lib]
+name = "kostacon_audit"
+path = "src/lib.rs"
+
+[dependencies]
+kostacon-core = { path = "../kostacon-core" }
+kostacon-rpc = { path = "../kostacon-rpc" }
+kostacon-storage = { path = "../kostacon-storage" }
+serde.workspace = true

@@ -98,7 +98,7 @@ jobs:
           target/debug/kostacon-devnet --help > /dev/null
           target/debug/kostacon-doctor --help > /dev/null
           target/debug/kostacon-doctor --json > doctor.json || true
-          python3 -c "import json; d=json.load(open('doctor.json')); assert 'checks' in d and d['version'] == '0.6.0'"
+          python3 -c "import json; d=json.load(open('doctor.json')); assert 'checks' in d and d['version'] == '0.7.0'"
 
   docs:
     name: docs and link check
@@ -123,10 +123,10 @@ jobs:
           python3 scripts/package_release.py \
             --target x86_64-unknown-linux-gnu \
             --out dist
-          mkdir -p serve/v0.6.0
-          cp dist/kostacon-v0.6.0-x86_64-unknown-linux-gnu.tar.gz serve/v0.6.0/
-          cp dist/SHA256SUMS serve/v0.6.0/
-          tar -tzf serve/v0.6.0/kostacon-v0.6.0-x86_64-unknown-linux-gnu.tar.gz
+          mkdir -p serve/v0.7.0
+          cp dist/kostacon-v0.7.0-x86_64-unknown-linux-gnu.tar.gz serve/v0.7.0/
+          cp dist/SHA256SUMS serve/v0.7.0/
+          tar -tzf serve/v0.7.0/kostacon-v0.7.0-x86_64-unknown-linux-gnu.tar.gz
       - name: Serve local release and install with install.sh
         run: |
           set -euo pipefail
@@ -134,8 +134,8 @@ jobs:
           SERVER_PID=$!
           trap 'kill $SERVER_PID' EXIT
           sleep 1
-          sh install.sh --dry-run --version 0.6.0 --base-url http://127.0.0.1:8765 --bin-dir "$HOME/.local/bin"
-          sh install.sh --version 0.6.0 --base-url http://127.0.0.1:8765 \
+          sh install.sh --dry-run --version 0.7.0 --base-url http://127.0.0.1:8765 --bin-dir "$HOME/.local/bin"
+          sh install.sh --version 0.7.0 --base-url http://127.0.0.1:8765 \
             --bin-dir "$HOME/.local/bin" --no-modify-path
           export PATH="$HOME/.local/bin:$PATH"
           kostacond --version
@@ -146,8 +146,8 @@ jobs:
           kostacon-doctor --version
           kostacon-devnet --help > /dev/null
           # The installer must reject a tampered checksum file.
-          printf '0000000000000000000000000000000000000000000000000000000000000000  kostacon-v0.6.0-x86_64-unknown-linux-gnu.tar.gz\n' > serve/v0.6.0/SHA256SUMS
-          if sh install.sh --version 0.6.0 --base-url http://127.0.0.1:8765 \
+          printf '0000000000000000000000000000000000000000000000000000000000000000  kostacon-v0.7.0-x86_64-unknown-linux-gnu.tar.gz\n' > serve/v0.7.0/SHA256SUMS
+          if sh install.sh --version 0.7.0 --base-url http://127.0.0.1:8765 \
               --bin-dir "$HOME/.local/bin-bad" --no-modify-path; then
             echo "installer accepted a bad checksum" >&2
             exit 1
@@ -189,7 +189,7 @@ jobs:
         run: cargo test --locked -p kostacon-wallet --test decoy_properties
 
   v6_depth:
-    name: v0.6.0 depth tests (${{ matrix.name }})
+    name: v0.6.0 inherited depth tests (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -215,6 +215,29 @@ jobs:
             command: cargo test --locked -p kostacon-spv --test integration
           - name: v6 policy feature flags compile
             command: cargo check --locked -p kostacon-node --all-targets --features "pouw tor tls cover_traffic batch_verify rbf watch_only"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.command }}
+
+  v7_depth:
+    name: v0.7.0 audit & stabilization tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mempool hardening regressions
+            command: cargo test --locked -p kostacon-core --test v7_mempool_hardening
+          - name: P2P frame bounds and listen_addr hardening
+            command: cargo test --locked -p kostacon-net --test frame_bound_probe --lib
+          - name: audit scope, finding gate and formal register
+            command: cargo test --locked -p kostacon-audit
+          - name: public testnet services (config, faucet, explorer, health, HTTP)
+            command: cargo test --locked -p kostacon-testnet
+          - name: node testnet preset and CLI surface
+            command: cargo test --locked -p kostacon-node --bin kostacond
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -251,11 +274,12 @@ jobs:
           tool: cargo-llvm-cov
       - name: Workspace coverage
         run: |
-          # The v0.4.0 gate remains in force for the protocol, cryptography,
-          # node, storage, SPV and low-level wallet crates. The v0.5.x UX and
-          # devnet crates (wallet-core/cli/tui/gui and devnet, including
-          # embedded HTML/JS) are measured separately in ux_coverage so a UI
-          # shell cannot dilute the security coverage gate.
+          # The v0.7.0 gate applies to the protocol, cryptography, node,
+          # storage, SPV and low-level wallet crates: global line/branch/function
+          # 92/88/96, crypto 96/92. The v0.5.x UX and devnet crates
+          # (wallet-core/cli/tui/gui and devnet, including embedded HTML/JS)
+          # are measured separately in ux_coverage so a UI shell cannot dilute
+          # the security coverage gate.
           cargo llvm-cov --locked --workspace --all-features --branch \
             --ignore-filename-regex '(^|[\\/])(tests|examples)([\\/]|$)|[\\/]crates[\\/]kostacon-(wallet-(core|cli|tui|gui)|devnet)[\\/]' \
             --lcov --output-path target/lcov.info

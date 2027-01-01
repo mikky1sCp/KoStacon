@@ -3,6 +3,13 @@
 > **Testnet-only.** These numbers are engineering measurements on one
 > development machine, not independent performance certification and not an
 > audit. They cover the v0.6.0 candidate at `PROTOCOL_VERSION = 0.6.0`.
+>
+> **v0.7.0 status (Audit & Stabilization Release, unaudited testnet).** No new
+> benchmark campaign was run for v0.7.0 because no consensus, cryptographic,
+> wire or algorithm changed; the v0.6.0 measurements below are carried forward
+> unchanged as single-host evidence. v0.7.0's hardening (RPC/P2P/SPV bounds,
+> atomic RBF, bounded history) adds no measured throughput path. The protocol
+> surface is frozen for v0.7.x; see [PROTOCOL_FREEZE.md](PROTOCOL_FREEZE.md).
 
 Measured: **2026-12-31** (Asia/Krasnoyarsk). Machine: Intel Core i3-12100,
 4 physical cores / 8 logical processors, ~3.3 GHz; Windows 10 Pro 22H2

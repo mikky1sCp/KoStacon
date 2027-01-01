@@ -808,8 +808,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kostacon-audit"
+version = "0.7.0"
+dependencies = [
+ "kostacon-core",
+ "kostacon-rpc",
+ "kostacon-storage",
+ "serde",
+]
+
+[[package]]
 name = "kostacon-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "blake3",
  "criterion",
@@ -823,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-crypto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "criterion",
  "curve25519-dalek",
@@ -837,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-devnet"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "kostacon-crypto",
@@ -850,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-net"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "kostacon-core",
  "proptest",
@@ -861,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-node"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "kostacon-core",
  "kostacon-crypto",
@@ -870,6 +880,7 @@ dependencies = [
  "kostacon-spv",
  "kostacon-storage",
  "kostacon-test-utils",
+ "kostacon-testnet",
  "kostacon-wallet",
  "kostacon-wallet-core",
  "proptest",
@@ -883,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-rpc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -893,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-spv"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "curve25519-dalek",
  "kostacon-core",
@@ -908,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-storage"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "kostacon-core",
  "kostacon-crypto",
@@ -921,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-test-utils"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "kostacon-core",
  "kostacon-crypto",
@@ -933,8 +944,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kostacon-testnet"
+version = "0.7.0"
+dependencies = [
+ "clap",
+ "kostacon-rpc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kostacon-wallet"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -952,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "dialoguer",
@@ -968,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "fluent-bundle",
  "kostacon-core",
@@ -988,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-gui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "kostacon-devnet",
  "kostacon-wallet",
@@ -1001,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "kostacon-wallet-tui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "console",
  "kostacon-core",

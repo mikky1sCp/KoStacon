@@ -1,6 +1,6 @@
 # KoStacon wallet tools image (testnet only).
 # Build from the repository root:
-#   docker build -f docker/Dockerfile.wallet -t kostacon/kostacon-wallet:0.5.1 .
+#   docker build -f docker/Dockerfile.wallet -t kostacon/kostacon-wallet:0.7.0 .
 #
 # Contains the CLI, TUI, local GUI, the one-command devnet helper and the
 # diagnostics binary. The GUI binds loopback inside the container; use the
