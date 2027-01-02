@@ -17,12 +17,13 @@ members = [
   "crates/kostacon-devnet",
   "crates/kostacon-testnet",
   "crates/kostacon-audit",
+  "crates/kostacon-dist",
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 curve25519-dalek = "=4.1.3"
@@ -40,6 +41,9 @@ criterion = { version = "=0.5.1", default-features = false, features = ["cargo_b
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "=2.2.0"
 rcgen = "=0.13.2"
+base64 = "=0.22.1"
+blake2 = "=0.10.6"
+ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
 
 [profile.dev]
 opt-level = 1

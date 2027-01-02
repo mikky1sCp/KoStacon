@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  KoStacon Windows installer (WiX Toolset v5.0.2, x64, per-machine).
+
+  Build with packaging/windows/build-msi.ps1. The build script supplies these
+  preprocessor variables (all paths absolute):
+    $(var.Version)           application version, e.g. 0.8.0
+    $(var.InstallerVersion)  MSI ProductVersion (defaults to Version)
+    $(var.BinDir)            directory holding the release .exe files
+    $(var.IconPath)          packaging/common/assets/kostacon.ico
+    $(var.BannerPath)        packaging/common/assets/wix-banner.bmp
+    $(var.DialogPath)        packaging/common/assets/wix-dialog.bmp
+    $(var.LicensePath)       packaging/windows/License.rtf
+
+  UI: WixUI_FeatureTree. On the "Customize" page users can deselect optional
+  child features (Node daemon, Wallet GUI, CLI tools) and use "Browse..." to
+  pick the installation directory. The root feature (launcher) is always
+  installed.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="KoStacon"
+           Manufacturer="KoStacon"
+           Version="$(var.InstallerVersion)"
+           UpgradeCode="EEC20032-6C7D-49CF-8813-FECF124CEA2B"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="KoStacon $(var.Version) (x64) - testnet wallet and node. Coins have no value." />
+
+    <!-- ProductCode is generated fresh for every build (required for major upgrades). -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of KoStacon is already installed. Uninstall it first if you really need to downgrade." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Launch Condition="VersionNT64" Message="KoStacon requires 64-bit Windows." />
+
+    <Property Id="ARPCOMMENTS" Value="KoStacon $(var.Version) - unaudited testnet-only wallet and node. Testnet coins have no value." />
+    <Property Id="ARPHELPLINK" Value="https://get.kostacon.org" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/mikky1sCp/KoStacon" />
+    <Property Id="ARPPRODUCTICON" Value="Kostacon.ico" />
+
+    <!-- Built-in ExitDialog optional checkbox: checked by default, shown only on first install. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch KoStacon" />
+
+    <Icon Id="Kostacon.ico" SourceFile="$(var.IconPath)" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicensePath)" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.BannerPath)" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.DialogPath)" />
+
+    <!-- Type 34 immediate custom action: runs in the user context when invoked from the Exit dialog. -->
+    <CustomAction Id="LaunchKoStacon"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]kostacon.exe&quot;"
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="KoStacon" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="KoStacon" />
+    </StandardDirectory>
+
+    <!-- ============================ Components ============================ -->
+
+    <ComponentGroup Id="LauncherComponents">
+      <Component Id="LauncherExe" Directory="INSTALLFOLDER" Guid="07820CD1-86AA-4BF4-874A-690B7462B482">
+        <File Id="FileLauncher" Source="$(var.BinDir)\kostacon.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LauncherShortcut" Directory="ProgramMenuDir" Guid="E4DCE8E8-E600-4526-B3D0-2863C8851A2E">
+        <Shortcut Id="StartMenuLauncher"
+                  Name="KoStacon"
+                  Description="Open the KoStacon testnet wallet"
+                  Target="[#FileLauncher]"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="Kostacon.ico" />
+        <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
+        <RegistryValue Root="HKMU" Key="Software\KoStacon\Installer" Name="StartMenuLauncher" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="NodeComponents">
+      <Component Id="NodeDaemonExe" Directory="INSTALLFOLDER" Guid="EBB461F0-8700-48E3-BE49-B01F6E2D1A64">
+        <File Id="FileNodeDaemon" Source="$(var.BinDir)\kostacond.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="NodeAliasExe" Directory="INSTALLFOLDER" Guid="20D3A02F-A075-406F-86B4-E7D086D94F0B">
+        <File Id="FileNodeAlias" Source="$(var.BinDir)\kostacon-node.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="WalletComponents">
+      <Component Id="WalletGuiExe" Directory="INSTALLFOLDER" Guid="783B9960-AA38-421A-9C78-0FB3B15C7ACB">
+        <File Id="FileWalletGui" Source="$(var.BinDir)\kostacon-wallet-gui.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="WalletShortcut" Directory="ProgramMenuDir" Guid="A22BFA80-9580-48A2-8243-350CDBE35C19">
+        <!-- Lives in the WalletGui feature, so the shortcut disappears when that feature is deselected. -->
+        <Shortcut Id="StartMenuWallet"
+                  Name="KoStacon Wallet"
+                  Description="KoStacon testnet wallet"
+                  Target="[#FileWalletGui]"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="Kostacon.ico" />
+        <RegistryValue Root="HKMU" Key="Software\KoStacon\Installer" Name="StartMenuWallet" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="CliToolsComponents">
+      <Component Id="WalletCliExe" Directory="INSTALLFOLDER" Guid="59D551A9-4A9C-465E-8988-BCD62739488C">
+        <File Id="FileWalletCli" Source="$(var.BinDir)\kostacon-wallet-cli.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="WalletTuiExe" Directory="INSTALLFOLDER" Guid="E713E69A-8E2B-477E-ADF1-BFC0E351CAB8">
+        <File Id="FileWalletTui" Source="$(var.BinDir)\kostacon-wallet-tui.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="DevnetExe" Directory="INSTALLFOLDER" Guid="B87E9BF6-60D9-48FA-8860-C42B5B045245">
+        <File Id="FileDevnet" Source="$(var.BinDir)\kostacon-devnet.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="DoctorExe" Directory="INSTALLFOLDER" Guid="02B74621-898C-4EB8-A65D-5BDAAFAFADE7">
+        <File Id="FileDoctor" Source="$(var.BinDir)\kostacon-doctor.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="FaucetExe" Directory="INSTALLFOLDER" Guid="A0DC3C62-32B3-45B2-9148-ACE7B534D8AE">
+        <File Id="FileFaucet" Source="$(var.BinDir)\kostacon-faucet.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ExplorerExe" Directory="INSTALLFOLDER" Guid="DAC010D4-03FA-4283-8BF5-D2683F1DA2AF">
+        <File Id="FileExplorer" Source="$(var.BinDir)\kostacon-explorer.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="TestnetHealthExe" Directory="INSTALLFOLDER" Guid="40F15CDB-9B66-4B37-BFD1-DCDB30E7126B">
+        <File Id="FileTestnetHealth" Source="$(var.BinDir)\kostacon-testnet-health.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- ============================= Features ============================= -->
+
+    <!-- One always-installed root feature (the launcher) with three optional
+         child features, so the feature tree lets users pick components and a
+         single "Browse..." on the root moves the whole application folder. -->
+    <Feature Id="Launcher"
+             Title="KoStacon"
+             Description="KoStacon launcher (always installed) and the optional testnet components below it."
+             Level="1"
+             AllowAbsent="no">
+      <ComponentGroupRef Id="LauncherComponents" />
+      <Feature Id="NodeDaemon"
+               Title="Node daemon"
+               Description="kostacond and the kostacon-node alias used by the launcher, faucet, explorer and health probe."
+               Level="1">
+        <ComponentGroupRef Id="NodeComponents" />
+      </Feature>
+      <Feature Id="WalletGui"
+               Title="Wallet GUI"
+               Description="KoStacon Wallet desktop application and its Start Menu shortcut."
+               Level="1">
+        <ComponentGroupRef Id="WalletComponents" />
+      </Feature>
+      <Feature Id="CliTools"
+               Title="CLI tools"
+               Description="Wallet CLI and TUI, local devnet, diagnostics, faucet, explorer and testnet health probe."
+               Level="1">
+        <ComponentGroupRef Id="CliToolsComponents" />
+      </Feature>
+    </Feature>
+
+    <!-- ================================ UI ================================ -->
+
+    <!-- Feature selection + "Browse..." to change the install directory. -->
+    <ui:WixUI Id="WixUI_FeatureTree" InstallDirectory="INSTALLFOLDER" />
+
+    <!-- Invoked from the checked-by-default ExitDialog checkbox; never on repair/uninstall. -->
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchKoStacon" Order="1" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>

@@ -388,7 +388,7 @@ help-title = Help
 
 help-about = About KoStacon Wallet
 
-help-about_text = KoStacon is a privacy-focused proof-of-work testnet. The wallet is fully local: keys are derived and transactions are signed on this device. The protocol, storage schema v3 and RPC API v3 are unchanged from v0.4.0; this release only adds UX layers.
+help-about_text = KoStacon v0.8.0 is a privacy-focused proof-of-work network, currently TESTNET ONLY and unaudited. The wallet is fully local: keys are derived and transactions are signed on this device. The frozen v0.7.0 protocol (tx/block v3, P2P v3, RPC API v4, storage schema 4, wallet file v3) is unchanged in this distribution release.
 
 help-keys = Keyboard shortcuts
 
@@ -398,7 +398,7 @@ help-keys_gui = Use the sidebar to switch screens. Ctrl+L locks the wallet. Esc 
 
 help-security = Security rules
 
-help-security_text = Your password encrypts the wallet with Argon2id and AES-256-GCM. It is never written to disk. The seed phrase is only revealed after password re-entry and an explicit confirmation. Never share your seed, and remember that KoStacon v0.5.1 is testnet-only.
+help-security_text = Your password encrypts the wallet with Argon2id and AES-256-GCM. It is never written to disk. The seed phrase is only revealed after password re-entry and an explicit confirmation. Never share your seed, and remember that KoStacon v0.8.0 is unaudited and testnet-only: its coins have no real value.
 
 help-docs = Documentation
 
@@ -543,3 +543,33 @@ web-open_wallet = Open wallet
 web-back_to_dashboard = Back to dashboard
 
 web-no_node = Node unavailable — balances may be stale.
+
+errors-what_to_do = What to do:
+errors-hint_generic = Check the details and try again. If the problem persists, run kostacon-doctor.
+errors-hint_weak_password = Choose a longer passphrase (12+ characters) mixing letters, digits and symbols.
+errors-hint_wallet_exists = Pick a different wallet name or unlock the existing wallet.
+errors-hint_node = Start a local devnet with "kostacon-devnet up" or run "kostacond --network testnet", then check Settings -> Node URL.
+errors-hint_insufficient_funds = Claim test coins from the faucet or reduce the amount.
+errors-hint_locked = Unlock the wallet again with your password.
+errors-hint_invalid_address = Check that the address starts with kst1 and has no typos.
+errors-hint_invalid_mnemonic = Enter a valid 12-24 word BIP39 seed phrase separated by spaces.
+errors-hint_invalid_node_url = Use http://127.0.0.1:18081 (local) or another http(s) URL without credentials.
+onboarding-node_connected = Node reachable. Create or restore a wallet to continue.
+onboarding-connect_button = Use existing / testnet node
+onboarding-connect_title = Node connection
+onboarding-connect_help = Already running kostacond? Connect to it instead of starting a local devnet. The node URL is configured in Settings (default http://127.0.0.1:18081).
+dashboard-faucet = Claim test KST
+dashboard-faucet_help = Get test coins from the local faucet (testnet only, no real value).
+dashboard-faucet_sent = Test coins requested from the faucet. Balance refreshes in a moment.
+dashboard-getting_started = Getting started
+dashboard-step_address = Your address: open Receive
+dashboard-step_faucet = Claim test KST from the faucet
+dashboard-step_send = Make your first transaction: open Send
+settings-ui_scale = Interface scale
+settings-ui_scale_help = Use 125-200% on high-DPI or 4K displays.
+settings-scale_100 = 100%
+settings-scale_125 = 125%
+settings-scale_150 = 150%
+settings-scale_200 = 200%
+settings-auto_update = Allow automatic updates
+settings-auto_update_help = Lets scheduled "kostacon update auto" install signed releases. Manual update commands still work when unchecked. Use --no-auto-update or KOSTACON_NO_AUTO_UPDATE=1 for a one-off override.

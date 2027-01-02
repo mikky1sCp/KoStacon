@@ -1851,6 +1851,17 @@ fn parse_settings_patch(body: &Value) -> Result<SettingsPatch, ApiError> {
                 })?;
                 patch.color = Some(flag);
             }
+            "auto_update" => {
+                let flag = value.as_bool().ok_or_else(|| {
+                    ApiError::validation(
+                        400,
+                        "invalid_type",
+                        "'auto_update' must be a boolean",
+                        "auto_update",
+                    )
+                })?;
+                patch.auto_update = Some(flag);
+            }
             other => {
                 return Err(ApiError::validation(
                     400,

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=KoStacon Wallet
+GenericName=Testnet Cryptocurrency Wallet
+Comment=Open the KoStacon local testnet wallet (unaudited; coins have no value)
+Exec=kostacon gui
+TryExec=kostacon
+Icon=kostacon-wallet
+Terminal=false
+Categories=Office;Finance;
+Keywords=blockchain;cryptocurrency;wallet;testnet;
+StartupNotify=true

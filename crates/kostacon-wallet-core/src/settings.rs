@@ -26,6 +26,10 @@ pub struct Settings {
     /// Idle time before an unlocked session is locked. `0` disables auto-lock.
     pub autolock_secs: u64,
     pub color: bool,
+    /// Whether `kostacon update auto` (for example from a user-created timer)
+    /// may check for and install signed updates. Manual `update check/apply`
+    /// remains available when this is false. Defaults to true (opt-out).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +41,7 @@ impl Default for Settings {
             language: crate::i18n::Language::En,
             autolock_secs: DEFAULT_AUTOLOCK_SECS,
             color: true,
+            auto_update: true,
         }
     }
 }
@@ -66,6 +71,7 @@ pub struct SettingsPatch {
     pub language: Option<crate::i18n::Language>,
     pub autolock_secs: Option<u64>,
     pub color: Option<bool>,
+    pub auto_update: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -75,6 +81,7 @@ impl SettingsPatch {
             && self.language.is_none()
             && self.autolock_secs.is_none()
             && self.color.is_none()
+            && self.auto_update.is_none()
     }
 
     pub fn apply(&self, settings: &mut Settings) -> Result<(), WalletError> {
@@ -93,6 +100,9 @@ impl SettingsPatch {
         }
         if let Some(color) = self.color {
             candidate.color = color;
+        }
+        if let Some(auto_update) = self.auto_update {
+            candidate.auto_update = auto_update;
         }
         candidate.validate()?;
         *settings = candidate;

@@ -17,6 +17,7 @@
 
   const TOKEN = (document.querySelector('meta[name="kostacon-token"]') || {}).content || '';
   const PENDING_KEY = 'kostacon.pendingSeedBackup';
+  const UI_SCALE_KEY = 'kostacon.uiScale';
   const SCREENS = ['dashboard', 'send', 'receive', 'history', 'subaddresses', 'contacts', 'settings', 'help'];
   const MAX_AUTOLOCK = 86400;
   const DEFAULT_AUTOLOCK = 300;
@@ -81,9 +82,9 @@
   function freshLock() { return { name: '', password: '', errors: {}, formError: null, busy: false }; }
   function freshReceive() { return { amount: '', qr: null, error: null, loading: false }; }
   function freshSend() { return { stage: 'form', address: '', amount: '', fee: '', uri: '', confirm: '', errors: {}, formError: null, busy: false, quote: null, receipt: null }; }
-  function freshPrefs() { return { theme: 'dark', language: 'en', autolock_secs: String(DEFAULT_AUTOLOCK), color: true, errors: {}, formError: null, busy: false }; }
+  function freshPrefs() { return { theme: 'dark', language: 'en', autolock_secs: String(DEFAULT_AUTOLOCK), color: true, auto_update: true, ui_scale: readUiScale(), errors: {}, formError: null, busy: false }; }
   function freshNode() { return { url: '', error: null, busy: false, testBusy: false, test: null }; }
-  function freshDevnet() { return { checked: false, reachable: null, busy: false, started: false, error: null, data: null }; }
+  function freshDevnet() { return { checked: false, reachable: null, busy: false, started: false, connectBusy: false, error: null, data: null }; }
   function freshPw() { return { current: '', next: '', next2: '', errors: {}, formError: null, busy: false }; }
   function freshSeedForm() { return { password: '', confirm: '', errors: {}, formError: null, busy: false }; }
   function freshBackupForm() { return { password: '', password2: '', errors: {}, formError: null, busy: false }; }
@@ -130,7 +131,8 @@
     strength: freshStrength(),
     seedGate: freshSeedGate(),
     modal: null,
-    modalOpener: null
+    modalOpener: null,
+    faucetBusy: false
   };
 
   /* ------------------------------------------------------------------ */
@@ -266,11 +268,42 @@
       invalid_autolock: 'settings.autolock_help'
     };
     const key = map[code];
-    const base = key ? t(key) : (failure.message || t('common.error'));
+    let base = key ? t(key) : (failure.message || t('common.error'));
     // v0.5.1: the server attaches a concrete next step (for example start
     // kostacon-devnet or check your password) to humanized wallet errors.
-    if (failure.hint && base.indexOf(failure.hint) === -1) return base + ' ' + failure.hint;
+    if (failure.hint && base.indexOf(failure.hint) === -1) base = base + ' ' + failure.hint;
+    const hintKey = errorHintKey(code, context);
+    if (hintKey && Object.prototype.hasOwnProperty.call(app.messages, hintKey)) {
+      base = base + ' ' + t('errors.what_to_do') + ' ' + t(hintKey);
+    }
     return base;
+  }
+
+  /* v0.8.0: every humanized error ends with an actionable next step. */
+  function errorHintKey(code, context) {
+    if (context === 'node' || code === 'chain_error' || code === 'network' || code === 'devnet_error') return 'errors.hint_node';
+    const map = {
+      invalid_password: 'errors.hint_locked',
+      password_required: 'errors.hint_weak_password',
+      password_too_short: 'errors.hint_weak_password',
+      password_too_long: 'errors.hint_weak_password',
+      password_too_weak: 'errors.hint_weak_password',
+      wallet_already_exists: 'errors.hint_wallet_exists',
+      wallet_not_found: 'errors.hint_wallet_exists',
+      no_wallet: 'errors.hint_wallet_exists',
+      insufficient_funds: 'errors.hint_insufficient_funds',
+      below_dust: 'errors.hint_insufficient_funds',
+      amount_zero: 'errors.hint_insufficient_funds',
+      locked: 'errors.hint_locked',
+      no_active_wallet: 'errors.hint_locked',
+      invalid_address: 'errors.hint_invalid_address',
+      address_required: 'errors.hint_invalid_address',
+      invalid_uri: 'errors.hint_invalid_address',
+      invalid_mnemonic: 'errors.hint_invalid_mnemonic',
+      mnemonic_empty: 'errors.hint_invalid_mnemonic',
+      invalid_node_url: 'errors.hint_invalid_node_url'
+    };
+    return map[code] || 'errors.hint_generic';
   }
 
   /* Server advisories from password_strength() are English; translate the
@@ -297,10 +330,38 @@
     document.documentElement.dataset.theme = theme;
   }
 
+  /* UI scale is a local display preference (4K/HiDPI), never sent to the server. */
+  function readUiScale() {
+    try {
+      const stored = sessionStorage.getItem(UI_SCALE_KEY);
+      return ['100', '125', '150', '200'].includes(stored) ? stored : '100';
+    } catch (notAvailable) {
+      return '100';
+    }
+  }
+
+  function applyUiScale(value) {
+    const scale = ['100', '125', '150', '200'].includes(String(value)) ? String(value) : '100';
+    const factor = Number(scale) / 100;
+    document.documentElement.dataset.scale = scale;
+    document.documentElement.style.fontSize = (16 * factor) + 'px';
+    // `zoom` scales the px-based layout uniformly on 4K/HiDPI displays.
+    document.documentElement.style.zoom = String(factor);
+    return scale;
+  }
+
+  function scaleLabel(value) {
+    if (value === '125') return t('settings.scale_125');
+    if (value === '150') return t('settings.scale_150');
+    if (value === '200') return t('settings.scale_200');
+    return t('settings.scale_100');
+  }
+
   function setState(state) {
     app.state = state;
     app.stateAt = Date.now();
     applyTheme();
+    applyUiScale(readUiScale());
   }
 
   async function refreshCatalog(lang) {
@@ -1134,6 +1195,8 @@
       language: settings.language === 'ru' ? 'ru' : 'en',
       autolock_secs: String(settings.autolock_secs === undefined || settings.autolock_secs === null ? DEFAULT_AUTOLOCK : settings.autolock_secs),
       color: settings.color !== false,
+      auto_update: settings.auto_update !== false,
+      ui_scale: readUiScale(),
       errors: {},
       formError: null,
       busy: false
@@ -1158,7 +1221,7 @@
     prefs.busy = true;
     render();
     try {
-      const data = await api('/api/settings', { method: 'PATCH', body: { theme: prefs.theme, language: prefs.language, autolock_secs: seconds, color: !!prefs.color } });
+      const data = await api('/api/settings', { method: 'PATCH', body: { theme: prefs.theme, language: prefs.language, autolock_secs: seconds, color: !!prefs.color, auto_update: !!prefs.auto_update } });
       setState(data.state);
       if (prefs.language !== app.lang) {
         try { await refreshCatalog(prefs.language); } catch (notAvailable) { /* keep current language */ }
@@ -1169,7 +1232,7 @@
     } catch (failure) {
       prefs.busy = false;
       if (handleAuthError(failure)) return;
-      if (failure.field && ['theme', 'language', 'autolock_secs', 'color'].includes(failure.field)) prefs.errors[failure.field] = friendlyError(failure, 'settings');
+      if (failure.field && ['theme', 'language', 'autolock_secs', 'color', 'auto_update'].includes(failure.field)) prefs.errors[failure.field] = friendlyError(failure, 'settings');
       else prefs.formError = friendlyError(failure, 'settings');
       render();
     }
@@ -1222,7 +1285,7 @@
     prefs.formError = null;
     render();
     try {
-      const data = await api('/api/settings', { method: 'PATCH', body: { theme: 'dark', language: 'en', autolock_secs: DEFAULT_AUTOLOCK, color: true } });
+      const data = await api('/api/settings', { method: 'PATCH', body: { theme: 'dark', language: 'en', autolock_secs: DEFAULT_AUTOLOCK, color: true, auto_update: true } });
       setState(data.state);
       try { await refreshCatalog('en'); } catch (notAvailable) { /* keep current language */ }
       syncPrefsFromSettings(data.settings);
@@ -1533,16 +1596,26 @@
 
   function devnetOnboardingBanner() {
     const d = app.devnet;
+    const connectBtn = '<button type="button" class="btn btn-secondary" data-action="onboarding-connect"' + (d.connectBusy ? ' disabled' : '') + '>' + (d.connectBusy ? '<span class="spinner spinner-sm"></span>' : icon('globe')) + e('onboarding.connect_button') + '</button>';
     if (d.error) {
       return '<div class="alert alert-warn">' + icon('alert') + '<div><strong>' + e('onboarding.devnet_error') + '</strong><p>' + esc(d.error) + '</p>' +
-        '<button type="button" class="btn btn-secondary btn-sm" data-action="onboarding-devnet"' + (d.busy ? ' disabled' : '') + '>' + (d.busy ? '<span class="spinner spinner-sm"></span>' : '') + e('onboarding.devnet_retry') + '</button></div></div>';
+        '<div class="form-actions">' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-action="onboarding-devnet"' + (d.busy ? ' disabled' : '') + '>' + (d.busy ? '<span class="spinner spinner-sm"></span>' : '') + e('onboarding.devnet_retry') + '</button>' +
+        connectBtn + '</div></div></div>';
     }
     if (d.reachable === false && !d.busy) {
       return '<div class="card devnet-card"><h2>' + e('onboarding.devnet_title') + '</h2><p>' + e('onboarding.devnet_help') + '</p>' +
-        '<button type="button" class="btn btn-primary" data-action="onboarding-devnet">' + icon('play') + e('onboarding.devnet_button') + '</button></div>';
+        '<div class="form-actions">' +
+        '<button type="button" class="btn btn-primary" data-action="onboarding-devnet">' + icon('play') + e('onboarding.devnet_button') + '</button>' +
+        connectBtn + '</div>' +
+        '<p class="hint">' + e('onboarding.connect_help') + '</p></div>';
     }
     if (d.busy) {
       return '<div class="card devnet-card"><span class="spinner spinner-sm"></span> ' + e('onboarding.devnet_starting') + '</div>';
+    }
+    if (d.reachable === true) {
+      return '<div class="card devnet-card"><h2>' + e('onboarding.connect_title') + '</h2>' +
+        '<p class="ok-text"><span class="status-dot on"></span>' + e('onboarding.node_connected') + '</p></div>';
     }
     return '';
   }
@@ -1579,6 +1652,46 @@
       app.devnet.reachable = false;
     }
     if (app.onboarding === 'welcome') render();
+  }
+
+  async function connectExistingNode() {
+    const d = app.devnet;
+    if (d.connectBusy) return;
+    d.connectBusy = true;
+    d.error = null;
+    render();
+    try {
+      const data = await api('/api/node/test', { method: 'POST', body: {} });
+      d.connectBusy = false;
+      d.checked = true;
+      if (data.reachable) {
+        d.reachable = true;
+        toast(t('onboarding.node_connected'), 'success');
+      } else {
+        d.reachable = false;
+        d.error = friendlyError({ code: 'network', message: data.error || t('node.not_running') }, 'node');
+      }
+    } catch (failure) {
+      d.connectBusy = false;
+      d.error = friendlyError(failure, 'node');
+    }
+    if (app.onboarding === 'welcome') render();
+  }
+
+  async function claimFaucet() {
+    if (app.faucetBusy) return;
+    app.faucetBusy = true;
+    render();
+    try {
+      await api('/api/devnet/faucet', { method: 'POST', body: { amount: '10' } });
+      app.faucetBusy = false;
+      toast(t('dashboard.faucet_sent'), 'success');
+      await syncNow(true);
+    } catch (failure) {
+      app.faucetBusy = false;
+      toast(friendlyError(failure, 'node'), 'error');
+      render();
+    }
   }
 
   async function startLocalDevnetFromOnboarding() {
@@ -1890,6 +2003,13 @@
     const recent = rows ? '<div class="tx-list">' + rows + '</div>' :
       (syncing && !balance ? loadingRows(3) : emptyState('history', t('dashboard.no_transactions')));
     const refreshBtn = '<button type="button" class="btn btn-secondary"' + (syncing ? ' disabled' : '') + '>' + (syncing ? '<span class="spinner spinner-sm"></span>' : icon('refresh')) + e('common.refresh') + '</button>';
+    const gettingStarted = (!app.history || app.history.length === 0) ?
+      '<section class="card" style="margin-bottom:16px"><div class="card-head"><h2 class="card-title">' + e('dashboard.getting_started') + '</h2></div>' +
+      '<div class="quick-grid">' +
+      '<button type="button" class="quick-btn" data-action="nav" data-screen="receive"><span class="quick-ico">' + icon('receive') + '</span><span>' + e('dashboard.step_address') + '</span></button>' +
+      '<button type="button" class="quick-btn" data-action="faucet-claim"' + (app.faucetBusy ? ' disabled' : '') + '><span class="quick-ico">' + (app.faucetBusy ? '<span class="spinner spinner-sm"></span>' : icon('download')) + '</span><span>' + e('dashboard.step_faucet') + '</span></button>' +
+      '<button type="button" class="quick-btn" data-action="nav" data-screen="send"><span class="quick-ico">' + icon('send') + '</span><span>' + e('dashboard.step_send') + '</span></button>' +
+      '</div></section>' : '';
     return screenHead(t('nav.dashboard'), t('web.dashboard_greeting'), refreshBtn) +
       (app.sync.error ? '<div class="alert alert-danger" role="alert" style="margin-bottom:16px">' + icon('alert') + '<div><strong>' + e('node.not_running') + '</strong><div class="test-detail">' + esc(app.sync.error) + '</div></div></div>' : '') +
       '<section class="card balance-card">' +
@@ -1899,6 +2019,7 @@
       '<div class="stat-grid">' + statBlock(t('dashboard.available'), available, 'available') + statBlock(t('dashboard.immature'), balance ? balance.immature_kst : '—', 'immature') + statBlock(t('dashboard.spent'), balance ? balance.spent_kst : '—', 'spent') + '</div>' +
       '<div class="balance-foot">' + icon('info') + '<span>' + e('web.syncing_hint') + '</span></div>' +
       '</section>' +
+      gettingStarted +
       '<div class="dash-grid">' +
       '<section class="card"><div class="card-head"><h2 class="card-title">' + e('web.recent_activity') + '</h2>' +
       '<button type="button" class="btn btn-sm btn-ghost" data-action="nav" data-screen="history">' + e('history.title') + icon('arrowRight') + '</button></div>' + recent + '</section>' +
@@ -1909,7 +2030,8 @@
       '<button type="button" class="quick-btn" data-action="nav" data-screen="receive"><span class="quick-ico">' + icon('receive') + '</span><span>' + e('receive.title') + '</span></button>' +
       '<button type="button" class="quick-btn" data-action="nav" data-screen="history"><span class="quick-ico">' + icon('history') + '</span><span>' + e('history.title') + '</span></button>' +
       '<button type="button" class="quick-btn" data-action="nav" data-screen="contacts"><span class="quick-ico">' + icon('contacts') + '</span><span>' + e('contacts.title') + '</span></button>' +
-      '</div></section>' +
+      '<button type="button" class="quick-btn" data-action="faucet-claim"' + (app.faucetBusy ? ' disabled' : '') + '><span class="quick-ico">' + (app.faucetBusy ? '<span class="spinner spinner-sm"></span>' : icon('download')) + '</span><span>' + e('dashboard.faucet') + '</span></button>' +
+      '</div><p class="hint">' + e('dashboard.faucet_help') + '</p></section>' +
       '<section class="card"><div class="card-head"><h2 class="card-title">' + e('web.network') + '</h2>' +
       '<button type="button" class="icon-btn" data-action="refresh" title="' + e('common.refresh') + '" aria-label="' + e('common.refresh') + '"' + (syncing ? ' disabled' : '') + '>' + (syncing ? '<span class="spinner spinner-sm"></span>' : icon('refresh')) + '</button></div>' +
       '<dl class="kv">' +
@@ -2264,10 +2386,15 @@
       '<select id="prefs-language" class="select" data-field="prefs.language">' +
       '<option value="en"' + (prefs.language === 'en' ? ' selected' : '') + '>' + e('settings.english') + '</option>' +
       '<option value="ru"' + (prefs.language === 'ru' ? ' selected' : '') + '>' + e('settings.russian') + '</option></select></div>' +
+      '<div class="field"><label class="label" for="prefs-ui-scale">' + e('settings.ui_scale') + '</label>' +
+      '<select id="prefs-ui-scale" class="select" data-field="prefs.ui_scale">' +
+      ['100', '125', '150', '200'].map((value) => '<option value="' + value + '"' + (String(prefs.ui_scale || '100') === value ? ' selected' : '') + '>' + scaleLabel(value) + '</option>').join('') + '</select>' +
+      '<p class="hint">' + e('settings.ui_scale_help') + '</p></div>' +
       '<div class="field span-2"><label class="label" for="prefs-autolock">' + e('settings.autolock') + '</label>' +
       '<input id="prefs-autolock" class="input mono" inputmode="numeric" data-field="prefs.autolock_secs" value="' + esc(prefs.autolock_secs) + '" autocomplete="off"' + (prefs.errors.autolock_secs ? ' aria-invalid="true"' : '') + '>' +
       '<p class="hint">' + e('settings.autolock_help') + '</p>' + err(prefs, 'autolock_secs') + '</div>' +
       '<div class="field span-2"><label class="check"><input type="checkbox" data-field="prefs.color"' + (prefs.color ? ' checked' : '') + '><span>' + e('settings.color') + '</span></label></div>' +
+      '<div class="field span-2"><label class="check"><input type="checkbox" data-field="prefs.auto_update"' + (prefs.auto_update ? ' checked' : '') + '><span>' + e('settings.auto_update') + '</span></label><p class="hint">' + e('settings.auto_update_help') + '</p></div>' +
       '</div>' + formErr(prefs) +
       '<div class="form-actions"><button type="submit" class="btn btn-primary"' + (prefs.busy ? ' disabled' : '') + '>' + (prefs.busy ? '<span class="spinner spinner-sm"></span>' : icon('check')) + e('common.save') + '</button></div>' +
       '</form></section>';
@@ -2402,6 +2529,12 @@
         break;
       case 'onboarding-devnet':
         await startLocalDevnetFromOnboarding();
+        break;
+      case 'onboarding-connect':
+        await connectExistingNode();
+        break;
+      case 'faucet-claim':
+        await claimFaucet();
         break;
       case 'toggle-pw':
         togglePassword(target.dataset.target);
@@ -2542,6 +2675,11 @@
     const value = input.type === 'checkbox' ? !!input.checked : input.value;
     const path = input.dataset.field;
     setPath(path, value);
+    if (path === 'prefs.ui_scale') {
+      const scale = applyUiScale(value);
+      app.prefs.ui_scale = scale;
+      try { sessionStorage.setItem(UI_SCALE_KEY, scale); } catch (notAvailable) { /* display preference only */ }
+    }
     if (path === 'send.confirm') {
       const button = document.querySelector('[data-send-submit]');
       if (button) button.disabled = app.send.busy || String(value).trim() !== 'SEND';
@@ -2615,6 +2753,7 @@
 
   async function bootLoad() {
     app.bootError = null;
+    applyUiScale(readUiScale());
     try {
       const state = await api('/api/state');
       await refreshCatalog(state.settings.language || 'en');

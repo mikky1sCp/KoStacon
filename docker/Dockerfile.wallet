@@ -1,32 +1,52 @@
-# KoStacon wallet tools image (testnet only).
-# Build from the repository root:
-#   docker build -f docker/Dockerfile.wallet -t kostacon/kostacon-wallet:0.7.0 .
+# KoStacon wallet tools image -- TESTNET ONLY, unaudited.
+# Build from the repository root (local image; this file never pushes it):
+#   docker build -f docker/Dockerfile.wallet -t kostacon/wallet:0.8.0 .
 #
-# Contains the CLI, TUI, local GUI, the one-command devnet helper and the
-# diagnostics binary. The GUI binds loopback inside the container; use the
-# CLI/TUI via `docker compose exec wallet ...`, or run the GUI natively on the
-# host against the published node RPC port.
+# Contains the unified `kostacon` launcher plus every sibling binary (wallet
+# GUI/CLI/TUI, devnet, doctor, node, faucet, explorer and health probe). The
+# image runs as UID/GID 10001. The default command is the wallet CLI at /wallet;
+# the GUI binds loopback inside the container and is not published by Compose.
 FROM rust:bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock genesis.json ./
 COPY crates ./crates
-RUN cargo build --locked --release \
-    -p kostacon-wallet-cli \
-    -p kostacon-wallet-tui \
-    -p kostacon-wallet-gui \
-    -p kostacon-devnet
+RUN cargo build --locked --release -p kostacon-dist --bin kostacon \
+    && cargo build --locked --release \
+       -p kostacon-node -p kostacon-devnet -p kostacon-testnet \
+       -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui \
+    && cp target/release/kostacond target/release/kostacon-node
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
+ARG KOSTACON_VERSION=0.8.0
+LABEL org.opencontainers.image.title="KoStacon Wallet" \
+      org.opencontainers.image.version="${KOSTACON_VERSION}" \
+      org.opencontainers.image.description="KoStacon testnet wallet tools and sibling launcher binaries (testnet only; unaudited)" \
+      org.opencontainers.image.source="https://github.com/mikky1sCp/KoStacon" \
+      org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 kostacon
-COPY --from=builder /src/target/release/kostacon-wallet-cli /usr/local/bin/
-COPY --from=builder /src/target/release/kostacon-wallet-tui /usr/local/bin/
-COPY --from=builder /src/target/release/kostacon-wallet-gui /usr/local/bin/
-COPY --from=builder /src/target/release/kostacon-devnet /usr/local/bin/
-COPY --from=builder /src/target/release/kostacon-doctor /usr/local/bin/
-USER kostacon
-VOLUME ["/wallet"]
+    && groupadd --gid 10001 kostacon \
+    && useradd --uid 10001 --gid kostacon --no-log-init --create-home --shell /usr/sbin/nologin kostacon \
+    && install -d -m 0750 -o kostacon -g kostacon /data /wallet /devnet /faucet
+# Keep every real binary beside `kostacon` so launcher subcommands resolve.
+COPY --from=builder /src/target/release/kostacon /usr/local/bin/kostacon
+COPY --from=builder /src/target/release/kostacond /usr/local/bin/kostacond
+COPY --from=builder /src/target/release/kostacon-node /usr/local/bin/kostacon-node
+COPY --from=builder /src/target/release/kostacon-wallet-gui /usr/local/bin/kostacon-wallet-gui
+COPY --from=builder /src/target/release/kostacon-wallet-cli /usr/local/bin/kostacon-wallet-cli
+COPY --from=builder /src/target/release/kostacon-wallet-tui /usr/local/bin/kostacon-wallet-tui
+COPY --from=builder /src/target/release/kostacon-devnet /usr/local/bin/kostacon-devnet
+COPY --from=builder /src/target/release/kostacon-doctor /usr/local/bin/kostacon-doctor
+COPY --from=builder /src/target/release/kostacon-faucet /usr/local/bin/kostacon-faucet
+COPY --from=builder /src/target/release/kostacon-explorer /usr/local/bin/kostacon-explorer
+COPY --from=builder /src/target/release/kostacon-testnet-health /usr/local/bin/kostacon-testnet-health
+COPY LICENSE /usr/share/doc/kostacon/LICENSE
 ENV KOSTACON_HOME=/wallet
-ENTRYPOINT ["kostacon-wallet-cli"]
+ENV KOSTACON_NO_AUTO_UPDATE=1
+USER 10001:10001
+STOPSIGNAL SIGTERM
+# Wallet CLI (REPL when no command is supplied). Pass --node/--home or use the
+# Compose wallet service; all commands are available through the launcher.
+ENTRYPOINT ["/usr/local/bin/kostacon", "cli"]
+CMD ["--home", "/wallet"]

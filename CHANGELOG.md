@@ -4,6 +4,137 @@ All notable changes to KoStacon are recorded here. Severity uses
 Critical / High / Medium / Low. "Test" names are Rust test functions or CI
 checks that fail if the regression returns.
 
+## [0.8.0] - 2027-01-02 - Distribution & Onboarding Release
+
+**UNAUDITED TESTNET ONLY; NOT FOR REAL FUNDS; NO EXTERNAL AUDIT.** v0.8.0 is
+the distribution, onboarding and signed-update release. It keeps the v0.7.0
+protocol surface frozen (`PROTOCOL_VERSION` `0.7.0`, TX v3, block v3, P2P 3,
+RPC API v4 accepting v3, storage schema `"4"`, wallet file v3) and changes only
+the software/package version to `0.8.0`. It adds a release-signing/update crate
+and launcher, signature-verifying one-line installers, native package recipes,
+Docker image naming, expanded doctor/version UX, GUI onboarding polish,
+rewritten user documentation and a static landing/status site. It adds **no**
+tokens, smart contracts, VM, NFTs, governance, telemetry, cloud services,
+mobile client, hardware-wallet support or mainnet mode. No external audit was
+performed for this release.
+
+### Added
+
+* **`kostacon-dist` crate + binaries** - single source of release identity
+  (`ReleaseInfo`, software `0.8.0`, frozen protocol `0.7.0`, `audit: unaudited`),
+  minisign-compatible Ed25519 signing/verification (`ED` prehashed and legacy
+  `Ed`), `kostacon-release` keygen/sign/verify helper, signed update manifest
+  schema 1 validation, and pinned release public key
+  [`keys/release-key.pub`](keys/release-key.pub) (key id `1B0AB5CC79516745`).
+  Tests cover signature-before-parse verification, malformed/traversal/HTTP
+  manifest rejection, protocol-mismatch refusal, channel/version decisions.
+* **Unified `kostacon` launcher** - opens the GUI by default; dispatches
+  `doctor`, `node`, `cli`, `tui`, `gui`, `devnet`, `update`, `verify`,
+  `version`/`--version` and `help`, resolving sibling binaries in the install
+  directory. `--version` prints software/protocol/schema/channel/audit status
+  and the testnet warning.
+* **Signed updates with rollback** - `kostacon update check|apply|auto|
+  verify-manifest` fetches a signed `update-manifest.json`, verifies the
+  signature with the key compiled into the client before trusting any field,
+  verifies every artifact's SHA-256 and size, health-checks staged binaries with
+  `--version`, replaces files atomically with `.bak` backups and rolls every
+  file back on failure. Windows self-replacement uses a detached helper. Plain
+  binary filenames and HTTPS/loopback/file URLs are enforced; manifests with a
+  different protocol identity are refused for in-place update. Auto-updates are
+  opt-out via `--no-auto-update`, `KOSTACON_NO_AUTO_UPDATE=1`, or the persisted
+  GUI setting `auto_update=false`; `update auto` respects the setting.
+* **Signature-verifying one-line installers** - `install.sh` and
+  `install.ps1` support `--version`, `--component node|wallet|cli|all`,
+  `--dry-run`, `--bin-dir`, `--base-url`, `--no-modify-path` / `-NoModifyPath`,
+  are idempotent, verify `SHA256SUMS.minisig` **before** trusting checksums,
+  verify the archive SHA-256, fail closed if signature/checksums are missing,
+  and bootstrap a pinned official minisign v2.0.1 verifier with pinned SHA-256
+  hashes only when `minisign` is absent. `KOSTACON_RELEASE_PUBLIC_KEY` allows a
+  warned test/rotation override. `install.bat` wraps `install.ps1`.
+* **Native packaging recipes (`packaging/`)** - Windows WiX v5 `.msi` builder
+  with optional Authenticode (`KOSTACON_WINDOWS_CERT_PFX`/password) and
+  portable `.zip` via `package_release.py`; macOS `KoStacon Wallet.app` +
+  `KoStacon Node.app` app bundles, `.dmg` builder with optional Developer
+  ID/notarization credentials, and Homebrew formula generator; Linux `.deb`,
+  `.rpm`, AppImage builders with hardened `kostacond.service` systemd unit,
+  desktop entry/icons, wrapper scripts disabling self-update; Winget and Scoop
+  manifest generators. Publishing to external indexes/taps remains a separate
+  maintainer step.
+* **Docker distribution** - official image names `kostacon/node:0.8.0` and
+  `kostacon/wallet:0.8.0` (plus compatibility testnet tag), images include the
+  unified launcher and sibling binaries, run as UID/GID 10001, and bind RPC to
+  loopback by default. `docker-compose.yml` and `docker-compose.testnet.yml`
+  use the new names; no image is auto-pushed by Compose.
+* **Expanded `kostacon-doctor`** - JSON/human reports include software version,
+  frozen protocol, channel, audit status, install directory, installation
+  checks, version consistency, node connectivity, chain state, optional signed
+  update check (`--check-updates`, disabled by `KOSTACON_NO_AUTO_UPDATE=1`) and
+  prioritized recommendations; new `--install-dir` flag.
+* **GUI onboarding and accessibility polish** - welcome/create/restore/connect
+  flow, seed explanation and confirmation, password-strength feedback, local
+  devnet start or connect-to-testnet step, address/balance/faucet guidance,
+  first-transaction checklist, persistent testnet banner, one-click local
+  faucet request (10 test KST), human-readable errors with localized
+  "What to do?" hints, English/Russian Fluent strings, dark/light theme and
+  100-200% UI scaling for high-DPI/4K displays. Settings gained the persisted
+  automatic-update opt-out (`auto_update`).
+* **Release pipeline** - GitHub Actions `release` workflow builds archives for
+  Windows x64, macOS x64/arm64 and Linux gnu/musl, builds the `.msi`, `.dmg`,
+  `.deb`, `.rpm`, AppImage and Docker images, merges and signs `SHA256SUMS`
+  (`minisign`-compatible), generates signed per-binary `update-manifest.json`
+  assets, optionally pushes Docker images when registry secrets exist, and
+  publishes a GitHub Release. CI gained `install-test` clean-runner smoke tests
+  for Ubuntu/macOS/Windows (signature verification, checksum tampering, missing
+  signature, component selection, idempotent re-run), an update-manifest
+  generation/verification job, a docs/site job, and a Pages deployment workflow
+  for `website/` plus the root install scripts.
+* **Documentation and site** - rewritten [README.md](README.md),
+  [QUICKSTART.md](QUICKSTART.md), [USER_GUIDE.md](USER_GUIDE.md),
+  [FAQ.md](FAQ.md), [SECURITY.md](SECURITY.md), new
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md),
+  [docs/VERIFY_RELEASES.md](docs/VERIFY_RELEASES.md) and
+  [RELEASE_NOTES_TEMPLATE.md](RELEASE_NOTES_TEMPLATE.md); static landing/status
+  pages under [`website/`](website/README.md) with offline link checker and
+  status-logic tests; release archive packaging includes `kostacon` and
+  `kostacon-release`.
+
+### Changed
+
+* Workspace/package version advanced from `0.7.0` to `0.8.0`; protocol, RPC,
+  storage and wallet format versions are unchanged. Release assertions in
+  tests and CI now check software `0.8.0` while protocol assertions remain
+  `0.7.0`.
+* `kostacon-testnet` reports the frozen protocol identity `0.7.0`
+  independently of the software version; node CLI/tests use the package
+  version for software checks.
+* Doctor and wallet GUI settings JSON gained compatible optional fields
+  (`auto_update`, default true); older settings files load unchanged.
+* Release packaging script now builds and ships `kostacon` and
+  `kostacon-release`, copies user docs and installers, and records release
+  identity metadata in `RELEASE.txt`. Added `scripts/update_manifest.py` for
+  signed per-binary update assets.
+
+### Fixed
+
+* `kostacon update verify-manifest` remains available even when automatic
+  updates are disabled by `--no-auto-update` or the environment variable.
+* Installer paths avoid non-ASCII output and continue to fail closed on missing
+  checksum/signature files; macOS/Linux minisign bootstrap extracts the
+  verified official archive layout.
+
+### Notes and limitations
+
+* Native installer generation (WiX `.msi`, macOS `.dmg`, `.deb`/`.rpm`/
+  AppImage, Docker builds) runs in CI with the corresponding native tools and
+  is **not** executed by a plain unit-test run; Authenticode/notarization are
+  applied only when the release repository secrets with certificates exist.
+  Without them the artifacts are explicitly unsigned (see
+  [SECURITY.md](SECURITY.md) and [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
+* Public testnet seed hostnames remain reserved defaults, not verified live
+  services; the supported reference testnet is the local Docker rehearsal.
+* No external audit was commissioned; the release remains unaudited testnet
+  software and is not suitable for real funds.
+
 ## [0.7.0] - 2027-01-01 - Audit & Stabilization Release
 
 **UNAUDITED TESTNET ONLY; NO EXTERNAL AUDIT.** v0.7.0 is an audit-readiness,

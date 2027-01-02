@@ -1,4 +1,4 @@
-//! `kostacond` — KoStacon v0.7.0 full node daemon.
+//! `kostacond` — KoStacon full node daemon (software v0.8.0, protocol v0.7.0).
 //!
 //! Wires together: embedded genesis, SQLite storage (schema v4, with explicit
 //! in-place v3 -> v4 and archival v2 -> v4 migration via `--migrate-storage`),
@@ -52,8 +52,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-const USAGE: &str = "\
- kostacond 0.7.0 — KoStacon private blockchain full node
+const USAGE_HEADER: &str = concat!(
+    "kostacond ",
+    env!("CARGO_PKG_VERSION"),
+    " - KoStacon private blockchain full node (TESTNET ONLY, unaudited)"
+);
+const USAGE_TAIL: &str = "
 
 USAGE:
     kostacond [OPTIONS]
@@ -141,6 +145,9 @@ PRIVACY: the default wallet file is encrypted. `--no-encryption` stores the seed
 in plaintext for development only. The network is a test network; do not use it
 with real value.
 ";
+fn usage() -> String {
+    format!("{USAGE_HEADER}{USAGE_TAIL}")
+}
 
 #[derive(Clone)]
 struct Cli {
@@ -509,7 +516,7 @@ fn parse_args() -> Result<Option<Cli>, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     for a in &raw {
         if a == "-h" || a == "--help" {
-            print!("{USAGE}");
+            print!("{}", usage());
             return Ok(None);
         }
         if a == "-V" || a == "--version" {
@@ -554,20 +561,21 @@ fn parse_args() -> Result<Option<Cli>, String> {
             let v = raw
                 .get(i + 1)
                 .ok_or_else(|| format!("{a} requires a value"))?;
-            apply_flag(&mut cli, a, Some(v)).map_err(|e| format!("{e}\n\n{USAGE}"))?;
+            apply_flag(&mut cli, a, Some(v)).map_err(|e| format!("{e}\n\n{}", usage()))?;
             i += 2;
             continue;
         }
         if a.starts_with("--") {
             if let Some((flag, value)) = a.split_once('=') {
-                apply_flag(&mut cli, flag, Some(value)).map_err(|e| format!("{e}\n\n{USAGE}"))?;
+                apply_flag(&mut cli, flag, Some(value))
+                    .map_err(|e| format!("{e}\n\n{}", usage()))?;
             } else {
-                apply_flag(&mut cli, a, None).map_err(|e| format!("{e}\n\n{USAGE}"))?;
+                apply_flag(&mut cli, a, None).map_err(|e| format!("{e}\n\n{}", usage()))?;
             }
             i += 1;
             continue;
         }
-        return Err(format!("unknown argument: {a}\n\n{USAGE}"));
+        return Err(format!("unknown argument: {a}\n\n{}", usage()));
     }
 
     apply_network_preset(&mut cli)?;

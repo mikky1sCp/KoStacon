@@ -1,27 +1,59 @@
-# KoStacon node image (testnet only).
-# Build from the repository root:
-#   docker build -f docker/Dockerfile.node -t kostacon/kostacon-node:0.7.0 .
+# KoStacon full node image -- TESTNET ONLY, unaudited.
+# Build from the repository root (local image; this file never pushes it):
+#   docker build -f docker/Dockerfile.node -t kostacon/node:0.8.0 .
 #
-# The image runs the native Rust daemon `kostacond` as an unprivileged user.
-# It does not run a wallet GUI and does not expose any host filesystem except
-# the named volume mounted at /data.
+# The image contains the unified `kostacon` launcher and every sibling binary,
+# runs as UID/GID 10001, and defaults to the public testnet preset with RPC
+# listening only on container loopback. No wallet password is baked into the
+# image: pass KOSTACOND_WALLET_PASSWORD at runtime (local Compose supplies a
+# documented throwaway default).
 FROM rust:bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock genesis.json ./
 COPY crates ./crates
-RUN cargo build --locked --release -p kostacon-node --bin kostacond
+RUN cargo build --locked --release -p kostacon-dist --bin kostacon \
+    && cargo build --locked --release \
+       -p kostacon-node -p kostacon-devnet -p kostacon-testnet \
+       -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui \
+    && cp target/release/kostacond target/release/kostacon-node
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
+ARG KOSTACON_VERSION=0.8.0
+LABEL org.opencontainers.image.title="KoStacon Node" \
+      org.opencontainers.image.version="${KOSTACON_VERSION}" \
+      org.opencontainers.image.description="KoStacon testnet full node and sibling tools (testnet only; unaudited)" \
+      org.opencontainers.image.source="https://github.com/mikky1sCp/KoStacon" \
+      org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 kostacon
+    && groupadd --gid 10001 kostacon \
+    && useradd --uid 10001 --gid kostacon --no-log-init --create-home --shell /usr/sbin/nologin kostacon \
+    && install -d -m 0750 -o kostacon -g kostacon /data /wallet /devnet /faucet
+# Real binaries must stay in the same directory: `kostacon` resolves each
+# sibling via current_exe().parent(). All eleven runtime names (the
+# kostacon-node alias is a copy of kostacond; the optional kostacon-release
+# helper is only in the release archives) are present.
+COPY --from=builder /src/target/release/kostacon /usr/local/bin/kostacon
 COPY --from=builder /src/target/release/kostacond /usr/local/bin/kostacond
-USER kostacon
-VOLUME ["/data"]
-EXPOSE 18080 18081
-# Set a custom password for any non-throwaway data. The default below is only
-# for a disposable local testnet container.
-ENV KOSTACOND_WALLET_PASSWORD=change-me-local-node-testnet
-ENTRYPOINT ["kostacond"]
-CMD ["--datadir", "/data", "--listen", "0.0.0.0:18080", "--rpc", "0.0.0.0:18081", "--no-dandelion"]
+COPY --from=builder /src/target/release/kostacon-node /usr/local/bin/kostacon-node
+COPY --from=builder /src/target/release/kostacon-wallet-gui /usr/local/bin/kostacon-wallet-gui
+COPY --from=builder /src/target/release/kostacon-wallet-cli /usr/local/bin/kostacon-wallet-cli
+COPY --from=builder /src/target/release/kostacon-wallet-tui /usr/local/bin/kostacon-wallet-tui
+COPY --from=builder /src/target/release/kostacon-devnet /usr/local/bin/kostacon-devnet
+COPY --from=builder /src/target/release/kostacon-doctor /usr/local/bin/kostacon-doctor
+COPY --from=builder /src/target/release/kostacon-faucet /usr/local/bin/kostacon-faucet
+COPY --from=builder /src/target/release/kostacon-explorer /usr/local/bin/kostacon-explorer
+COPY --from=builder /src/target/release/kostacon-testnet-health /usr/local/bin/kostacon-testnet-health
+COPY LICENSE /usr/share/doc/kostacon/LICENSE
+ENV KOSTACON_NO_AUTO_UPDATE=1
+USER 10001:10001
+# Only P2P is declared as an exposed container port. RPC is loopback by default
+# and Compose publishes it on a 127.0.0.1 host port only for sibling services.
+EXPOSE 18080
+STOPSIGNAL SIGTERM
+# Default: public testnet preset, persistent /data, P2P on all container
+# interfaces, RPC on loopback only. Publish ports with a 127.0.0.1 host prefix
+# or keep them on a private container network; never publish RPC publicly.
+ENTRYPOINT ["/usr/local/bin/kostacon", "node"]
+CMD ["--network", "testnet", "--datadir", "/data", "--listen", "0.0.0.0:18080", "--rpc", "127.0.0.1:18081"]

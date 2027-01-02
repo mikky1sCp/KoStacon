@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; base-uri 'self'; form-action 'none'; object-src 'none'; frame-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KoStacon — private, proof-of-work testnet (v0.8.0)</title>
+  <meta name="description" content="KoStacon is a privacy-focused proof-of-work cryptocurrency you run yourself. v0.8.0 is an unaudited testnet-only release: coins have no real value.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b1220">
+  <link rel="canonical" href="https://get.kostacon.org/">
+  <link rel="icon" href="assets/img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="assets/config.js" defer></script>
+  <script src="assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <aside class="warning-bar" aria-label="Testnet warning">
+    <div class="container warning-bar-inner">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 2.7 19.5h18.6L12 3Z"/><path d="M12 9.5v4.5"/><path d="M12 17.2v.01"/></svg>
+      <p><strong>UNAUDITED TESTNET ONLY — coins have no real value.</strong> No external security audit has been completed. Do not use KoStacon for real funds.</p>
+    </div>
+  </aside>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html" aria-label="KoStacon home">
+        <img src="assets/img/logo.svg" alt="" width="36" height="36">
+        <span>KoStacon</span>
+        <span class="brand-tag">testnet</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="#downloads">Downloads</a></li>
+          <li><a href="#quickstart">Quick start</a></li>
+          <li><a href="#network">Network</a></li>
+          <li><a href="status.html">Status</a></li>
+          <li><a href="#support">Support</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon" rel="noopener noreferrer" data-link="repo">GitHub<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M10 4H5v15h15v-5"/></svg></a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">v0.8.0 · Distribution &amp; Onboarding Release</p>
+          <h1 id="hero-title">Private payments, powered by proof of work.</h1>
+          <p class="lead">KoStacon is a privacy-focused proof-of-work cryptocurrency that you run on your own computer. It uses ring signatures and confidential transactions so payments stay private by default. This release is an unaudited testnet only: coins have no real value, and no external security audit has been completed.</p>
+          <div class="button-row">
+            <a class="button button-primary" href="https://github.com/mikky1sCp/KoStacon/releases" rel="noopener noreferrer" data-link="releases">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>
+              Download v0.8.0
+            </a>
+            <a class="button button-secondary" href="#quickstart">Quick start</a>
+            <a class="button button-ghost" href="status.html">Testnet status</a>
+          </div>
+          <p class="hero-note">Downloads are published on GitHub Releases. Prefer to build from source? Read the <a href="https://github.com/mikky1sCp/KoStacon#readme" rel="noopener noreferrer" data-link="repo">build instructions in the repository</a>.</p>
+        </div>
+        <aside class="hero-card" aria-label="KoStacon at a glance">
+          <p class="hero-card-title">KoStacon at a glance</p>
+          <dl class="facts">
+            <div><dt>Release</dt><dd>v0.8.0 — Distribution &amp; Onboarding</dd></div>
+            <div><dt>Network</dt><dd>Testnet only, no mainnet preset</dd></div>
+            <div><dt>Audit</dt><dd>Unaudited — no external audit</dd></div>
+            <div><dt>Protocol</dt><dd>0.7.0, frozen for v0.8.x</dd></div>
+            <div><dt>License</dt><dd>Apache-2.0</dd></div>
+          </dl>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="downloads" aria-labelledby="downloads-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Downloads</p>
+          <h2 id="downloads-title">Get KoStacon v0.8.0</h2>
+          <p class="section-lead">Pick your platform. Every download button opens the project’s GitHub Releases page, where the v0.8.0 files are published. If the v0.8.0 assets are not listed there yet, the release has not been published — you can build from source in the meantime.</p>
+        </div>
+        <div class="download-grid">
+          <article class="download-card" aria-labelledby="dl-windows">
+            <div class="download-card-head">
+              <span class="platform-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg></span>
+              <div>
+                <h3 id="dl-windows">Windows</h3>
+                <p class="muted">Windows 10/11 · x86_64</p>
+              </div>
+            </div>
+            <ul class="asset-list">
+              <li><span class="tag">MSI installer</span> <code>kostacon-v0.8.0-x86_64-pc-windows-msvc.msi</code></li>
+              <li><span class="tag">ZIP archive</span> <code>kostacon-v0.8.0-x86_64-pc-windows-msvc.zip</code></li>
+            </ul>
+            <a class="button button-primary button-block" href="https://github.com/mikky1sCp/KoStacon/releases" rel="noopener noreferrer" data-link="releases" data-download-platform="windows">Download for Windows<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 12h16"/><path d="m13 5 7 7-7 7"/></svg></a>
+          </article>
+          <article class="download-card" aria-labelledby="dl-macos">
+            <div class="download-card-head">
+              <span class="platform-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M3 18.5h18"/></svg></span>
+              <div>
+                <h3 id="dl-macos">macOS</h3>
+                <p class="muted">Apple Silicon &amp; Intel</p>
+              </div>
+            </div>
+            <ul class="asset-list">
+              <li><span class="tag">DMG · Apple Silicon</span> <code>kostacon-v0.8.0-aarch64-apple-darwin.dmg</code></li>
+              <li><span class="tag">DMG · Intel</span> <code>kostacon-v0.8.0-x86_64-apple-darwin.dmg</code></li>
+              <li><span class="tag">Archive · Apple Silicon</span> <code>kostacon-v0.8.0-aarch64-apple-darwin.tar.gz</code></li>
+              <li><span class="tag">Archive · Intel</span> <code>kostacon-v0.8.0-x86_64-apple-darwin.tar.gz</code></li>
+            </ul>
+            <a class="button button-primary button-block" href="https://github.com/mikky1sCp/KoStacon/releases" rel="noopener noreferrer" data-link="releases" data-download-platform="macos">Download for macOS<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 12h16"/><path d="m13 5 7 7-7 7"/></svg></a>
+          </article>
+          <article class="download-card" aria-labelledby="dl-linux">
+            <div class="download-card-head">
+              <span class="platform-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 2.5L7 14"/><path d="M12.5 14H17"/></svg></span>
+              <div>
+                <h3 id="dl-linux">Linux</h3>
+                <p class="muted">x86_64 · glibc &amp; musl</p>
+              </div>
+            </div>
+            <ul class="asset-list">
+              <li><span class="tag">Debian / Ubuntu</span> <code>kostacon_0.8.0_amd64.deb</code></li>
+              <li><span class="tag">Fedora / RHEL</span> <code>kostacon-0.8.0-1.x86_64.rpm</code></li>
+              <li><span class="tag">AppImage</span> <code>KoStacon_Wallet-0.8.0-x86_64.AppImage</code></li>
+              <li><span class="tag">Archive · glibc</span> <code>kostacon-v0.8.0-x86_64-unknown-linux-gnu.tar.gz</code></li>
+              <li><span class="tag">Archive · musl</span> <code>kostacon-v0.8.0-x86_64-unknown-linux-musl.tar.gz</code></li>
+            </ul>
+            <a class="button button-primary button-block" href="https://github.com/mikky1sCp/KoStacon/releases" rel="noopener noreferrer" data-link="releases" data-download-platform="linux">Download for Linux<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 12h16"/><path d="m13 5 7 7-7 7"/></svg></a>
+          </article>
+        </div>
+        <div class="callout">
+          <p><strong>About these files.</strong> The names above are the planned v0.8.0 package and archive names; the GitHub Releases page is authoritative, so use the exact files listed there. Archives contain the unified <code>kostacon</code> launcher, the <code>kostacon-release</code> verification helper and the dedicated binaries (<code>kostacond</code>, <code>kostacon-node</code>, <code>kostacon-wallet-gui</code>, <code>kostacon-wallet-cli</code>, <code>kostacon-wallet-tui</code>, <code>kostacon-devnet</code>, <code>kostacon-doctor</code>, <code>kostacon-faucet</code>, <code>kostacon-explorer</code> and <code>kostacon-testnet-health</code>). A release-wide <code>SHA256SUMS</code> and its minisign-compatible <code>SHA256SUMS.minisig</code> are attached to the release; the installers verify the signature and then the archive SHA-256 before installing. Signed update manifests are attached when the release workflow publishes them.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Quick start</p>
+          <h2 id="quickstart-title">From install to wallet in a few minutes</h2>
+          <p class="section-lead">KoStacon is testnet-only software. Use throwaway passwords and seed phrases, and never treat test coins as money.</p>
+        </div>
+        <ol class="steps">
+          <li class="step">
+            <h3><span class="step-num" aria-hidden="true">1</span>Install</h3>
+            <p>Linux and macOS (terminal):</p>
+            <pre class="code-block"><code>curl -fsSL https://get.kostacon.org/install.sh | sh</code></pre>
+            <p>Windows (PowerShell):</p>
+            <pre class="code-block"><code>irm https://get.kostacon.org/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1</code></pre>
+            <div class="callout callout-warning">
+              <p><strong>The short URLs need the live custom domain.</strong> <code>get.kostacon.org</code> works only once the domain, GitHub Pages site and installer copies are deployed. If a short URL does not respond, use the GitHub-hosted installer instead:</p>
+            </div>
+            <p>GitHub fallback — Linux and macOS:</p>
+            <pre class="code-block"><code>curl -fsSL https://raw.githubusercontent.com/mikky1sCp/KoStacon/main/install.sh | sh</code></pre>
+            <p>GitHub fallback — Windows (PowerShell):</p>
+            <pre class="code-block"><code>irm https://raw.githubusercontent.com/mikky1sCp/KoStacon/main/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1</code></pre>
+            <p class="fine-print">The installers download the release archive for your platform, check its SHA-256 against <code>SHA256SUMS</code>, add the install directory to your PATH and print the next command. Open a new terminal if PATH was updated.</p>
+          </li>
+          <li class="step">
+            <h3><span class="step-num" aria-hidden="true">2</span>Open the wallet</h3>
+            <pre class="code-block"><code>kostacon</code></pre>
+            <p><code>kostacon</code> is the unified launcher. It opens the wallet GUI, and onboarding starts automatically on first run.</p>
+          </li>
+          <li class="step">
+            <h3><span class="step-num" aria-hidden="true">3</span>Check your setup</h3>
+            <pre class="code-block"><code>kostacon doctor</code></pre>
+            <p><code>kostacon doctor</code> checks the installation, node connection, chain state and version. <code>kostacon --version</code> prints the software version, protocol, schema, channel and audit status.</p>
+          </li>
+        </ol>
+        <h3>Common launcher commands</h3>
+        <dl class="command-list">
+          <div><dt><code>kostacon</code></dt><dd>Open the wallet GUI. Onboarding runs automatically on first launch.</dd></div>
+          <div><dt><code>kostacon doctor</code></dt><dd>Check the installation, node connection, chain state and version.</dd></div>
+          <div><dt><code>kostacon node</code></dt><dd>Run the full node (<code>kostacond</code>).</dd></div>
+          <div><dt><code>kostacon tui</code> / <code>kostacon cli</code></dt><dd>Open the terminal wallet UI or the scriptable wallet CLI.</dd></div>
+          <div><dt><code>kostacon --version</code></dt><dd>Print software version, protocol, schema, channel and audit status.</dd></div>
+        </dl>
+        <p class="section-foot">Want the full walkthrough, CLI and TUI flows, and local devnet instructions? Read the <a href="https://github.com/mikky1sCp/KoStacon/blob/main/QUICKSTART.md" rel="noopener noreferrer">Quick Start guide</a> and the <a href="https://github.com/mikky1sCp/KoStacon/blob/main/USER_GUIDE.md" rel="noopener noreferrer">User Guide</a> on GitHub. The testnet datadir, seed hosts and operator checklist are covered in the <a href="https://github.com/mikky1sCp/KoStacon/blob/main/docs/TESTNET.md" rel="noopener noreferrer">Testnet Guide</a>.</p>
+      </div>
+    </section>
+
+    <section class="section" id="why" aria-labelledby="why-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Why KoStacon</p>
+          <h2 id="why-title">Privacy-first by design, honest about its maturity</h2>
+        </div>
+        <div class="feature-grid">
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 4.5 6v5.2c0 4.4 3 7.9 7.5 9.8 4.5-1.9 7.5-5.4 7.5-9.8V6L12 3Z"/><path d="m8.8 12.2 2.2 2.2 4.3-4.6"/></svg></span>
+            <h3>Private by default</h3>
+            <p>Ring signatures and confidential transactions are designed to keep sender, recipient and amount private on-chain. The wallet uses one-time subaddresses and supports view-key-only watch access; private keys never go to a node.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="4.5" y="10.5" width="15" height="9.5" rx="2"/><path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7"/><path d="M12 14.5v2"/></svg></span>
+            <h3>Local-first wallet</h3>
+            <p>Keys are encrypted on your device in a version 3 wallet file using Argon2id and AES-256-GCM. The GUI is served only on 127.0.0.1 and calls only your local node; there is no cloud sync, telemetry or exchange-rate service.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg></span>
+            <h3>Proof of work, written in Rust</h3>
+            <p>KoStacon is a proof-of-work blockchain implemented in Rust. This release focuses on distribution and onboarding, and adds no tokens, smart contracts, NFTs or on-chain governance.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 3h6"/><path d="M10 3v6l-5 10a1.5 1.5 0 0 0 1.3 2h11.4A1.5 1.5 0 0 0 19 19L14 9V3"/><path d="M7.5 15h9"/></svg></span>
+            <h3>Testnet only, clearly labelled</h3>
+            <p>There is no mainnet preset: the node rejects <code>--network mainnet</code>, and the binaries print the audit status and testnet warning. Public seed hostnames shipped with the software are reserved defaults, not promises of a live service.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/><path d="m13.5 4-3 16"/></svg></span>
+            <h3>Open source, frozen protocol</h3>
+            <p>The source is public under Apache-2.0. v0.8.0 keeps the frozen protocol identity 0.7.0 unchanged: transaction and block format v3, P2P protocol v3, RPC API v4, storage schema 4 and wallet file v3.</p>
+          </article>
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7.2v.01"/></svg></span>
+            <h3>Unaudited, and says so</h3>
+            <p>No external security audit has been commissioned or completed. The repository publishes internal review and formal-verification registers, including obligations that have not been machine-checked. Treat KoStacon as experimental software.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="screenshots" aria-labelledby="screenshots-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">A look inside</p>
+          <h2 id="screenshots-title">The KoStacon wallet</h2>
+          <p class="section-lead">The desktop wallet is a local web UI served only on 127.0.0.1. These screenshots come from the project documentation, so small differences from v0.8.0 are possible.</p>
+        </div>
+        <div class="shot-grid">
+          <figure class="shot">
+            <img src="assets/img/gui-dashboard.png" width="1440" height="960" loading="lazy" decoding="async" alt="Screenshot of the KoStacon wallet GUI dashboard.">
+            <figcaption>Dashboard — balance and sync controls for the local wallet.</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="assets/img/gui-onboarding.png" width="1440" height="960" loading="lazy" decoding="async" alt="Screenshot of the KoStacon wallet GUI onboarding screen.">
+            <figcaption>Onboarding — the first-run wallet setup screen.</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="assets/img/gui-receive.png" width="1440" height="960" loading="lazy" decoding="async" alt="Screenshot of the KoStacon wallet GUI receive screen with an address and a QR code.">
+            <figcaption>Receive — your address and a locally generated QR code.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="network" aria-labelledby="network-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Testnet network</p>
+          <h2 id="network-title">Check the network before you connect</h2>
+          <p class="section-lead">Public testnet services are run by operators. This site links to a status page and an explorer only when a real endpoint has been configured — otherwise it says so.</p>
+        </div>
+        <div class="network-grid">
+          <article class="network-card" aria-labelledby="net-status">
+            <h3 id="net-status">Testnet status</h3>
+            <p>Chain height, peer count, sync state, health and the snapshot time, read from an operator-published JSON endpoint. If no endpoint is configured, or the endpoint fails, the page shows that state instead of numbers.</p>
+            <a class="button button-secondary" href="status.html">Open testnet status<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 12h16"/><path d="m13 5 7 7-7 7"/></svg></a>
+          </article>
+          <article class="network-card" aria-labelledby="net-explorer">
+            <h3 id="net-explorer">Block explorer</h3>
+            <div data-explorer-slot>
+              <p data-explorer-note>Not configured yet. No public KoStacon testnet explorer is advertised on this site. The repository ships a read-only <code>kostacon-explorer</code> that operators can deploy (see the <a href="https://github.com/mikky1sCp/KoStacon/blob/main/docs/TESTNET.md" rel="noopener noreferrer">Testnet Guide</a>).</p>
+              <a class="button button-secondary" data-explorer-link href="https://github.com/mikky1sCp/KoStacon" rel="noopener noreferrer" hidden>Open the testnet explorer<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M10 4H5v15h15v-5"/></svg></a>
+            </div>
+            <p class="fine-print">An explorer URL set in <code>assets/config.js</code> appears here. If a configured explorer is offline, use the status page or your own node instead.</p>
+          </article>
+        </div>
+        <p class="fine-print network-note">Public hostnames documented with the software (for example <code>seed.testnet.kostacon.org</code>) are reserved defaults and are not guaranteed to be live services. The release includes devnet tooling for running a private test network on your own machine.</p>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="support" aria-labelledby="support-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Support</p>
+          <h2 id="support-title">Get help, report bugs, stay safe</h2>
+          <p class="section-lead">KoStacon is a small open-source project. These are the support channels this site can honestly point to today.</p>
+        </div>
+        <div class="support-grid">
+          <article class="support-card" aria-labelledby="support-issues">
+            <h3 id="support-issues">GitHub Issues</h3>
+            <p>Bug reports and feature requests belong in the issue tracker. Search first, then include your operating system, KoStacon version and exact steps to reproduce.</p>
+            <a class="text-link" href="https://github.com/mikky1sCp/KoStacon/issues" rel="noopener noreferrer" data-link="issues">Open an issue on GitHub<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M10 4H5v15h15v-5"/></svg></a>
+          </article>
+          <article class="support-card" aria-labelledby="support-discussions">
+            <h3 id="support-discussions">GitHub Discussions</h3>
+            <div data-discussions-slot>
+              <p data-discussions-note>Not available yet: GitHub Discussions is not enabled for this repository, so there is no community Q&amp;A link to offer today. Until it is enabled, usage questions can go to Issues.</p>
+              <a class="text-link" data-discussions-link href="https://github.com/mikky1sCp/KoStacon/discussions" rel="noopener noreferrer" hidden>Ask in GitHub Discussions<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M10 4H5v15h15v-5"/></svg></a>
+            </div>
+          </article>
+          <article class="support-card" aria-labelledby="support-security">
+            <h3 id="support-security">Security reports</h3>
+            <p>Found something that could put users at risk? Report it privately through GitHub’s security advisory form instead of opening a public issue.</p>
+            <a class="text-link" href="https://github.com/mikky1sCp/KoStacon/security/advisories/new" rel="noopener noreferrer">Report a vulnerability privately<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M10 4H5v15h15v-5"/></svg></a>
+          </article>
+        </div>
+        <div class="callout callout-warning">
+          <p><strong>Never share secrets in a public issue, discussion or chat.</strong> That includes wallet seed phrases, private keys, wallet passwords, view keys and node RPC tokens. No KoStacon maintainer needs them to help you.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <img src="assets/img/logo.svg" alt="" width="32" height="32">
+        <div>
+          <p class="footer-name">KoStacon</p>
+          <p class="footer-note">Unaudited testnet software. Coins have no real value.</p>
+        </div>
+      </div>
+      <nav class="footer-nav" aria-label="Footer">
+        <ul>
+          <li><a href="status.html">Testnet status</a></li>
+          <li><a href="#downloads">Downloads</a></li>
+          <li><a href="#quickstart">Quick start</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon" rel="noopener noreferrer" data-link="repo">Source code</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon/blob/main/LICENSE" rel="noopener noreferrer">License (Apache-2.0)</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon/security/advisories/new" rel="noopener noreferrer">Security</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="container footer-bottom">
+      <p>© <span data-current-year>2027</span> KoStacon contributors. Testnet software provided as-is, without warranty.</p>
+      <p>This site sets no cookies and loads no analytics, ads or third-party fonts.</p>
+    </div>
+  </footer>
+</body>
+</html>

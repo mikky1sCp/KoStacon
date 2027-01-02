@@ -1,7 +1,16 @@
-target
 .git
 .github
+target
 dist
 node_modules
+packaging
+docs
+fuzz
+keys/*
+!keys/release-key.pub
+.env
+.env.*
 *.log
 *.tmp
+**/__pycache__
+**/*.pyc

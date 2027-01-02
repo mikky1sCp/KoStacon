@@ -1,0 +1,53 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "install.sh"
+      - "install.ps1"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Check and stage static site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline site checks
+        run: |
+          python3 website/check_links.py
+          node website/tests/status_logic.test.js
+      - name: Stage website plus install scripts
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          cp -R website/assets _site/assets
+          cp website/index.html website/status.html website/404.html website/CNAME website/.nojekyll _site/
+          cp install.sh install.ps1 _site/
+          ls -la _site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,8 +15,34 @@ env:
   PROPTEST_RNG_SEED: "1729"
 
 jobs:
+  meta:
+    name: resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          workspace="$(python3 -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [ "$version" != "$workspace" ]; then
+              echo "::error::tag v$version does not match workspace version $workspace" >&2
+              exit 1
+            fi
+          else
+            version="$workspace"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release version: $version"
+
   build:
     name: package ${{ matrix.target }}
+    needs: meta
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -38,19 +64,17 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Install musl toolchain
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build release binaries
+      - name: Build and package release archive
         run: >-
-          cargo build --locked --release --target ${{ matrix.target }}
-          -p kostacon-node -p kostacon-devnet -p kostacon-testnet
-          -p kostacon-wallet-cli -p kostacon-wallet-tui -p kostacon-wallet-gui
-      - name: Package archive and SHA256SUMS
-        run: >-
-          python3 scripts/package_release.py --skip-build
+          python scripts/package_release.py
+          --version "${{ needs.meta.outputs.version }}"
           --target ${{ matrix.target }}
-          --bin-dir target/${{ matrix.target }}/release
           --out dist
       - name: Smoke test binaries (Unix)
         if: runner.os != 'Windows'
@@ -58,86 +82,435 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release"
-          for name in kostacond kostacon-wallet-cli kostacon-wallet-tui kostacon-wallet-gui kostacon-devnet kostacon-doctor kostacon-faucet kostacon-explorer kostacon-testnet-health; do
-            "$BIN/$name" --version
+          for name in kostacon kostacon-release kostacond kostacon-wallet-cli kostacon-wallet-tui kostacon-wallet-gui kostacon-devnet kostacon-doctor kostacon-faucet kostacon-explorer kostacon-testnet-health; do
+            "$BIN/$name" --version > /dev/null
             "$BIN/$name" --help > /dev/null
           done
+          version_out="$("$BIN/kostacon" --version)"
+          echo "$version_out"
+          echo "$version_out" | grep -q "kostacon ${{ needs.meta.outputs.version }}"
+          echo "$version_out" | grep -q "protocol: 0.7.0"
+          echo "$version_out" | grep -q "audit: unaudited"
+          echo "$version_out" | grep -q "TESTNET"
+          "$BIN/kostacon" --no-auto-update update check | grep -q "disabled"
       - name: Smoke test binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $bin = "target/${{ matrix.target }}/release"
-          foreach ($name in @("kostacond", "kostacon-wallet-cli", "kostacon-wallet-tui", "kostacon-wallet-gui", "kostacon-devnet", "kostacon-doctor", "kostacon-faucet", "kostacon-explorer", "kostacon-testnet-health")) {
-            & "$bin/$name.exe" --version
+          $names = @("kostacon", "kostacon-release", "kostacond", "kostacon-wallet-cli", "kostacon-wallet-tui", "kostacon-wallet-gui", "kostacon-devnet", "kostacon-doctor", "kostacon-faucet", "kostacon-explorer", "kostacon-testnet-health")
+          foreach ($name in $names) {
+            & "$bin/$name.exe" --version | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$name --version failed" }
             & "$bin/$name.exe" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$name --help failed" }
+          }
+          $versionOut = (& "$bin/kostacon.exe" --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "kostacon --version failed" }
+          Write-Host $versionOut
+          foreach ($needle in @("kostacon ${{ needs.meta.outputs.version }}", "protocol: 0.7.0", "audit: unaudited", "TESTNET")) {
+            if ($versionOut -notlike "*$needle*") { throw "kostacon --version missing: $needle" }
           }
       - uses: actions/upload-artifact@v4
         with:
           name: kostacon-${{ matrix.target }}
           path: dist/*
 
-  docker:
-    name: build Docker images
-    runs-on: ubuntu-latest
+  msi:
+    name: Windows MSI (WiX)
+    needs: [meta, build]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build node and wallet images
+      - uses: actions/download-artifact@v4
+        with:
+          name: kostacon-x86_64-pc-windows-msvc
+          path: artifacts
+      - name: Build MSI (Authenticode only when certificate secrets exist)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VERSION="0.7.0"; fi
-          docker build -f docker/Dockerfile.node -t "kostacon/kostacon-node:${VERSION}" .
-          docker build -f docker/Dockerfile.wallet -t "kostacon/kostacon-wallet:${VERSION}" .
-          docker build -f docker/Dockerfile.testnet -t "kostacon/kostacon-testnet:${VERSION}" .
-          docker run --rm "kostacon/kostacon-node:${VERSION}" --version
-          docker run --rm --entrypoint kostacon-faucet "kostacon/kostacon-testnet:${VERSION}" --version
-          docker run --rm --entrypoint kostacon-explorer "kostacon/kostacon-testnet:${VERSION}" --version
-          docker run --rm --entrypoint kostacon-testnet-health "kostacon/kostacon-testnet:${VERSION}" --version
-          docker run --rm --entrypoint kostacon-wallet-cli "kostacon/kostacon-wallet:${VERSION}" --version
-          docker run --rm --entrypoint kostacon-devnet "kostacon/kostacon-wallet:${VERSION}" --version
-          docker run --rm --entrypoint kostacon-doctor "kostacon/kostacon-wallet:${VERSION}" --version
+          $ErrorActionPreference = "Stop"
+          $archive = Get-ChildItem -Path artifacts -Recurse -Filter "kostacon-v$env:VERSION-x86_64-pc-windows-msvc.zip" | Select-Object -First 1
+          if (-not $archive) { throw "Windows release zip was not found in the build artifact" }
+          Expand-Archive -Path $archive.FullName -DestinationPath bins -Force
 
-  publish:
-    name: publish GitHub Release
-    needs: [build, docker]
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed" }
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed" }
+
+          $pfx = Join-Path $env:RUNNER_TEMP "kostacon-codesign.pfx"
+          if ($env:WINDOWS_CERT_PFX_BASE64) {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $env:KOSTACON_WINDOWS_CERT_PFX = $pfx
+            $env:KOSTACON_WINDOWS_CERT_PASSWORD = $env:WINDOWS_CERT_PASSWORD
+            Write-Host "Authenticode certificate secret supplied; MSI will be signed."
+          } else {
+            Write-Warning "WINDOWS_CERT_PFX_BASE64 is not configured; the MSI will be unsigned (UNAUDITED TESTNET ONLY)."
+          }
+          try {
+            pwsh -NoProfile -File packaging\windows\build-msi.ps1 -Version $env:VERSION -BinDir bins -OutDir dist
+            if ($LASTEXITCODE -ne 0) { throw "MSI build failed with exit code $LASTEXITCODE" }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue }
+          }
+          Get-ChildItem -Path dist -Filter *.msi | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            Write-Host "$($_.Name)  $hash"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: dist/*.msi
+
+  macos-dmg:
+    name: macOS DMG (${{ matrix.arch }})
+    needs: [meta, build]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            os: macos-15-intel
+          - arch: arm64
+            target: aarch64-apple-darwin
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kostacon-${{ matrix.target }}
+          path: artifacts
+      - name: Build DMG with two app bundles
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          KOSTACON_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          KOSTACON_MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+        run: |
+          set -euo pipefail
+          archive="$(find artifacts -type f -name "kostacon-v${VERSION}-${{ matrix.target }}.tar.gz" -print -quit)"
+          if [ -z "$archive" ]; then
+            echo "::error::macOS release archive was not found in the build artifact" >&2
+            exit 1
+          fi
+          mkdir -p bins
+          tar -xzf "$archive" -C bins
+          if [ -z "${KOSTACON_MACOS_SIGN_IDENTITY:-}" ]; then
+            echo "::warning::MACOS_SIGN_IDENTITY is not configured; apps get only an ad-hoc signature and the DMG is not notarized."
+          fi
+          bash packaging/macos/build-dmg.sh \
+            --version "$VERSION" --arch "${{ matrix.arch }}" \
+            --bin-dir bins --out-dir dist
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  linux-packages:
+    name: Linux packages (deb, rpm, AppImage)
+    needs: [meta, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: kostacon-x86_64-unknown-linux-gnu
           path: artifacts
-      - name: Merge checksums
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev rpm file desktop-file-utils zip unzip
+      - name: Build deb, rpm and AppImage
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/ \;
-          python3 - <<'PY'
-          from pathlib import Path
-          entries = {}
-          for sums in Path("artifacts").glob("**/SHA256SUMS"):
-              for line in sums.read_text(encoding="utf-8").splitlines():
-                  if not line.strip():
-                      continue
-                  digest, name = line.split(None, 1)
-                  entries[name.strip()] = digest
-          archives = sorted(p.name for p in Path("dist").iterdir() if p.is_file())
-          missing = [name for name in archives if name not in entries and f"*{name}" not in entries]
-          if missing:
-              raise SystemExit(f"missing checksums for: {missing}")
-          lines = [f"{entries[name]}  {name}" for name in sorted(entries)]
-          Path("dist/SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
-          PY
-          cat dist/SHA256SUMS
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+          archive="$(find artifacts -type f -name "kostacon-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -print -quit)"
+          if [ -z "$archive" ]; then
+            echo "::error::Linux release archive was not found in the build artifact" >&2
+            exit 1
+          fi
+          mkdir -p bins
+          tar -xzf "$archive" -C bins
+          bash packaging/linux/build_deb.sh --version "$VERSION" --arch amd64 --bin-dir bins --out-dir dist
+          bash packaging/linux/build_rpm.sh --version "$VERSION" --arch x86_64 --bin-dir bins --out-dir dist
+          bash packaging/linux/build_appimage.sh --version "$VERSION" --arch x86_64 --bin-dir bins --out-dir dist
+          ls -l dist
+          dpkg-deb --info "dist/kostacon_${VERSION}_amd64.deb" | head -n 20
+          rpm -qip "dist/kostacon-${VERSION}-1.x86_64.rpm"
+          file dist/*.deb dist/*.rpm dist/*.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+
+  docker:
+    name: Docker images (kostacon/node, kostacon/wallet)
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker build -f docker/Dockerfile.node --build-arg KOSTACON_VERSION="$VERSION" -t "kostacon/node:$VERSION" .
+          docker build -f docker/Dockerfile.wallet --build-arg KOSTACON_VERSION="$VERSION" -t "kostacon/wallet:$VERSION" .
+          docker build -f docker/Dockerfile.testnet --build-arg KOSTACON_NODE_IMAGE="kostacon/node:$VERSION" -t "kostacon/testnet:$VERSION" .
+      - name: Smoke test images
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          version_out="$(docker run --rm --entrypoint /usr/local/bin/kostacon "kostacon/node:$VERSION" --version)"
+          echo "$version_out"
+          echo "$version_out" | grep -q "kostacon $VERSION"
+          echo "$version_out" | grep -q "protocol: 0.7.0"
+          echo "$version_out" | grep -q "audit: unaudited"
+          echo "$version_out" | grep -q "TESTNET"
+          docker run --rm --entrypoint kostacond "kostacon/node:$VERSION" --version
+          docker run --rm --entrypoint kostacon-wallet-cli "kostacon/wallet:$VERSION" --version
+          docker run --rm --entrypoint kostacon-wallet-tui "kostacon/wallet:$VERSION" --version
+          docker run --rm --entrypoint kostacon-devnet "kostacon/wallet:$VERSION" --version
+          docker run --rm --entrypoint kostacon-doctor "kostacon/wallet:$VERSION" --version
+          docker run --rm --entrypoint kostacon-faucet "kostacon/testnet:$VERSION" --version
+          docker run --rm --entrypoint kostacon-explorer "kostacon/testnet:$VERSION" --version
+          docker run --rm --entrypoint kostacon-testnet-health "kostacon/testnet:$VERSION" --version
+          # Container launcher resolves sibling binaries in /usr/local/bin.
+          docker run --rm --entrypoint /usr/local/bin/kostacon "kostacon/wallet:$VERSION" help > /dev/null
+      - name: Push images to Docker Hub (optional, tag builds with DOCKERHUB_TOKEN)
+        if: github.ref_type == 'tag' && env.DOCKERHUB_TOKEN != ''
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME:-}" ]; then
+            echo "::error::DOCKERHUB_TOKEN is set but DOCKERHUB_USERNAME is empty" >&2
+            exit 1
+          fi
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          minor="${VERSION%.*}"
+          for image in kostacon/node kostacon/wallet; do
+            docker tag "$image:$VERSION" "docker.io/$image:$VERSION"
+            docker push "docker.io/$image:$VERSION"
+            docker tag "$image:$VERSION" "docker.io/$image:$minor"
+            docker push "docker.io/$image:$minor"
+            docker tag "$image:$VERSION" "docker.io/$image:latest"
+            docker push "docker.io/$image:latest"
+          done
+      - name: Note skipped Docker Hub push
+        if: github.ref_type == 'tag' && env.DOCKERHUB_TOKEN == ''
+        run: echo "::warning::DOCKERHUB_TOKEN is not configured; built images were smoke-tested but not pushed to Docker Hub."
+
+  publish:
+    name: sign and publish GitHub Release
+    needs: [meta, build, msi, macos-dmg, linux-packages, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble artifacts, sign checksums/update manifest and verify
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          KOSTACON_RELEASE_KEY: ${{ secrets.KOSTACON_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KOSTACON_RELEASE_KEY:-}" ]; then
+            echo "::error::KOSTACON_RELEASE_KEY secret is not configured; refusing to publish unsigned releases." >&2
+            exit 1
+          fi
+          mkdir -p dist tools
+          find artifacts -type f \( \
+            -name "kostacon-v${VERSION}-*.tar.gz" -o \
+            -name "kostacon-v${VERSION}-*.zip" -o \
+            -name "*.msi" -o -name "*.dmg" -o \
+            -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \
+          \) -exec cp -v {} dist/ \;
+          for required in \
+            "kostacon-v${VERSION}-x86_64-pc-windows-msvc.zip" \
+            "kostacon-v${VERSION}-x86_64-pc-windows-msvc.msi" \
+            "kostacon-v${VERSION}-x86_64-apple-darwin.dmg" \
+            "kostacon-v${VERSION}-aarch64-apple-darwin.dmg" \
+            "kostacon-v${VERSION}-x86_64-apple-darwin.tar.gz" \
+            "kostacon-v${VERSION}-aarch64-apple-darwin.tar.gz" \
+            "kostacon-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "kostacon-v${VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            "kostacon_${VERSION}_amd64.deb" \
+            "kostacon-${VERSION}-1.x86_64.rpm" \
+            "KoStacon_Wallet-${VERSION}-x86_64.AppImage"; do
+            if [ ! -f "dist/$required" ]; then
+              echo "::error::missing release artifact: $required" >&2
+              exit 1
+            fi
+          done
+
+          tar -xzf "dist/kostacon-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C tools kostacon-release
+          chmod +x tools/kostacon-release
+
+          key="$RUNNER_TEMP/release.key"
+          printf '%s' "$KOSTACON_RELEASE_KEY" | tr -d '[:space:]' > "$key"
+          chmod 600 "$key"
+          printf 'kostacon release key probe\n' > "$RUNNER_TEMP/probe.txt"
+          tools/kostacon-release sign --key "$key" --signature "$RUNNER_TEMP/probe.minisig" "$RUNNER_TEMP/probe.txt"
+          tools/kostacon-release verify --key keys/release-key.pub --signature "$RUNNER_TEMP/probe.minisig" "$RUNNER_TEMP/probe.txt"
+
+          python3 scripts/update_manifest.py \
+            --dist dist --version "$VERSION" \
+            --base-url https://github.com/mikky1sCp/KoStacon/releases/download \
+            --upload-dir dist --out dist/update-manifest.json \
+            --signing-key "$key" --release-tool tools/kostacon-release \
+            --notes-url "https://github.com/mikky1sCp/KoStacon/releases/tag/v$VERSION"
+
+          ( cd dist && find . -maxdepth 1 -type f \
+              ! -name 'SHA256SUMS' ! -name '*.minisig' -printf '%f\n' \
+              | LC_ALL=C sort | xargs sha256sum ) > dist/SHA256SUMS
+          tools/kostacon-release sign --key "$key" \
+            --comment "file:SHA256SUMS v${VERSION}" \
+            --signature dist/SHA256SUMS.minisig dist/SHA256SUMS
+
+          tools/kostacon-release verify --key keys/release-key.pub \
+            --signature dist/SHA256SUMS.minisig dist/SHA256SUMS
+          tools/kostacon-release verify --key keys/release-key.pub \
+            --signature dist/update-manifest.json.minisig dist/update-manifest.json
+          ( cd dist && sha256sum -c SHA256SUMS --quiet )
+
+          ms_dir="$RUNNER_TEMP/minisign"
+          mkdir -p "$ms_dir"
+          curl -fsSL -o "$ms_dir/minisign.tar.gz" \
+            "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz"
+          printf '%s  %s\n' \
+            "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d" \
+            "$ms_dir/minisign.tar.gz" | sha256sum -c -
+          tar -xzf "$ms_dir/minisign.tar.gz" -C "$ms_dir"
+          minisign="$ms_dir/minisign-linux/x86_64/minisign"
+          chmod +x "$minisign"
+          pubkey="$(sed -n '2p' keys/release-key.pub)"
+          "$minisign" -V -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig -P "$pubkey"
+          "$minisign" -V -m dist/update-manifest.json -x dist/update-manifest.json.minisig -P "$pubkey"
+
+          python3 packaging/homebrew/update_formula.py \
+            --version "$VERSION" --sums dist/SHA256SUMS --out dist/kostacon.rb
+          python3 packaging/winget/generate_manifests.py \
+            --version "$VERSION" --checksums dist/SHA256SUMS --out-dir dist/winget
+          python3 packaging/scoop/generate_manifest.py \
+            --version "$VERSION" --checksums dist/SHA256SUMS --out-dir dist/scoop
+          rm -f "$key" "$RUNNER_TEMP/probe.txt" "$RUNNER_TEMP/probe.minisig"
+
+      - name: Write release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          # KoStacon v${VERSION} - Distribution & Onboarding Release
+
+          > **UNAUDITED TESTNET ONLY - NOT FOR REAL FUNDS.**
+          > No external security audit has been completed for this release
+          > (\`audit: unaudited\`). Coins have no real value.
+
+          Release identity: software/package \`${VERSION}\`; frozen protocol identity
+          \`0.7.0\` (TX v3, block v3, P2P 3, RPC API v4 accepting v3, storage schema
+          \`4\`, wallet file v3). Existing v0.7.0 datadirs and wallets open unchanged.
+
+          ## Install
+
+          - Linux/macOS: \`curl -fsSL https://get.kostacon.org/install.sh | sh\` (or
+            \`https://raw.githubusercontent.com/mikky1sCp/KoStacon/main/install.sh\`)
+          - Windows: \`irm https://get.kostacon.org/install.ps1 | iex\` (or the
+            raw GitHub URL), or download the MSI/portable ZIP below.
+          - Native packages: Windows MSI, macOS DMG (Wallet + Node apps), Linux
+            .deb/.rpm/AppImage, Docker \`kostacon/node:${VERSION}\` and
+            \`kostacon/wallet:${VERSION}\`, and Homebrew/Winget/Scoop manifest
+            generators (attached manifests for maintainers; index publication is
+            a separate manual step).
+          - Full walkthrough: [QUICKSTART.md](https://github.com/mikky1sCp/KoStacon/blob/v${VERSION}/QUICKSTART.md)
+            and [USER_GUIDE.md](https://github.com/mikky1sCp/KoStacon/blob/v${VERSION}/USER_GUIDE.md).
+
+          ## Verify before installing
+
+          1. Verify \`SHA256SUMS\` with the minisign key in
+             [keys/release-key.pub](https://github.com/mikky1sCp/KoStacon/blob/v${VERSION}/keys/release-key.pub)
+             and \`SHA256SUMS.minisig\`.
+          2. Verify your downloaded archive/package SHA-256 against the signed
+             \`SHA256SUMS\`.
+          3. Check \`update-manifest.json.minisig\` with the pinned key or run
+             \`kostacon update verify-manifest\`. See
+             [docs/VERIFY_RELEASES.md](https://github.com/mikky1sCp/KoStacon/blob/v${VERSION}/docs/VERIFY_RELEASES.md).
+
+          ## Signing status
+
+          - Release files: SHA-256 checksums + minisign-compatible Ed25519
+            signature (\`SHA256SUMS.minisig\`), pinned key id \`1B0AB5CC79516745\`.
+          - Update manifest: signed with the same release key; the client verifies
+            the signature, SHA-256 and size before applying updates and rolls back
+            on health-check failure.
+          - Windows MSI Authenticode: applied only when Windows certificate secrets
+            are configured; otherwise the MSI is unsigned.
+          - macOS Developer ID / notarization: applied only when Apple credentials
+            are configured; otherwise apps/DMG are unsigned/not notarized (ad-hoc
+            app signature only). Follow Gatekeeper's Open Anyway flow; never
+            disable Gatekeeper.
+
+          ## Notes and limitations
+
+          - No tokens, smart contracts, VM, NFTs, governance, mobile client,
+            hardware-wallet support, telemetry or cloud services are included.
+          - Auto-update is opt-in to check/apply only when you run it and opt-out
+            via \`--no-auto-update\`, \`KOSTACON_NO_AUTO_UPDATE=1\` or the GUI
+            setting \`auto_update=false\`. Package-manager installs disable
+            self-update.
+          - Public testnet seed hostnames are defaults, not verified live
+            services; the reference testnet is \`docker compose -f
+            docker-compose.testnet.yml up -d\`.
+          - See [CHANGELOG.md](https://github.com/mikky1sCp/KoStacon/blob/v${VERSION}/CHANGELOG.md)
+            for the complete v${VERSION} change list.
+          EOF
+      - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "KoStacon ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          mapfile -t assets < <(find dist -type f | LC_ALL=C sort)
+          echo "Uploading ${#assets[@]} release assets"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --title "KoStacon ${GITHUB_REF_NAME}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" \
+              --title "KoStacon ${GITHUB_REF_NAME}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-bundle
-          path: dist/*
+          path: dist/**

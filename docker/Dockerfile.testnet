@@ -1,29 +1,13 @@
-# KoStacon testnet infrastructure image (node + faucet + explorer + health).
-# Build from the repository root:
-#   docker build -f docker/Dockerfile.testnet -t kostacon/kostacon-testnet:0.7.0 .
+# Compatibility rehearsal image for existing KoStacon automation.
 #
-# TESTNET ONLY. The default entrypoint is kostacond. Compose overrides the
-# entrypoint for the faucet and explorer services. Node RPC must stay on a
-# private network; only P2P and the public service ports are published/tunnelled.
-FROM rust:bookworm AS builder
-WORKDIR /src
-COPY Cargo.toml Cargo.lock genesis.json ./
-COPY crates ./crates
-RUN cargo build --locked --release -p kostacon-node -p kostacon-testnet
-
-FROM debian:bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 kostacon
-COPY --from=builder /src/target/release/kostacond /usr/local/bin/kostacond
-COPY --from=builder /src/target/release/kostacon-faucet /usr/local/bin/kostacon-faucet
-COPY --from=builder /src/target/release/kostacon-explorer /usr/local/bin/kostacon-explorer
-COPY --from=builder /src/target/release/kostacon-testnet-health /usr/local/bin/kostacon-testnet-health
-USER kostacon
-VOLUME ["/data"]
-EXPOSE 18080 18081
-# Throwaway default for local compose only; override for any retained node.
-ENV KOSTACOND_WALLET_PASSWORD=change-me-local-node-testnet
-ENTRYPOINT ["kostacond"]
-CMD ["--network", "testnet", "--datadir", "/data", "--listen", "0.0.0.0:18080", "--rpc", "0.0.0.0:18081"]
+# The official images are now kostacon/node:0.8.0 and kostacon/wallet:0.8.0.
+# docker-compose.testnet.yml uses kostacon/node:0.8.0 directly. This file
+# remains for callers that still ask for docker/Dockerfile.testnet: build the
+# node image first, then (optionally) this local compatibility tag:
+#   docker build -f docker/Dockerfile.node -t kostacon/node:0.8.0 .
+#   docker build -f docker/Dockerfile.testnet -t kostacon/testnet:0.8.0 .
+# Nothing here pushes an image to a registry.
+ARG KOSTACON_NODE_IMAGE=kostacon/node:0.8.0
+FROM ${KOSTACON_NODE_IMAGE}
+LABEL org.opencontainers.image.title="KoStacon Testnet Rehearsal (compatibility image)" \
+      org.opencontainers.image.description="Compatibility alias of kostacon/node for testnet-only rehearsal services"

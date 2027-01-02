@@ -27,6 +27,12 @@ struct Cli {
     /// Local devnet directory (default: $KOSTACON_HOME/devnet or ~/.kostacon/devnet)
     #[arg(long)]
     devnet_dir: Option<PathBuf>,
+    /// Installation directory to inspect (default: directory containing this executable)
+    #[arg(long)]
+    install_dir: Option<PathBuf>,
+    /// Fetch and verify the signed update manifest to report update availability
+    #[arg(long)]
+    check_updates: bool,
     /// Emit JSON instead of human-readable text
     #[arg(long)]
     json: bool,
@@ -46,6 +52,8 @@ fn main() -> ExitCode {
         node: cli.node,
         rpc_token: cli.rpc_token,
         devnet_dir: cli.devnet_dir,
+        install_dir: cli.install_dir,
+        check_updates: cli.check_updates,
     });
     if cli.json {
         println!("{}", render_json(&report));

@@ -1,4 +1,4 @@
-# KoStacon v0.7.0 local three-seed testnet rehearsal (TESTNET ONLY).
+# KoStacon v0.8.0 three-seed testnet rehearsal (TESTNET ONLY).
 #
 #   docker compose -f docker-compose.testnet.yml up -d --build
 #   curl http://127.0.0.1:28183/status
@@ -7,12 +7,15 @@
 #       --target b=http://127.0.0.1:28182 --target c=http://127.0.0.1:28184
 #   docker compose -f docker-compose.testnet.yml down -v
 #
-# Three seed nodes run on one host with different published ports. P2P is
-# published only on loopback in this rehearsal profile; RPC is loopback-only.
-# A real public deployment publishes seed P2P ports, provisions DNS for
-# seed1/2/3.testnet.kostacon.org and terminates TLS in front of the faucet and
-# explorer. Never publish the node RPC port directly. KOSTACON_TESTNET_SEEDS
-# below is the operator override of the compiled-in public seed list.
+# Three seed nodes run on one host. Every service uses the locally built
+# kostacon/node:0.8.0 image (which includes kostacon, kostacond, faucet,
+# explorer and health). No image is pushed. All published host ports are
+# loopback-only: P2P for this rehearsal, RPC, faucet and explorer. The RPC
+# binds 0.0.0.0 *inside the private Compose bridge only* so sibling services
+# can use it; never add a public host port for RPC. A real public deployment
+# publishes seed P2P ports only, provisions DNS for seed1/2/3.testnet.kostacon.org
+# and terminates TLS in front of faucet/explorer. KOSTACON_TESTNET_SEEDS is
+# the operator override of the compiled-in public seed list.
 #
 # Faucet node-a holds the funded test wallet. `--bootstrap-blocks 30` runs once
 # when the faucet service first starts and mines spendable test coins to that
@@ -20,10 +23,10 @@
 # bootstrap on any retained deployment.
 services:
   node-a:
-    image: kostacon/kostacon-testnet:0.7.0
+    image: kostacon/node:0.8.0
     build:
       context: .
-      dockerfile: docker/Dockerfile.testnet
+      dockerfile: docker/Dockerfile.node
     command:
       - "--network"
       - "testnet"
@@ -36,7 +39,7 @@ services:
       - "--max-outbound"
       - "16"
     environment:
-      KOSTACOND_WALLET_PASSWORD: "rehearsal-node-a-password-2026"
+      KOSTACOND_WALLET_PASSWORD: "${KOSTACON_TESTNET_NODE_A_PASSWORD:-rehearsal-node-a-password-2026}"
       KOSTACON_TESTNET_SEEDS: "node-b:18080,node-c:18080"
     healthcheck:
       test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
@@ -52,10 +55,10 @@ services:
     restart: unless-stopped
 
   node-b:
-    image: kostacon/kostacon-testnet:0.7.0
+    image: kostacon/node:0.8.0
     build:
       context: .
-      dockerfile: docker/Dockerfile.testnet
+      dockerfile: docker/Dockerfile.node
     command:
       - "--network"
       - "testnet"
@@ -68,7 +71,7 @@ services:
       - "--max-outbound"
       - "16"
     environment:
-      KOSTACOND_WALLET_PASSWORD: "rehearsal-node-b-password-2026"
+      KOSTACOND_WALLET_PASSWORD: "${KOSTACON_TESTNET_NODE_B_PASSWORD:-rehearsal-node-b-password-2026}"
       KOSTACON_TESTNET_SEEDS: "node-a:18080,node-c:18080"
     healthcheck:
       test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
@@ -84,10 +87,10 @@ services:
     restart: unless-stopped
 
   node-c:
-    image: kostacon/kostacon-testnet:0.7.0
+    image: kostacon/node:0.8.0
     build:
       context: .
-      dockerfile: docker/Dockerfile.testnet
+      dockerfile: docker/Dockerfile.node
     command:
       - "--network"
       - "testnet"
@@ -100,7 +103,7 @@ services:
       - "--max-outbound"
       - "16"
     environment:
-      KOSTACOND_WALLET_PASSWORD: "rehearsal-node-c-password-2026"
+      KOSTACOND_WALLET_PASSWORD: "${KOSTACON_TESTNET_NODE_C_PASSWORD:-rehearsal-node-c-password-2026}"
       KOSTACON_TESTNET_SEEDS: "node-a:18080,node-b:18080"
     healthcheck:
       test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
@@ -116,11 +119,11 @@ services:
     restart: unless-stopped
 
   faucet:
-    image: kostacon/kostacon-testnet:0.7.0
+    image: kostacon/node:0.8.0
     build:
       context: .
-      dockerfile: docker/Dockerfile.testnet
-    entrypoint: ["kostacon-faucet"]
+      dockerfile: docker/Dockerfile.node
+    entrypoint: ["/usr/local/bin/kostacon-faucet"]
     command:
       - "--rpc"
       - "http://node-a:18081"
@@ -154,11 +157,11 @@ services:
     restart: unless-stopped
 
   explorer:
-    image: kostacon/kostacon-testnet:0.7.0
+    image: kostacon/node:0.8.0
     build:
       context: .
-      dockerfile: docker/Dockerfile.testnet
-    entrypoint: ["kostacon-explorer"]
+      dockerfile: docker/Dockerfile.node
+    entrypoint: ["/usr/local/bin/kostacon-explorer"]
     command:
       - "--rpc"
       - "http://node-a:18081"

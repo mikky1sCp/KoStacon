@@ -21,7 +21,10 @@ REQUIRED = [
     "USER_GUIDE.md",
     "FAQ.md",
     "SECURITY.md",
+    "TROUBLESHOOTING.md",
+    "RELEASE_NOTES_TEMPLATE.md",
     "CHANGELOG.md",
+    "keys/release-key.pub",
     "BENCHMARKS.md",
     "PRIVACY_ANALYSIS.md",
     "BUG_BOUNTY.md",
@@ -41,6 +44,10 @@ REQUIRED = [
     "docs/PRIVACY_ANALYSIS.md",
     "docs/MIGRATION.md",
     "docs/HARDWARE_WALLET.md",
+    "docs/VERIFY_RELEASES.md",
+    "website/index.html",
+    "website/status.html",
+    "website/README.md",
     "install.sh",
     "install.ps1",
     "install.bat",
@@ -51,6 +58,7 @@ REQUIRED = [
     "docker/Dockerfile.testnet",
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
+    ".github/workflows/pages.yml",
 ]
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -65,10 +73,27 @@ def check_file(path: Path) -> list[str]:
         errors.append(f"{path.relative_to(ROOT)}: not valid UTF-8")
         return errors
     targets: list[str] = []
-    for match in LINK_RE.finditer(text):
-        targets.append(match.group(1))
-    for match in REF_RE.finditer(text):
-        targets.append(match.group(1))
+    # Ignore fenced code blocks: snippets such as PowerShell type literals
+    # (`[IO.File]::WriteAllBytes(...)`) can look like reference-style links.
+    in_fence = False
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        marker = stripped[:3]
+        if marker in ("```", "~~~"):
+            if not in_fence:
+                in_fence = True
+                fence = marker
+            elif stripped.startswith(fence):
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+        for match in LINK_RE.finditer(line):
+            targets.append(match.group(1))
+        match = REF_RE.match(line)
+        if match:
+            targets.append(match.group(1))
     for raw in targets:
         if not raw or raw.startswith(("#", "http://", "https://", "mailto:", "tel:", "data:")):
             continue
@@ -98,7 +123,22 @@ def main() -> int:
 
     files = [
         ROOT / name
-        for name in ("README.md", "QUICKSTART.md", "USER_GUIDE.md", "FAQ.md", "SECURITY.md", "CHANGELOG.md")
+        for name in (
+            "README.md",
+            "QUICKSTART.md",
+            "USER_GUIDE.md",
+            "FAQ.md",
+            "SECURITY.md",
+            "TROUBLESHOOTING.md",
+            "RELEASE_NOTES_TEMPLATE.md",
+            "CHANGELOG.md",
+            "website/README.md",
+            "packaging/linux/README.md",
+            "packaging/windows/README.md",
+            "packaging/macos/README.md",
+            "packaging/winget/README.md",
+            "packaging/scoop/README.md",
+        )
         if (ROOT / name).is_file()
     ]
     # Check the docs directory as well, excluding historical archived READMEs

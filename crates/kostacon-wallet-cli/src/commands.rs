@@ -937,6 +937,7 @@ fn cmd_settings(ctx: &mut Context, args: SettingsArgs) -> Result<(), String> {
         }),
         autolock_secs: args.autolock,
         color: args.color.map(|c| matches!(c, OnOff::On)),
+        auto_update: None,
     };
     if !patch.is_empty() {
         ctx.manager

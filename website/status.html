@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; base-uri 'self'; form-action 'none'; object-src 'none'; frame-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Testnet status — KoStacon v0.8.0</title>
+  <meta name="description" content="KoStacon testnet status: chain height, peer count, sync, health and snapshot time from a configurable monitoring endpoint, with honest not-configured and unavailable states.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b1220">
+  <link rel="canonical" href="https://get.kostacon.org/status.html">
+  <link rel="icon" href="assets/img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="assets/config.js" defer></script>
+  <script src="assets/app.js" defer></script>
+  <script src="assets/status.js" defer></script>
+</head>
+<body data-status-page>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <aside class="warning-bar" aria-label="Testnet warning">
+    <div class="container warning-bar-inner">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 2.7 19.5h18.6L12 3Z"/><path d="M12 9.5v4.5"/><path d="M12 17.2v.01"/></svg>
+      <p><strong>UNAUDITED TESTNET ONLY — coins have no real value.</strong> No external security audit has been completed. Do not use KoStacon for real funds.</p>
+    </div>
+  </aside>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html" aria-label="KoStacon home">
+        <img src="assets/img/logo.svg" alt="" width="36" height="36">
+        <span>KoStacon</span>
+        <span class="brand-tag">testnet</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html#downloads">Downloads</a></li>
+          <li><a href="index.html#quickstart">Quick start</a></li>
+          <li><a href="index.html#network">Network</a></li>
+          <li><a href="status.html" aria-current="page">Status</a></li>
+          <li><a href="index.html#support">Support</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon" rel="noopener noreferrer" data-link="repo">GitHub<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6"/><path d="m20 4-9 9"/><path d="M10 4H5v15h15v-5"/></svg></a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="page-hero" aria-labelledby="status-page-title">
+      <div class="container">
+        <p class="eyebrow">Network monitoring</p>
+        <h1 id="status-page-title">Testnet status</h1>
+        <p class="lead">This page reads a public monitoring snapshot published by a KoStacon testnet operator. It does not query a node directly and never shows wallet data. If no snapshot can be verified, it says so instead of showing numbers.</p>
+      </div>
+    </section>
+
+    <section class="section" aria-label="Current testnet snapshot">
+      <div class="container">
+        <div class="status-panel" id="status-panel" data-state="loading" data-tone="muted" aria-busy="true">
+          <div class="status-top">
+            <div class="status-copy">
+              <p class="status-pill-row"><span class="status-pill" id="status-pill" data-tone="muted">Loading</span></p>
+              <h2 id="status-heading">Loading testnet status…</h2>
+              <p class="status-detail" id="status-detail">Contacting the configured monitoring endpoint.</p>
+            </div>
+            <div class="status-actions">
+              <button type="button" class="button button-secondary" id="status-refresh" disabled>Refresh</button>
+              <p class="fine-print" id="status-refresh-note">Auto-refresh: waiting for configuration.</p>
+            </div>
+          </div>
+        </div>
+        <p id="status-announcer" class="visually-hidden" role="status" aria-live="polite"></p>
+        <noscript>
+          <div class="callout callout-warning">
+            <p><strong>JavaScript is off.</strong> The status snapshot cannot be loaded without JavaScript, so no live values are shown here. The expected JSON contract is still documented below.</p>
+          </div>
+        </noscript>
+
+        <dl class="metrics" id="status-metrics" data-empty="true" aria-busy="true">
+          <div class="metric">
+            <dt>Chain height</dt>
+            <dd id="metric-height">—</dd>
+          </div>
+          <div class="metric">
+            <dt>Peer count</dt>
+            <dd id="metric-peer-count">—</dd>
+          </div>
+          <div class="metric">
+            <dt>Sync</dt>
+            <dd id="metric-sync">—</dd>
+          </div>
+          <div class="metric">
+            <dt>Health</dt>
+            <dd id="metric-health">—</dd>
+          </div>
+          <div class="metric metric-time">
+            <dt>Last updated (monitor)</dt>
+            <dd><time id="metric-updated">—</time><span class="metric-sub" id="metric-updated-extra"></span></dd>
+          </div>
+          <div class="metric metric-time">
+            <dt>Last checked (this device)</dt>
+            <dd id="metric-checked">—</dd>
+          </div>
+        </dl>
+
+        <div class="source-card">
+          <h2>Data source and freshness rules</h2>
+          <p>Everything on this page comes from the single endpoint below, or from this device’s clock for “last checked”.</p>
+          <dl class="source-list">
+            <div><dt>Monitoring endpoint</dt><dd><code id="source-endpoint">Not configured</code></dd></div>
+            <div><dt>Request timeout</dt><dd id="source-timeout">—</dd></div>
+            <div><dt>Stale after</dt><dd id="source-stale">—</dd></div>
+            <div><dt>Auto-refresh</dt><dd id="source-refresh">—</dd></div>
+            <div id="source-version-row" hidden><dt>Reported version</dt><dd id="source-version"></dd></div>
+          </dl>
+          <p class="fine-print">The browser sends one unauthenticated <code>GET</code> request (no cookies, no credentials). Cross-origin endpoints must allow this site via CORS and serve HTTPS. The endpoint URL and timeout are set in <code>assets/config.js</code>.</p>
+        </div>
+
+        <details class="contract" id="contract">
+          <summary>Expected status JSON contract (schema 1)</summary>
+          <div class="contract-body">
+            <p>The status page expects a JSON object with these fields. Unknown extra fields are ignored.</p>
+            <div class="table-scroll">
+              <table class="contract-table">
+                <caption class="visually-hidden">Fields of the status JSON contract</caption>
+                <thead>
+                  <tr><th scope="col">Field</th><th scope="col">Required</th><th scope="col">Type and meaning</th></tr>
+                </thead>
+                <tbody>
+                  <tr><th scope="row">chain_height</th><td>Yes</td><td>Integer ≥ 0. The monitored node’s best block height.</td></tr>
+                  <tr><th scope="row">peer_count</th><td>Yes</td><td>Integer ≥ 0. Connected peer count reported by the monitor.</td></tr>
+                  <tr><th scope="row">synced</th><td>Yes</td><td>Boolean. Whether the monitored node considers itself synced.</td></tr>
+                  <tr><th scope="row">health</th><td>Yes</td><td><code>ok</code>, <code>degraded</code> or <code>down</code> (case-insensitive).</td></tr>
+                  <tr><th scope="row">updated_at</th><td>Yes</td><td>ISO 8601 date-time with timezone, for example <code>2027-01-02T03:54:53Z</code>. When the monitor produced the snapshot.</td></tr>
+                  <tr><th scope="row">schema</th><td>No</td><td>If present, must be the number <code>1</code>.</td></tr>
+                  <tr><th scope="row">network</th><td>No</td><td>If present, must be <code>testnet</code>. Mainnet snapshots are rejected.</td></tr>
+                  <tr><th scope="row">version</th><td>No</td><td>Non-empty string, at most 64 characters. Software version reported by the monitor.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>Example response:</p>
+            <pre class="code-block"><code>{
+  "schema": 1,
+  "network": "testnet",
+  "version": "0.8.0",
+  "chain_height": 12345,
+  "peer_count": 3,
+  "synced": true,
+  "health": "ok",
+  "updated_at": "2027-01-02T03:54:53Z"
+}</code></pre>
+            <p class="fine-print">Rules the page enforces: the response must be JSON under 64 KiB and arrive before the request timeout. Chain height and peer count must be non-negative integers. A snapshot older than the stale window is labelled stale, and one whose <code>updated_at</code> is more than five minutes ahead of this device’s clock is flagged as a clock mismatch. A missing, unreachable, timed-out or malformed endpoint produces an explicit state and dashes — never placeholder numbers.</p>
+            <p class="fine-print">Deployment: serve the endpoint over HTTPS with <code>Content-Type: application/json</code>, no credentials, and <code>Access-Control-Allow-Origin</code> for <code>https://get.kostacon.org</code> when it is cross-origin. Do not expose node RPC, wallet data or secrets through it. The node’s <code>/health</code> and the explorer’s <code>/api/status</code> responses do not satisfy this contract as-is; a monitor must publish the fields above. Full documentation is in <code>website/README.md</code>.</p>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <img src="assets/img/logo.svg" alt="" width="32" height="32">
+        <div>
+          <p class="footer-name">KoStacon</p>
+          <p class="footer-note">Unaudited testnet software. Coins have no real value.</p>
+        </div>
+      </div>
+      <nav class="footer-nav" aria-label="Footer">
+        <ul>
+          <li><a href="index.html">Home</a></li>
+          <li><a href="index.html#downloads">Downloads</a></li>
+          <li><a href="index.html#quickstart">Quick start</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon" rel="noopener noreferrer" data-link="repo">Source code</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon/blob/main/LICENSE" rel="noopener noreferrer">License (Apache-2.0)</a></li>
+          <li><a href="https://github.com/mikky1sCp/KoStacon/security/advisories/new" rel="noopener noreferrer">Security</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="container footer-bottom">
+      <p>© <span data-current-year>2027</span> KoStacon contributors. Testnet software provided as-is, without warranty.</p>
+      <p>This site sets no cookies and loads no analytics, ads or third-party fonts.</p>
+    </div>
+  </footer>
+</body>
+</html>

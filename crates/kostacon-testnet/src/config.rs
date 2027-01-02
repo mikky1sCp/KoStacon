@@ -57,7 +57,9 @@ impl TestnetConfig {
     pub fn public() -> Self {
         Self {
             network: "testnet".to_string(),
-            protocol_version: env!("CARGO_PKG_VERSION").to_string(),
+            // Frozen protocol identity: software releases (0.8.0+) keep the
+            // v0.7.0 wire/RPC protocol unchanged.
+            protocol_version: "0.7.0".to_string(),
             p2p_port: TESTNET_P2P_PORT,
             rpc_port: TESTNET_RPC_PORT,
             seeds: PUBLIC_SEED_HOSTS.iter().map(|s| (*s).to_string()).collect(),

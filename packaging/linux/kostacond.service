@@ -1,0 +1,53 @@
+[Unit]
+Description=KoStacon testnet full node (unaudited; testnet only)
+Documentation=https://github.com/mikky1sCp/KoStacon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The wallet password and (recommended) RPC bearer token are supplied by this
+# root-managed environment file. Create it before starting the service; see
+# packaging/linux/README.md. Never put a real secret in the unit itself.
+EnvironmentFile=/etc/kostacon/kostacond.env
+ExecStart=/usr/lib/kostacon/kostacond --network testnet --datadir /var/lib/kostacon --listen 0.0.0.0:18080 --rpc 127.0.0.1:18081
+User=kostacon
+Group=kostacon
+StateDirectory=kostacon
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/kostacon
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening. The daemon needs no capabilities, can write only its dedicated
+# state directory, and its RPC listener is explicitly loopback-only above.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

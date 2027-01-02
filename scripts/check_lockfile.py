@@ -61,6 +61,9 @@ def main() -> int:
         "kostacon-wallet-tui",
         "kostacon-wallet-gui",
         "kostacon-devnet",
+        "kostacon-testnet",
+        "kostacon-audit",
+        "kostacon-dist",
     ):
         found = re.search(
             rf'^name = "{re.escape(package)}"\nversion = "([^"]+)"', lock, re.M

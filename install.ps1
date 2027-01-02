@@ -2,16 +2,18 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File install.ps1
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.7.0 -BinDir "$env:LOCALAPPDATA\KoStacon\bin"
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.8.0 -BinDir "$env:LOCALAPPDATA\KoStacon\bin"
 #
-# Downloads the Windows x86_64 release zip, verifies SHA-256 against the
-# published SHA256SUMS, extracts the binaries, adds the directory to the user
+# Downloads the Windows x86_64 release zip, verifies SHA256SUMS.minisig and
+# the archive SHA-256, extracts the binaries, adds the directory to the user
 # PATH and prints the next command. No admin rights are required.
-# KoStacon is TESTNET ONLY. No telemetry, no auto-update.
+# KoStacon is TESTNET ONLY. No telemetry. Updates are always signature-verified.
 param(
-    [string]$Version = $(if ($env:KOSTACON_VERSION) { $env:KOSTACON_VERSION } else { "0.7.0" }),
+    [string]$Version = $(if ($env:KOSTACON_VERSION) { $env:KOSTACON_VERSION } else { "0.8.0" }),
     [string]$BinDir = $(if ($env:KOSTACON_INSTALL_DIR) { $env:KOSTACON_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "KoStacon\bin" }),
     [string]$BaseUrl = $(if ($env:KOSTACON_BASE_URL) { $env:KOSTACON_BASE_URL } else { "https://github.com/mikky1sCp/KoStacon/releases/download" }),
+    [ValidateSet("node", "wallet", "cli", "all")]
+    [string]$Component = $(if ($env:KOSTACON_COMPONENT) { $env:KOSTACON_COMPONENT } else { "all" }),
     [switch]$NoModifyPath,
     [switch]$DryRun
 )
@@ -23,10 +25,16 @@ $ReleaseBase = "$($BaseUrl.TrimEnd('/'))/v$Version"
 $Archive = "kostacon-v$Version-$Target.zip"
 $ArchiveUrl = "$ReleaseBase/$Archive"
 $SumsUrl = "$ReleaseBase/SHA256SUMS"
+$SumsSigUrl = "$SumsUrl.minisig"
+$DefaultReleasePublicKey = "RWQbCrXMeVFnRUEHJAEKCKbFTJqndVYqQu1AjFAr+tNWAxCQgHkHXiI4"
+$ReleasePublicKey = $(if ($env:KOSTACON_RELEASE_PUBLIC_KEY) { $env:KOSTACON_RELEASE_PUBLIC_KEY } else { $DefaultReleasePublicKey })
+$MinisignVersion = "2.0.1"
+$MinisignWin64Sha256 = "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9"
 
 Write-Host "KoStacon installer (TESTNET ONLY - never use with real funds)"
 Write-Host "  version:  $Version"
 Write-Host "  target:   $Target"
+Write-Host "  component: $Component"
 Write-Host "  bin dir:  $BinDir"
 Write-Host "  download: $ArchiveUrl"
 
@@ -39,16 +47,53 @@ function Get-Sha256([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
 }
 
+function Resolve-Minisign {
+    $existing = Get-Command minisign -ErrorAction SilentlyContinue
+    if ($existing) { return $existing.Source }
+    Write-Host "minisign was not found; downloading the pinned minisign v$MinisignVersion verifier ..."
+    $archive = Join-Path $tmp "minisign-win64.zip"
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/jedisct1/minisign/releases/download/$MinisignVersion/minisign-$MinisignVersion-win64.zip" -OutFile $archive
+    $actual = Get-Sha256 $archive
+    if ($actual -ne $MinisignWin64Sha256) {
+        throw "pinned minisign bootstrap archive checksum mismatch (expected $MinisignWin64Sha256, got $actual)"
+    }
+    $dest = Join-Path $tmp "minisign"
+    Expand-Archive -Path $archive -DestinationPath $dest -Force
+    $arch = "x86_64"
+    try {
+        if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { $arch = "aarch64" }
+    } catch { $arch = "x86_64" }
+    $exe = Join-Path $dest "minisign-win64\$arch\minisign.exe"
+    if (-not (Test-Path $exe)) { throw "pinned minisign bootstrap did not contain minisign.exe for $arch" }
+    return $exe
+}
+
 try {
-    Write-Host "Downloading $Archive ..."
-    Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile (Join-Path $tmp $Archive)
-    $sumsPath = Join-Path $tmp "SHA256SUMS"
+    if ($ReleasePublicKey -ne $DefaultReleasePublicKey) {
+        Write-Warning "using non-default KOSTACON_RELEASE_PUBLIC_KEY override for signature verification"
+    }
     Write-Host "Downloading SHA256SUMS ..."
+    $sumsPath = Join-Path $tmp "SHA256SUMS"
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $SumsUrl -OutFile $sumsPath
     } catch {
         throw "SHA256SUMS could not be downloaded; refusing to install an unverified binary. ($($_.Exception.Message))"
     }
+    $sigPath = Join-Path $tmp "SHA256SUMS.minisig"
+    Write-Host "Downloading SHA256SUMS.minisig ..."
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $SumsSigUrl -OutFile $sigPath
+    } catch {
+        throw "SHA256SUMS.minisig could not be downloaded; refusing to install without a verified signature. ($($_.Exception.Message))"
+    }
+    $minisignExe = Resolve-Minisign
+    & $minisignExe -V -m $sumsPath -x $sigPath -P $ReleasePublicKey
+    if ($LASTEXITCODE -ne 0) { throw "minisign signature verification failed for SHA256SUMS; refusing to install" }
+    Write-Host "minisign signature verified: SHA256SUMS"
+
+    Write-Host "Downloading $Archive ..."
+    $archivePath = Join-Path $tmp $Archive
+    Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $archivePath
     $expected = $null
     foreach ($line in Get-Content -Path $sumsPath) {
         $parts = ($line.Trim() -split '\s+', 2)
@@ -58,7 +103,6 @@ try {
         }
     }
     if (-not $expected) { throw "$Archive is missing from SHA256SUMS" }
-    $archivePath = Join-Path $tmp $Archive
     $actual = Get-Sha256 $archivePath
     if ($actual -ne $expected) {
         throw "SHA-256 mismatch for $Archive (expected $expected, got $actual)"
@@ -73,7 +117,13 @@ try {
         if ($sub) { $srcDir = $sub.FullName }
     }
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    $names = @("kostacond.exe", "kostacon-node.exe", "kostacon-wallet-cli.exe", "kostacon-wallet-tui.exe", "kostacon-wallet-gui.exe", "kostacon-devnet.exe", "kostacon-doctor.exe", "kostacon-faucet.exe", "kostacon-explorer.exe", "kostacon-testnet-health.exe")
+    $allNames = @("kostacon.exe", "kostacond.exe", "kostacon-node.exe", "kostacon-wallet-gui.exe", "kostacon-wallet-cli.exe", "kostacon-wallet-tui.exe", "kostacon-devnet.exe", "kostacon-doctor.exe", "kostacon-faucet.exe", "kostacon-explorer.exe", "kostacon-testnet-health.exe", "kostacon-release.exe")
+    switch ($Component) {
+        "node" { $names = @("kostacon.exe", "kostacond.exe", "kostacon-node.exe", "kostacon-doctor.exe") }
+        "wallet" { $names = @("kostacon.exe", "kostacon-wallet-gui.exe", "kostacon-wallet-cli.exe", "kostacon-wallet-tui.exe", "kostacon-devnet.exe", "kostacon-doctor.exe") }
+        "cli" { $names = @("kostacon.exe", "kostacon-wallet-cli.exe", "kostacon-wallet-tui.exe", "kostacon-devnet.exe", "kostacon-doctor.exe", "kostacon-faucet.exe", "kostacon-explorer.exe", "kostacon-testnet-health.exe", "kostacon-release.exe") }
+        default { $names = $allNames }
+    }
     $installed = @()
     foreach ($name in $names) {
         $src = Join-Path $srcDir $name
@@ -101,9 +151,8 @@ try {
     $env:Path = "$BinDir;$env:Path"
 
     Write-Host ""
-    Write-Host "Next step: start a local test devnet and create your first wallet:"
-    Write-Host "  kostacon-devnet up"
-    Write-Host "Then open the GUI with the printed --home path, or read QUICKSTART.md."
+    Write-Host "Next step: open the wallet with 'kostacon' (first run starts onboarding)."
+    Write-Host "For a throwaway local test network, run 'kostacon-devnet up', then 'kostacon'."
     Write-Host "Diagnostics: kostacon-doctor"
     Write-Host "KoStacon is TESTNET ONLY - coins have no real value."
 } finally {

@@ -1,19 +1,32 @@
-# KoStacon local devnet: node + wallet tools + faucet (TESTNET ONLY).
+# KoStacon v0.8.0 local devnet: node + wallet tools + faucet.
 #
-#   docker compose up -d
-#   docker compose exec wallet kostacon-wallet-cli --home /wallet --node http://node:18081 repl
-#   docker compose exec faucet kostacon-devnet --dir /devnet/devnet faucet <kst1-address>
+# TESTNET ONLY. Images are built locally as kostacon/node:0.8.0 and
+# kostacon/wallet:0.8.0 (nothing is pushed by Compose). Every host port is
+# bound to 127.0.0.1; the container network is private to this Compose project.
+#
+#   docker compose up -d --build
+#   docker compose exec wallet kostacon cli --home /wallet --node http://node:18081 repl
+#   docker compose exec wallet kostacon tui --home /wallet --node http://node:18081
+#   docker compose exec faucet kostacon-devnet --dir /devnet/devnet faucet <kst1-address> --amount 10
 #   docker compose down -v
 #
-# Or set FAUCET_ADDRESS to send 10 test KST automatically on first startup.
-# The node RPC is published on 127.0.0.1 only; never expose it publicly.
+# The web wallet GUI binds loopback inside its container; it is not published.
+# Run the GUI natively on the host against http://127.0.0.1:18081 instead.
+# The node password below is a documented throwaway for disposable local data;
+# override KOSTACOND_WALLET_PASSWORD for any retained deployment. Public testnet
+# seeds are overridden by an unreachable loopback seed so the devnet faucet
+# talks only to this isolated node, while still running in testnet mode.
 services:
   node:
-    image: kostacon/kostacon-node:0.7.0
+    image: kostacon/node:0.8.0
     build:
       context: .
       dockerfile: docker/Dockerfile.node
     command:
+      - "--network"
+      - "testnet"
+      - "--seed"
+      - "127.0.0.1:9"
       - "--datadir"
       - "/data"
       - "--listen"
@@ -22,7 +35,13 @@ services:
       - "0.0.0.0:18081"
       - "--no-dandelion"
     environment:
-      KOSTACOND_WALLET_PASSWORD: "Compose-testnet-node-pass!2026"
+      KOSTACOND_WALLET_PASSWORD: "${KOSTACOND_WALLET_PASSWORD:-local-devnet-throwaway-password-2026}"
+    healthcheck:
+      test: ["CMD", "kostacon-testnet-health", "--target", "self=http://127.0.0.1:18081"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     ports:
       - "127.0.0.1:18080:18080"
       - "127.0.0.1:18081:18081"
@@ -31,34 +50,36 @@ services:
     restart: unless-stopped
 
   wallet:
-    image: kostacon/kostacon-wallet:0.7.0
+    image: kostacon/wallet:0.8.0
     build:
       context: .
       dockerfile: docker/Dockerfile.wallet
     depends_on:
-      - node
+      node:
+        condition: service_healthy
     environment:
       KOSTACON_HOME: /wallet
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         echo "Wallet tools ready. Open a shell with:"
-        echo "  docker compose exec wallet kostacon-wallet-cli --home /wallet --node http://node:18081 repl"
-        echo "  docker compose exec wallet kostacon-wallet-tui --home /wallet --node http://node:18081"
-        echo "  docker compose exec wallet kostacon-wallet-gui --home /wallet --node http://node:18081 --no-open"
-        echo "  docker compose exec wallet kostacon-doctor --home /wallet --node http://node:18081"
+        echo "  docker compose exec wallet kostacon cli --home /wallet --node http://node:18081 repl"
+        echo "  docker compose exec wallet kostacon tui --home /wallet --node http://node:18081"
+        echo "  docker compose exec wallet kostacon doctor --home /wallet --node http://node:18081"
+        echo "The web GUI binds container loopback; run the GUI natively on the host against http://127.0.0.1:18081."
         exec sleep infinity
     volumes:
       - wallet-data:/wallet
     restart: unless-stopped
 
   faucet:
-    image: kostacon/kostacon-wallet:0.7.0
+    image: kostacon/wallet:0.8.0
     build:
       context: .
       dockerfile: docker/Dockerfile.wallet
     depends_on:
-      - node
+      node:
+        condition: service_healthy
     environment:
       KOSTACON_HOME: /devnet
       FAUCET_ADDRESS: "${FAUCET_ADDRESS:-}"

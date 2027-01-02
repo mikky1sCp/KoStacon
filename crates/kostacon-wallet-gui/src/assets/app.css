@@ -1118,3 +1118,6 @@ input[type="file"]::file-selector-button {
 input[type="number"]::-webkit-outer-spin-button,
 input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+
+/* v0.8.0 onboarding: connected node status line */
+.ok-text { color: var(--accent); font-weight: 600; display: flex; align-items: center; gap: 6px; }

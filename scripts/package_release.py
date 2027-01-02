@@ -2,6 +2,8 @@
 """Package a KoStacon release archive and SHA256SUMS for one target.
 
 The release contains:
+  kostacon / kostacon.exe              unified launcher and updater
+  kostacon-release / .exe              local signature verification/signing helper
   kostacond / kostacond.exe            node daemon
   kostacon-node / kostacon-node.exe    alias of the node daemon
   kostacon-wallet-cli / .exe
@@ -12,7 +14,8 @@ The release contains:
   kostacon-faucet / .exe               testnet faucet service
   kostacon-explorer / .exe             testnet read-only explorer
   kostacon-testnet-health / .exe       testnet seed health probe
-  README.md, QUICKSTART.md, FAQ.md, SECURITY.md, BUG_BOUNTY.md, PROTOCOL_FREEZE.md, LICENSE
+  README.md, QUICKSTART.md, USER_GUIDE.md, FAQ.md, SECURITY.md,
+  TROUBLESHOOTING.md, BUG_BOUNTY.md, PROTOCOL_FREEZE.md, LICENSE
   install.sh (Unix) and install.ps1 + install.bat (Windows)
 
 Usage:
@@ -40,6 +43,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BINS = [
+    "kostacon",
+    "kostacon-release",
     "kostacond",
     "kostacon-wallet-cli",
     "kostacon-wallet-tui",
@@ -53,8 +58,10 @@ BINS = [
 DOCS = [
     "README.md",
     "QUICKSTART.md",
+    "USER_GUIDE.md",
     "FAQ.md",
     "SECURITY.md",
+    "TROUBLESHOOTING.md",
     "BUG_BOUNTY.md",
     "PROTOCOL_FREEZE.md",
     "LICENSE",
@@ -97,6 +104,20 @@ def build_binaries(target: str) -> None:
             "kostacon-node",
             "--bin",
             "kostacond",
+        ],
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--target",
+            target,
+            "-p",
+            "kostacon-dist",
+            "--bin",
+            "kostacon",
+            "--bin",
+            "kostacon-release",
         ],
         [
             "cargo",
@@ -158,10 +179,10 @@ def stage_files(stage: Path, target: str, bin_dir: Path, version: str) -> list[s
     (stage / "RELEASE.txt").write_text(
         f"KoStacon v{version}\n"
         f"target: {target}\n"
-        f"TESTNET ONLY - not audited for real funds. Coins have no value.\n"
+        f"UNAUDITED TESTNET ONLY - not for real funds. Coins have no value.\n"
         f"Verify the archive against SHA256SUMS.\n"
-        f"Checksums are SHA-256; release signing is optional and not enabled "
-        f"unless a signed artifact is published alongside SHA256SUMS.\n"
+        f"Checksums are SHA-256. Release archives are signed with minisign; verify "
+        f"SHA256SUMS.minisig with keys/release-key.pub before trusting SHA256SUMS.\n"
         f"Install: install.sh (Unix) or install.ps1 / install.bat (Windows).\n"
         f"Next step: kostacon-devnet up && kostacon-doctor\n",
         encoding="utf-8",

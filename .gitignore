@@ -9,3 +9,8 @@
 .DS_Store
 __pycache__/
 *.pyc
+/.tmp/
+/.release/
+keys/*.key
+keys/*.secret
+dist/
