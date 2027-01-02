@@ -54,8 +54,10 @@ jobs:
             os: ubuntu-latest
           - target: x86_64-apple-darwin
             os: macos-15-intel
+          # Cross-compile arm64 on the Intel runner: hosted arm64 macOS
+          # runners can queue past the 15-minute job acquisition timeout.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
@@ -179,9 +181,11 @@ jobs:
           - arch: x86_64
             target: x86_64-apple-darwin
             os: macos-15-intel
+          # DMG packaging only copies the target binaries, so it can run on
+          # the Intel runner without waiting for an arm64 hosted runner.
           - arch: arm64
             target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
